@@ -282,6 +282,79 @@
     return out;
   };
 
+  /* ── 관리자 자동 승인 (users/{uid} · signupPending/{uid}) ─────────────── */
+  /* 관리자 역할(roles/{uid} === 'admin')은 users/{uid} 행이 없거나 pending/soft-deleted 여도
+     콘솔로 바로 들어갈 수 있어야 한다. 규칙(users_uid_validate · sp_uid_validate)의 생성 분기가
+     ADMIN 의 최초 생성을 status 'approved' 로 허용한다. */
+  Q.adminApprovedUserRecord = function (user, prev, ts) {
+    const p = (prev && typeof prev === 'object') ? prev : {};
+    const email = String((typeof p.email === 'string' && p.email) || (user && user.email) || '').slice(0, 160);
+    const name = String((typeof p.name === 'string' && p.name) || email.split('@')[0] || 'admin').slice(0, 60);
+    const rec = {
+      email: email,
+      name: name,
+      status: 'approved',
+      createdAt: (typeof p.createdAt === 'number' && p.createdAt > 0) ? p.createdAt : ts,
+      updatedAt: ts,
+      deleted: false,
+    };
+    // 이전에 soft delete 된 기록이면 deletedAt/deletedBy(이력)는 형식이 맞을 때만 그대로 보존한다.
+    if (typeof p.deletedAt === 'number' && p.deletedAt > 0) rec.deletedAt = p.deletedAt;
+    if (typeof p.deletedBy === 'string' && p.deletedBy.length > 0 && p.deletedBy.length <= 128) rec.deletedBy = p.deletedBy;
+    return rec;
+  };
+  Q.adminApprovedSpRecord = function (sp, fallback, ts) {
+    const s = (sp && typeof sp === 'object') ? sp : {};
+    const fb2 = fallback || {};
+    const email = String((typeof s.email === 'string' && s.email) || fb2.email || '').slice(0, 160);
+    const name = String((typeof s.name === 'string' && s.name) || fb2.name || 'admin').slice(0, 60);
+    const rec = {
+      email: email,
+      name: name,
+      status: 'approved',
+      createdAt: (typeof s.createdAt === 'number' && s.createdAt > 0) ? s.createdAt : ts,
+      updatedAt: ts,
+      deleted: false,
+    };
+    if (typeof s.deletedAt === 'number' && s.deletedAt > 0) rec.deletedAt = s.deletedAt;
+    if (typeof s.deletedBy === 'string' && s.deletedBy.length > 0 && s.deletedBy.length <= 128) rec.deletedBy = s.deletedBy;
+    return rec;
+  };
+  const adminApproveInflight = {};
+  Q.autoApproveAdmin = function (user, profile) {
+    const uid = user && user.uid;
+    if (!uid || !fb.ready || !fb.db) return Promise.resolve(profile);
+    if (adminApproveInflight[uid]) return adminApproveInflight[uid];
+    adminApproveInflight[uid] = (async function () {
+      try {
+        const usersRef = fb.db.ref('users/' + uid);
+        // 동시 호출(auth 리스너 + 회원가입 폼 등)에도 안전하도록 현재 값을 다시 확인한다.
+        let prev = profile || null;
+        try { prev = (await usersRef.once('value')).val() || null; } catch (_) {}
+        if (!prev || prev.status !== 'approved' || prev.deleted === true) {
+          const rec = Q.adminApprovedUserRecord(user, prev, Q.serverTs());
+          await usersRef.set(rec);
+          prev = rec;
+        }
+        // signupPending 인덱스는 best-effort — 실패해도 관리자 로그인/콘솔을 막지 않는다.
+        try {
+          const spRef = fb.db.ref('signupPending/' + uid);
+          const sp = (await spRef.once('value')).val();
+          if (sp && (sp.status !== 'approved' || sp.deleted === true)) {
+            await spRef.set(Q.adminApprovedSpRecord(sp, prev, Q.serverTs()));
+          }
+        } catch (_) { /* 인덱스는 best-effort */ }
+        return prev;
+      } catch (e) {
+        console.warn('[Quiz] 관리자 자동 승인 실패', e);
+        return profile;
+      } finally {
+        delete adminApproveInflight[uid];
+      }
+    })();
+    return adminApproveInflight[uid];
+  };
+
   /* ── IP 조회 (2.5초 타임아웃, 실패해도 재생을 막지 않음) ─────────────── */
   function fetchJsonTimeout(url, ms) {
     return new Promise((resolve) => {

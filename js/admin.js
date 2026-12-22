@@ -55,26 +55,8 @@
   function playLink(quizId) { return siteBase() + 'play/?q=' + encodeURIComponent(quizId); }
 
   async function autoApproveAdmin(user, profile) {
-    try {
-      const ts = Q.serverTs();
-      const email = user.email || '';
-      const rec = {
-        email, name: (profile && profile.name) || email.split('@')[0].slice(0, 60),
-        status: 'approved', createdAt: (profile && typeof profile.createdAt === 'number') ? profile.createdAt : ts,
-        updatedAt: ts, deleted: false,
-      };
-      await Q.fb.db.ref('users/' + user.uid).set(rec);
-      try {
-        const sp = (await Q.fb.db.ref('signupPending/' + user.uid).once('value')).val();
-        if (sp && sp.status !== 'approved') {
-          await Q.fb.db.ref('signupPending/' + user.uid).set({
-            email: sp.email || email, name: sp.name || rec.name, status: 'approved',
-            createdAt: sp.createdAt || rec.createdAt, updatedAt: ts, deleted: sp.deleted === true,
-          });
-        }
-      } catch (_) {}
-      return rec;
-    } catch (e) { console.warn('관리자 자동 승인 실패', e); return profile; }
+    // 공통 구현: users/{uid} 가 없으면 approved 로 생성, pending/deleted 면 approved 로 정리(createdAt/email/name 유지)
+    return Q.autoApproveAdmin(user, profile);
   }
 
   async function loadContext(user) {
@@ -87,17 +69,21 @@
       let profile = profSnap.val();
       const role = Q.roleOf(roleSnap.val());
       const permissions = permSnap.val() || Q.emptyMatrix(false);
-      if (role === 'admin' && (!profile || profile.status !== 'approved' || profile.deleted === true)) {
+      const isAdminRole = role === 'admin';
+      if (isAdminRole && (!profile || profile.status !== 'approved' || profile.deleted === true)) {
         profile = await autoApproveAdmin(user, profile);
       }
       S.user = user; S.role = role; S.profile = profile; S.permissionsRaw = permissions;
-      S.isAdmin = role === 'admin';
+      S.isAdmin = isAdminRole;
       S.perms = Q.computePerms(role, profile, permissions);
       // 승인 대기/권한 없음 화면에서도 실시간으로 반영되도록 먼저 감시를 붙인다.
       attachWatchers(user);
 
-      if (!profile || profile.status !== 'approved' || profile.deleted === true) { S.ready = false; showDenied(profile, user); return; }
+      // 관리자 역할(roles/{uid} === 'admin')은 users/{uid} 가 아직 없거나 pending/deleted 여도
+      // 절대 '승인 대기 중이에요' 화면을 보지 않고 콘솔로 바로 들어간다.
+      if (!isAdminRole && (!profile || profile.status !== 'approved' || profile.deleted === true)) { S.ready = false; showDenied(profile, user); return; }
       if (!Q.hasAnyAdminAccess(S.perms)) {
+        S.ready = false;
         $('#nopermEmail').textContent = user.email || '';
         $('#nopermUid').textContent = user.uid || '';
         showState('noperms'); return;
@@ -116,8 +102,20 @@
       profileRef = Q.fb.db.ref('users/' + user.uid);
       profileHandler = (snap) => {
         const p = snap.val();
-        if (!p) return;
+        if (!p) {
+          // 관리자는 users/{uid} 가 잠시 비어 있어도 콘솔을 유지하고 승인 기록을 다시 만든다.
+          if (S.role === 'admin' && S.user) autoApproveAdmin(S.user, null);
+          return;
+        }
         S.profile = p;
+        if (S.role === 'admin' && (p.status !== 'approved' || p.deleted === true)) {
+          // 관리자 역할은 프로필이 pending/deleted 로 보여도 승인 대기 화면을 띄우지 않고 콘솔을 유지한다.
+          autoApproveAdmin(S.user, p);
+          S.perms = Q.computePerms(S.role, p, S.permissionsRaw);
+          if (!S.ready) { S.ready = true; showConsole(); }
+          else applyTabVisibility();
+          return;
+        }
         S.perms = Q.computePerms(S.role, p, S.permissionsRaw);
         if (p.status !== 'approved' || p.deleted === true) { S.ready = false; showDenied(p, S.user); return; }
         if (!Q.hasAnyAdminAccess(S.perms)) {
@@ -142,7 +140,7 @@
         S.perms = Q.computePerms(S.role, S.profile, S.permissionsRaw);
         if (!S.ready) {
           // 권한 없음 화면이던 사용자에게 관리자가 권한을 켜면 자동으로 콘솔을 연다.
-          if (S.profile && S.profile.status === 'approved' && S.profile.deleted !== true && Q.hasAnyAdminAccess(S.perms)) {
+          if (S.isAdmin || (S.profile && S.profile.status === 'approved' && S.profile.deleted !== true && Q.hasAnyAdminAccess(S.perms))) {
             S.ready = true; showConsole();
           }
           return;
@@ -259,12 +257,13 @@
 
   async function fetchQuizzes() {
     let list = [];
-    const canReadAll = S.isAdmin || S.perms.editAnyQuiz === true || S.perms.deleteAnyQuiz === true;
-    if (canReadAll) {
+    if (S.isAdmin) {
+      // 전체 목록(/quizzes) 읽기는 관리자 전용이다.
       const snap = await Q.fb.db.ref('quizzes').once('value');
       const val = snap.val() || {};
       list = Object.entries(val).map(([id, q]) => Object.assign({ id }, q));
     } else {
+      // 비관리자는 admin 소유 퀴즈가 섞인 /quizzes 전체 목록을 읽을 수 없다 → 자기 소유 인덱스만 조회.
       const idx = (await Q.fb.db.ref('userQuizzes/' + S.user.uid).once('value')).val() || {};
       const ids = Object.keys(idx);
       list = (await Promise.all(ids.map(async (id) => {
@@ -281,8 +280,7 @@
       } catch (_) {}
     }
     S.quizAll = list;
-    S.hasAllRead = canReadAll;
-    if (!S.isAdmin && canReadAll && S.quizScope === 'mine') { /* default mine */ }
+    S.hasAllRead = S.isAdmin;
     if (S.isAdmin) S.quizScope = 'all';
   }
 
@@ -310,9 +308,7 @@
     $('#quizListTitle').textContent = S.isAdmin ? '퀴즈 관리 (전체)' : '퀴즈 관리';
     $('#quizListSub').textContent = S.isAdmin
       ? '모든 퀴즈를 편집·게시·휴지통 이동·복구할 수 있어요. 삭제는 모두 soft delete 로 보관돼요.'
-      : (S.perms.editAnyQuiz || S.perms.deleteAnyQuiz
-        ? '내 퀴즈와 (권한으로 허용된) 전체 퀴즈를 관리할 수 있어요. 삭제는 모두 soft delete 로 보관돼요.'
-        : '내 퀴즈를 관리할 수 있어요. 삭제는 모두 soft delete(휴지통)로 보관돼요.');
+      : '내 퀴즈를 관리할 수 있어요. 삭제는 모두 soft delete(휴지통)로 보관돼요.';
 
     let list = S.quizAll.slice();
     if (S.quizScope === 'mine' || !S.isAdmin) {
@@ -1411,11 +1407,29 @@
     host.innerHTML = '<div class="panel-head"><div><h1>✅ 회원가입 승인</h1><p class="muted small">가입하면 <strong>승인 대기</strong> 상태가 돼요. 승인해야 퀴즈를 만들거나 콘솔을 쓸 수 있어요.</p></div></div><div class="state-card" style="width:auto;padding:24px;"><span class="spinner"></span></div>';
     let sp = {}, users = {}, roles = {};
     try {
-      const [spSnap, rolesSnap] = await Promise.all([
-        Q.fb.db.ref('signupPending').once('value'),
+      let spP;
+      if (S.isAdmin) {
+        spP = Q.fb.db.ref('signupPending').once('value').then((s) => s.val() || {});
+      } else {
+        // 부관리자는 /signupPending 전체 목록을 읽을 수 없다(admin 레코드 격리) →
+        // uid 인덱스(signupQueue)로 목록만 받고, 일반 사용자 signupPending/{uid} 만 개별 조회한다.
+        spP = Q.fb.db.ref('signupQueue').once('value').then(async (qSnap) => {
+          const keys = Object.keys(qSnap.val() || {});
+          const out = {};
+          await Promise.all(keys.map(async (uid) => {
+            try {
+              const v = (await Q.fb.db.ref('signupPending/' + uid).once('value')).val();
+              if (v) out[uid] = v;
+            } catch (_) { /* 열람 불가 대상(관리자 등)은 조용히 제외 */ }
+          }));
+          return out;
+        });
+      }
+      const [spVal, rolesSnap] = await Promise.all([
+        spP,
         S.isAdmin ? Q.fb.db.ref('roles').once('value') : Promise.resolve(null),
       ]);
-      sp = spSnap.val() || {};
+      sp = spVal || {};
       if (rolesSnap) roles = rolesSnap.val() || {};
       if (S.isAdmin) users = (await Q.fb.db.ref('users').once('value')).val() || {};
     } catch (e) { toastErr('사용자 정보를 불러오지 못했어요', e); return; }
@@ -1427,11 +1441,16 @@
       (isSubOnly ? '승인 권한을 받은 부관리자예요. 대기 중인 일반 사용자 가입만 승인/거부할 수 있어요 (관리자·부관리자 계정은 불가).' : '관리자는 승인/거부/대기 3단계 전환과 휴지통(soft delete)·복구를 할 수 있어요.') + '</p></div></div>';
     html += '<div class="card pad" style="margin-bottom:14px;"><h2 class="sec-title">⏳ 승인 대기 <span class="badge ' + (pendingList.length ? 'warn' : '') + '">' + pendingList.length + '명</span></h2>';
     if (!pendingList.length) html += '<p class="small muted">대기 중인 가입 신청이 없어요.</p>';
-    else html += '<div class="queue-grid">' + pendingList.map((u) =>
-      '<div class="queue-card card" data-uid="' + Q.esc(u.uid) + '"><div class="email">' + Q.esc(u.email || '(이메일 없음)') + '</div>' +
-      '<div class="sub">이름 · ' + Q.esc(u.name || '—') + ' · 신청 ' + Q.fmtTs(u.createdAt) + '</div>' +
-      '<div class="sub mono wrap-text">' + Q.esc(u.uid) + '</div>' +
-      '<div class="row-wrap" style="margin-top:4px;"><button class="btn btn-sm btn-ok" data-uact="approve" type="button">승인</button><button class="btn btn-sm btn-danger" data-uact="reject" type="button">거부</button></div></div>').join('') + '</div>';
+    else html += '<div class="queue-grid">' + pendingList.map((u) => {
+      const adminTarget = Q.roleOf(roles[u.uid]) === 'admin';
+      const queueOps = adminTarget
+        ? '<span class="badge locked admin-lock-note" title="관리자 계정은 잠글 수 없어요">🔒 관리자 계정은 잠글 수 없어요</span>'
+        : '<button class="btn btn-sm btn-ok" data-uact="approve" type="button">승인</button><button class="btn btn-sm btn-danger" data-uact="reject" type="button">거부</button>';
+      return '<div class="queue-card card" data-uid="' + Q.esc(u.uid) + '"><div class="email">' + Q.esc(u.email || '(이메일 없음)') + '</div>' +
+        '<div class="sub">이름 · ' + Q.esc(u.name || '—') + ' · 신청 ' + Q.fmtTs(u.createdAt) + '</div>' +
+        '<div class="sub mono wrap-text">' + Q.esc(u.uid) + '</div>' +
+        '<div class="row-wrap" style="margin-top:4px;">' + queueOps + '</div></div>';
+    }).join('') + '</div>';
     html += '</div>';
 
     if (S.isAdmin) {
@@ -1453,8 +1472,14 @@
           const stBadge = isDeleted ? '<span class="badge danger">휴지통</span>' : u.status === 'approved' ? '<span class="badge ok">승인됨</span>' : u.status === 'rejected' ? '<span class="badge danger">거부됨</span>' : '<span class="badge warn">대기</span>';
           const roleBadge = '<span class="badge ' + (role === 'admin' ? 'accent' : role === 'subadmin' ? 'warn' : '') + '">' + Q.esc(Q.ROLE_LABEL[role]) + '</span>';
           const isSelf = u.uid === S.user.uid;
+          const isAdminTarget = role === 'admin';
           const ops = [];
-          if (!isDeleted) {
+          if (isAdminTarget) {
+            // 관리자 계정은 잠글 수 없다: 거부/대기/휴지통 불가 (승인·복구만 가능)
+            if (!isDeleted && u.status !== 'approved') ops.push('<button class="btn btn-xs btn-ok" data-uact="approve" data-uid="' + Q.esc(u.uid) + '" type="button">승인</button>');
+            if (isDeleted) ops.push('<button class="btn btn-xs btn-ok" data-uact="restore" data-uid="' + Q.esc(u.uid) + '" type="button">복구</button>');
+            ops.push('<span class="badge locked admin-lock-note" title="관리자 계정은 잠글 수 없어요">🔒 관리자 계정은 잠글 수 없어요</span>');
+          } else if (!isDeleted) {
             if (u.status !== 'approved') ops.push('<button class="btn btn-xs btn-ok" data-uact="approve" data-uid="' + Q.esc(u.uid) + '" type="button">승인</button>');
             if (u.status !== 'rejected') ops.push('<button class="btn btn-xs btn-danger" data-uact="reject" data-uid="' + Q.esc(u.uid) + '" type="button">거부</button>');
             if (u.status !== 'pending') ops.push('<button class="btn btn-xs" data-uact="pending" data-uid="' + Q.esc(u.uid) + '" type="button">대기로</button>');
@@ -1485,6 +1510,12 @@
     const userRec = (users && users[uid]) || null;
     const ts = Q.serverTs();
     const label = { approve: '승인', reject: '거부', pending: '승인 대기로 되돌리기', softdelete: '휴지통으로 보내기(soft delete)', restore: '복구' }[action];
+    // 관리자 계정 격리: 비관리자도, 관리자도 admin-role 계정을 거부/대기/휴지통으로 잠글 수 없다.
+    const targetRole = Q.roleOf((S.rolesMap && S.rolesMap[uid]) || null);
+    if (targetRole === 'admin' && (action === 'reject' || action === 'pending' || action === 'softdelete')) {
+      Q.toast('관리자 계정은 잠글 수 없어요', 'err');
+      return;
+    }
     if (action === 'softdelete') {
       if (!confirm('이 사용자를 휴지통으로 보낼까요?\n\nsoft delete 라서 deleted:true 로 보관되고 언제든 복구할 수 있어요.')) return;
     }
@@ -1556,13 +1587,24 @@
     host.innerHTML = '<div class="panel-head"><div><h1>🌐 IP 접근 제어</h1><p class="muted small">전역 허용/차단 목록과 퀴즈별 규칙, 비밀번호 실패 시도 제한을 관리해요. 목록에서 빼는 것도 soft delete(deleted:true)로 보관돼요.</p></div></div><div class="state-card" style="width:auto;padding:24px;"><span class="spinner"></span></div>';
     let rules = {}, sec = {}, quizzes = {};
     try {
-      const [rSnap, sSnap, qSnap] = await Promise.all([
+      const [rSnap, sSnap] = await Promise.all([
         Q.fb.db.ref('ipRules').once('value'),
         Q.fb.db.ref('settings/security').once('value'),
-        Q.fb.db.ref('quizzes').once('value').catch(() => null),
       ]);
       rules = rSnap.val() || {}; sec = sSnap.val() || {};
-      if (qSnap) quizzes = qSnap.val() || {};
+      if (S.isAdmin) {
+        const qSnap = await Q.fb.db.ref('quizzes').once('value').catch(() => null);
+        if (qSnap) quizzes = qSnap.val() || {};
+      } else {
+        // 비관리자는 /quizzes 전체 목록을 읽을 수 없다 → 자기 소유 퀴즈만 선택 가능.
+        try {
+          const idx = (await Q.fb.db.ref('userQuizzes/' + S.user.uid).once('value')).val() || {};
+          const pairs = await Promise.all(Object.keys(idx).map(async (id) => {
+            try { return [id, (await Q.fb.db.ref('quizzes/' + id).once('value')).val()]; } catch (_) { return [id, null]; }
+          }));
+          pairs.forEach(([id, v]) => { if (v) quizzes[id] = v; });
+        } catch (_) {}
+      }
     } catch (e) { toastErr('IP 설정을 불러오지 못했어요', e); return; }
     const g = rules.global || {};
     const mode = g.mode || 'off';

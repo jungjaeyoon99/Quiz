@@ -59,6 +59,9 @@ database.rules.json
 - 역할: `roles/{uid}` = `admin` | `subadmin` | `user` (없으면 user). **콘솔 전용, 클라이언트 쓰기 불가.**
 - 계층: `admin > subadmin > user`. 부모가 끈 권한은 자식이 절대 가질 수 없음 (UI 자동 연쇄 OFF + 규칙에서 강제).
 - `admin` 권한은 항상 ON (끌 수 없음). 모든 퀴즈 편집·soft delete·restore 가능.
+- **관리자 자동 승인**: `roles/{uid} === 'admin'` 인 계정은 첫 로그인 때 `users/{uid}` 행이 없어도 곧바로 `status:'approved' · deleted:false` 프로필이 만들어지고 콘솔로 들어가요(승인 대기 화면 없음). 새로 가입할 때 이미 admin 역할이 부여돼 있어도 pending 을 거치지 않고 바로 승인돼요.
+- **관리자 격리 + 자가 잠금 방지**: 비관리자(부관리자 포함, 모든 권한 ON 이어도)는 admin 계정의 `users` · `signupPending` · `roles` 레코드를 읽거나 쓰거나 승인·거부·휴지통 처리할 수 없고, admin 소유의 퀴즈·콘텐츠는 편집·삭제·복구할 수 없어요(`/quizzes` 전체 목록도 admin 전용). 부관리자 승인 대기 목록은 uid 인덱스 `signupQueue/{uid}`(admin 레코드 미포함)로만 받아요. admin 역할의 레코드는 어떤 쓰기에서도 `status:'approved' · deleted:false` 만 허용되고, `permissions/admin/*` 는 엄격한 `newData.val() === true` 로 고정돼 본인의 권한을 낮출 수 없어요. `/admin/` 사용자 관리에서는 admin 행에 `🔒 관리자 계정은 잠글 수 없어요` 잠금 표시만 보이고 거부·대기·휴지통 버튼이 없어요.
+- **외부/알 수 없는 경로 차단**: 규칙에 정의되지 않은 최상위 경로(`/unknownNode`)와 알려진 객체 노드의 알 수 없는 필드는 `$other: { ".validate": false }` 로 admin 포함 누구도 읽거나 쓸 수 없어요.
 - 기본값 OFF: 권한 매트릭스에 명시적 `true` 가 있어야 동작. 승인(`users/{uid}.status === 'approved'`)된 계정만.
 - **내보내기(.pptx · PDF · JSON)는 관리자 전용** — 매트릭스에 없음, 규칙에서 admin 외 거부.
 - **모든 삭제는 soft delete**: UI 는 `remove()`/`null` 쓰기를 쓰지 않고 `deleted:true + deletedAt + deletedBy` 를 기록.

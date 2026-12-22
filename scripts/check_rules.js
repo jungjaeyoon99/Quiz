@@ -55,7 +55,7 @@ check('roles/$uid .validate restricts to admin|subadmin|user', typeof R.roles.$u
   R.roles.$uid['.validate'].includes("'admin'") && R.roles.$uid['.validate'].includes("'subadmin'") && R.roles.$uid['.validate'].includes("'user'"));
 
 const PERM_KEYS = ['viewQuizzes', 'createQuiz', 'editOwnQuiz', 'deleteOwnQuiz', 'editAnyQuiz', 'deleteAnyQuiz', 'setQuizPassword', 'manageIpRules', 'approveUsers', 'viewLogs'];
-check('permissions.admin each key locked true via validate', PERM_KEYS.every((k) => R.permissions.admin[k] && R.permissions.admin[k]['.validate'] === 'newData.isBoolean() && newData.val() === true'));
+check('permissions.admin each key locked true via strict literal validate (newData.val() === true)', PERM_KEYS.every((k) => R.permissions.admin[k] && R.permissions.admin[k]['.validate'] === 'newData.val() === true'));
 check('permissions.subadmin has all 10 keys', PERM_KEYS.every((k) => R.permissions.subadmin[k] && R.permissions.subadmin[k]['.validate'] === 'newData.isBoolean()'));
 check('permissions.user has all 10 keys', PERM_KEYS.every((k) => R.permissions.user[k] && R.permissions.user[k]['.validate'] === 'newData.isBoolean()'));
 check('permissions export is NOT in matrix (admin-only, not delegatable)',
@@ -143,8 +143,34 @@ check('ipRules allow/block lists are NOT listable publicly (parent read requires
 check('ipRules allow/block specific entry is publicly readable (exact path only)', R.ipRules.global.block.$ipKey['.read'] === true && R.ipRules.global.allow.$ipKey['.read'] === true);
 check('settings/security is publicly readable (rate-limit config)', R.settings.security['.read'] === true);
 check('userQuizzes index is write-once (data.exists() === false) + newData.exists()', R.userQuizzes.$uid.$quizId['.write'].includes('data.exists() === false') && R.userQuizzes.$uid.$quizId['.write'].includes('newData.exists()'));
-check('signupPending readable by permitted subadmin (approveUsers)', R.signupPending['.read'].includes("child('approveUsers').val() === true"));
+check('signupPending parent .read is ADMIN only (subadmin can never list queue incl. admin rows)', typeof R.signupPending['.read'] === 'string' && R.signupPending['.read'].includes("val() === 'admin'") && !R.signupPending['.read'].includes('approveUsers'));
+check('signupPending/$uid .read: self or ADMIN or permitted subadmin (non-admin/non-subadmin target only)', typeof R.signupPending.$uid['.read'] === 'string' && R.signupPending.$uid['.read'].includes("child('approveUsers').val() === true") && R.signupPending.$uid['.read'].includes("root.child('roles').child($uid).val() !== 'admin'"));
+check('signupQueue: uid index readable by ADMIN + permitted subadmin; write-once true; admin-role uid blocked', R.signupQueue && typeof R.signupQueue['.read'] === 'string' && R.signupQueue['.read'].includes("child('approveUsers').val() === true") && R.signupQueue.$uid['.write'].includes('data.exists() === false') && R.signupQueue.$uid['.write'].includes("root.child('roles').child($uid).val() !== 'admin'") && R.signupQueue.$uid['.validate'] === "$uid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.isBoolean() && newData.val() === true");
 check('users parent .read is admin-only (subadmin uses signupPending index)', R.users['.read'].includes("val() === 'admin'") && !R.users['.read'].includes('subadmin'));
+
+/* ── admin 격리 + 자가 잠금 방지 + 외부 경로 차단 ── */
+check('quizzes parent .read is ADMIN only (non-admin cannot list admin-owned quiz rows)', typeof R.quizzes['.read'] === 'string' && R.quizzes['.read'].includes("val() === 'admin'") && !R.quizzes['.read'].includes('editAnyQuiz') && !R.quizzes['.read'].includes('manageIpRules'));
+check('quizzes/$quizId .write non-admin branch excludes admin-owned quizzes', R.quizzes.$quizId['.write'].includes("root.child('roles').child(data.child('ownerUid').val()).val() !== 'admin'"));
+check('quizzes/$quizId .read non-admin branch excludes admin-owned quizzes', R.quizzes.$quizId['.read'].includes("root.child('roles').child(data.child('ownerUid').val()).val() !== 'admin'"));
+check('quizContent/$contentKey editor branch excludes admin-owned quizzes', R.quizContent.$quizId.$contentKey['.write'].includes("root.child('roles').child(root.child('quizzes').child($quizId).child('ownerUid').val()).val() !== 'admin'") && R.quizContent.$quizId.$contentKey['.read'].includes("root.child('roles').child(root.child('quizzes').child($quizId).child('ownerUid').val()).val() !== 'admin'"));
+check('users/$uid .write: non-admin branches blocked for admin-role targets', R.users.$uid['.write'].includes("root.child('roles').child($uid).val() !== 'admin'"));
+check('users/$uid .validate: admin-role target only status approved + deleted false (anti-lockout)', R.users.$uid['.validate'].includes("(root.child('roles').child($uid).val() !== 'admin' || (newData.child('status').val() === 'approved' && newData.child('deleted').val() === false))"));
+check('signupPending/$uid .validate: admin-role target only status approved + deleted false (anti-lockout)', R.signupPending.$uid['.validate'].includes("(root.child('roles').child($uid).val() !== 'admin' || (newData.child('status').val() === 'approved' && newData.child('deleted').val() === false))"));
+check('signupPending/$uid .write: non-admin branches blocked for admin-role targets', R.signupPending.$uid['.write'].includes("root.child('roles').child($uid).val() !== 'admin'"));
+check('root $other validate:false + root read/write false (unknown external paths denied for everyone incl. ADMIN)', R.$other && R.$other['.validate'] === false && R['.read'] === false && R['.write'] === false);
+check('settings has $other validate:false (no unknown settings keys)', R.settings.$other && R.settings.$other['.validate'] === false);
+check('ipRules/quizzes/$quizId has $other validate:false', R.ipRules.quizzes.$quizId.$other && R.ipRules.quizzes.$quizId.$other['.validate'] === false);
+
+/* ADMIN 전면 접근 (users/{uid} 행 없이도) + 두 하드 불변식 */
+const ADMIN_EXPR = "auth != null && root.child('roles').child(auth.uid).val() === 'admin'";
+check('quizContent root .read grants ADMIN (can list/read all content incl. password-gated paths)', typeof R.quizContent['.read'] === 'string' && R.quizContent['.read'].includes("val() === 'admin'"));
+check('userQuizzes root .read grants ADMIN', typeof R.userQuizzes['.read'] === 'string' && R.userQuizzes['.read'].includes("val() === 'admin'"));
+check('settings root .read grants ADMIN', typeof R.settings['.read'] === 'string' && R.settings['.read'].includes("val() === 'admin'"));
+check('users/$uid .validate creation branch: ADMIN allowed directly; non-admin still forced status=pending + own email',
+  R.users.$uid['.validate'].includes('(' + ADMIN_EXPR + " || (newData.child('status').val() === 'pending' && newData.child('email').val() === auth.token.email))"));
+check('signupPending/$uid .validate creation branch: ADMIN allowed directly; non-admin still forced status=pending + own email',
+  R.signupPending.$uid['.validate'].includes('(' + ADMIN_EXPR + " || (newData.child('status').val() === 'pending' && newData.child('email').val() === auth.token.email))"));
+check('INVARIANT roles stays console-only: roles .write === false && roles/$uid .write === false (even for ADMIN)', R.roles['.write'] === false && R.roles.$uid['.write'] === false);
 
 /* expression hygiene */
 const expressions = [];
@@ -754,6 +780,8 @@ function makeRoot(opts) {
       'uid-pending': clone(SP_PENDING), 'uid-user': clone(SP_USER), 'uid-admin': Object.assign(clone(SP_PENDING), { email: 'admin@quiz.test' }),
       'uid-subadmin': Object.assign(clone(SP_PENDING), { email: 'sub@quiz.test' }),
     },
+    // 부관리자 승인 대기 uid 인덱스 (admin role uid 는 절대 포함되지 않는다)
+    signupQueue: { 'uid-pending': true, 'uid-user': true, 'uid-subadmin': true },
     quizzes: {
       'quiz-admin': clone(QUIZ_ADMIN), 'quiz-user': clone(QUIZ_USER), 'quiz-sub': clone(QUIZ_SUB),
       'quiz-deleted': clone(QUIZ_DELETED), 'quiz-pw': clone(QUIZ_PW),
@@ -820,6 +848,7 @@ function validateOnly(root, uid, rulePath, newData) {
 }
 const mkQuiz = (over) => Object.assign(clone(QUIZ_ADMIN), { updatedAt: NOW }, over || {});
 const mkUser = (over) => Object.assign(clone(USER_PENDING), { updatedAt: NOW }, over || {});
+const mkAdmin = (over) => Object.assign(clone(USER_ADMIN), { updatedAt: NOW }, over || {});
 const mkSp = (over) => Object.assign(clone(SP_PENDING), { updatedAt: NOW }, over || {});
 const mkLog = (over) => Object.assign(clone(ACCESS_LOG), { ts: NOW, deleted: false }, over || {});
 const mkAudit = (over) => Object.assign(clone(AUDIT_LOG), { ts: NOW, deleted: false }, over || {});
@@ -858,6 +887,9 @@ check('permissions: user (even ALL ON) cannot write permissions', tryWrite(R_ALL
 check('permissions: admin cannot hard delete permissions (null)', tryWrite(R_U_OFF, 'uid-admin', 'permissions', null) === false);
 check('permissions: unknown/export key rejected in matrix', tryWrite(R_U_OFF, 'uid-admin', 'permissions', (() => { const m = MATRIX(P_ALL, P_OFF); m.subadmin.export = true; return m; })()) === false && tryWrite(R_U_OFF, 'uid-admin', 'permissions', (() => { const m = MATRIX(P_OFF, P_OFF); m.user.export = true; return m; })()) === false);
 check('permissions: non-boolean perm value rejected', tryWrite(R_U_OFF, 'uid-admin', 'permissions', (() => { const m = MATRIX(P_OFF, P_OFF); m.subadmin.createQuiz = 'yes'; return m; })()) === false);
+check('permissions: admin cannot set permissions/admin/<p> = false via partial child write', PERM_KEYS.every((p) => tryWrite(R_U_OFF, 'uid-admin', 'permissions/admin/' + p, false) === false && validateOnly(R_U_OFF, 'uid-admin', 'permissions/admin/' + p, false) === false));
+check('permissions: admin cannot set permissions/admin/<p> to "true" string or 1 (strict literal true)', tryWrite(R_U_OFF, 'uid-admin', 'permissions/admin/viewQuizzes', 'true') === false && tryWrite(R_U_OFF, 'uid-admin', 'permissions/admin/viewQuizzes', 1) === false && validateOnly(R_U_OFF, 'uid-admin', 'permissions/admin/viewQuizzes', true) === true);
+check('permissions: subadmin/user (even ALL ON) cannot write permissions/admin/* child', PERM_KEYS.every((p) => tryWrite(R_SUB_ON, 'uid-subadmin', 'permissions/admin/' + p, false) === false && tryWrite(R_ALL_ON, 'uid-user', 'permissions/admin/' + p, true) === false));
 
 /* ── 5.3 users & signup approval ── */
 group('users');
@@ -888,17 +920,76 @@ check('users: subadmin cannot change user email/name/createdAt', tryWrite(R_SUB_
 check('users: user cannot list all users (parent read admin-only)', canReadPath(R_U_OFF, 'uid-user', 'users') === false && canReadPath(R_SUB_ON, 'uid-subadmin', 'users') === false && canReadPath(R_U_OFF, 'uid-admin', 'users') === true);
 check('users: own profile readable by self; other profile denied for plain user', canReadPath(R_U_OFF, 'uid-user', 'users/uid-user') === true && canReadPath(R_U_OFF, 'uid-user', 'users/uid-admin') === false);
 
+/* ── 5.3b 신규/미승인 ADMIN 자동 승인 + admin 격리 + 자가 잠금 방지 + 외부 경로 차단 ── */
+const R_ADMIN_NO_PROFILE = makeRoot({ mutate: (r) => { delete r.users['uid-admin']; delete r.signupPending['uid-admin']; } });
+const R_ADMIN_PENDING = makeRoot({ mutate: (r) => { r.users['uid-admin'].status = 'pending'; r.signupPending['uid-admin'].status = 'pending'; } });
+const R_ADMIN_DELETED = makeRoot({ mutate: (r) => { r.users['uid-admin'] = Object.assign(clone(USER_ADMIN), { deleted: true, deletedAt: T0 + 500, deletedBy: 'uid-admin' }); } });
+const R_SUB_NEW = makeRoot({ mutate: (r) => { r.roles['uid-sub-new'] = 'subadmin'; } });
+const R_SUB_PENDING_SELF = makeRoot({ perms: MATRIX(P_ALL, P_ALL), mutate: (r) => { r.roles['uid-sub-pending'] = 'subadmin'; r.users['uid-sub-pending'] = Object.assign(clone(USER_PENDING), { email: 'uid-sub-pending@quiz.test' }); r.signupPending['uid-sub-pending'] = Object.assign(clone(SP_PENDING), { email: 'uid-sub-pending@quiz.test' }); } });
+const R_ADMIN2 = makeRoot({ mutate: (r) => { r.roles['uid-admin2'] = 'admin'; r.users['uid-admin2'] = Object.assign(clone(USER_ADMIN), { email: 'admin2@quiz.test', name: '관리자2' }); } });
+
+check('users: fresh ADMIN (no users/{uid} row) creates own profile directly with status approved', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: NOW })) === true);
+check('users: fresh ADMIN creation keeps deleted=false and no deletedAt/By', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: NOW, deleted: true, deletedAt: NOW, deletedBy: 'uid-admin' })) === false && tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: NOW, deletedAt: NOW })) === false);
+check('users: fresh ADMIN creation still requires createdAt === now / updatedAt === now (schema intact)', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: T0 })) === false && tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: NOW, updatedAt: NOW - 1 })) === false);
+check('users: fresh ADMIN creation rejects invalid email / oversized name (schema intact)', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: NOW, email: 'not-an-email' })) === false && tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: NOW, name: 'x'.repeat(61) })) === false);
+check('users: ADMIN creating own admin profile with approved + deleted:false → ALLOWED', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: NOW, status: 'approved', deleted: false })) === true);
+check('users: fresh ADMIN cannot create own admin profile as pending/rejected (anti-lockout)', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: NOW, status: 'pending' })) === false && tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: NOW, status: 'rejected' })) === false);
+check('users: fresh ADMIN can approve existing pending user (update) and create a brand-new user directly as approved', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-pending', Object.assign(clone(USER_PENDING), { status: 'approved', updatedAt: NOW })) === true && tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/' + NEW_UID, mkUser({ email: NEW_EMAIL, createdAt: NOW, status: 'approved' })) === true);
+check('users: ADMIN updates own pending profile → approved (createdAt/email/name preserved)', tryWrite(R_ADMIN_PENDING, 'uid-admin', 'users/uid-admin', mkAdmin()) === true);
+check('users: ADMIN updating own admin profile with status approved, deleted false → ALLOWED', tryWrite(R_U_OFF, 'uid-admin', 'users/uid-admin', mkAdmin()) === true);
+check('users: ADMIN pending → approved DENIED when createdAt/email/name mutated', tryWrite(R_ADMIN_PENDING, 'uid-admin', 'users/uid-admin', mkAdmin({ createdAt: NOW })) === false && tryWrite(R_ADMIN_PENDING, 'uid-admin', 'users/uid-admin', mkAdmin({ email: 'other@quiz.test' })) === false && tryWrite(R_ADMIN_PENDING, 'uid-admin', 'users/uid-admin', mkAdmin({ name: '바뀐이름' })) === false);
+check('users: ADMIN cannot set own admin profile status to pending', tryWrite(R_U_OFF, 'uid-admin', 'users/uid-admin', mkAdmin({ status: 'pending' })) === false);
+check('users: ADMIN cannot set own admin profile status to rejected', tryWrite(R_U_OFF, 'uid-admin', 'users/uid-admin', mkAdmin({ status: 'rejected' })) === false);
+check('users: ADMIN cannot soft-delete own admin profile (deleted:true)', tryWrite(R_U_OFF, 'uid-admin', 'users/uid-admin', mkAdmin({ deleted: true, deletedAt: NOW, deletedBy: 'uid-admin' })) === false);
+check('users: ADMIN cannot demote / soft-delete ANOTHER admin account', tryWrite(R_ADMIN2, 'uid-admin', 'users/uid-admin2', Object.assign(clone(USER_ADMIN), { email: 'admin2@quiz.test', name: '관리자2', status: 'rejected', updatedAt: NOW })) === false && tryWrite(R_ADMIN2, 'uid-admin', 'users/uid-admin2', Object.assign(clone(USER_ADMIN), { email: 'admin2@quiz.test', name: '관리자2', deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })) === false);
+check('users: ADMIN restores own soft-deleted profile (deleted:false; deletedAt/By cleared or preserved both valid)', tryWrite(R_ADMIN_DELETED, 'uid-admin', 'users/uid-admin', mkAdmin()) === true && tryWrite(R_ADMIN_DELETED, 'uid-admin', 'users/uid-admin', mkAdmin({ deletedAt: T0 + 500, deletedBy: 'uid-admin' })) === true);
+check('users: fresh ADMIN can soft-delete / restore any non-admin user', (() => {
+  const r = makeRoot({ mutate: (rr) => { delete rr.users['uid-admin']; } });
+  return tryWrite(r, 'uid-admin', 'users/uid-user', Object.assign(clone(USER_U), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })) === true
+    && tryWrite(r, 'uid-admin', 'users/uid-deleted', Object.assign(clone(USER_DELETED), { deleted: false, updatedAt: NOW })) === true;
+})());
+check('users: non-admin (subadmin ALL ON / user) CANNOT read admin profile', canReadPath(R_SUB_ON, 'uid-subadmin', 'users/uid-admin') === false && canReadPath(R_ALL_ON, 'uid-user', 'users/uid-admin') === false);
+check('users: admin can read any user profile without own users row', canReadPath(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-admin') === true && canReadPath(R_ADMIN_NO_PROFILE, 'uid-admin', 'users/uid-user') === true);
+check('users: subadmin (even ALL ON) cannot reject/soft-delete admin record', tryWrite(R_SUB_ON, 'uid-subadmin', 'users/uid-admin', Object.assign(clone(USER_ADMIN), { status: 'rejected', updatedAt: NOW })) === false && tryWrite(R_SUB_ON, 'uid-subadmin', 'users/uid-admin', Object.assign(clone(USER_ADMIN), { deleted: true, deletedAt: NOW, deletedBy: 'uid-subadmin', updatedAt: NOW })) === false);
+check('users: subadmin (fresh, no users row) cannot self-create approved profile', tryWrite(R_SUB_NEW, 'uid-sub-new', 'users/uid-sub-new', mkUser({ email: 'uid-sub-new@quiz.test', createdAt: NOW, status: 'approved' })) === false);
+check('users: subadmin (fresh) self-signup pending still allowed', tryWrite(R_SUB_NEW, 'uid-sub-new', 'users/uid-sub-new', mkUser({ email: 'uid-sub-new@quiz.test', createdAt: NOW, status: 'pending' })) === true);
+check('users: subadmin cannot self-update pending → approved even when every permission is ON', tryWrite(R_SUB_PENDING_SELF, 'uid-sub-pending', 'users/uid-sub-pending', Object.assign(clone(USER_PENDING), { email: 'uid-sub-pending@quiz.test', status: 'approved', updatedAt: NOW })) === false);
+check('users: approved user cannot rewrite own profile / create another approved profile', tryWrite(R_U_OFF, 'uid-user', 'users/uid-user', Object.assign(clone(USER_U), { updatedAt: NOW })) === false && tryWrite(R_U_OFF, 'uid-user', 'users/uid-user2', mkUser({ email: 'user2@quiz.test', createdAt: NOW, status: 'approved' })) === false);
+
+/* unknown/external paths denied (even ADMIN) */
+check('unknown: /unknownNode write DENIED for admin (with and without users row)', tryWrite(R_U_OFF, 'uid-admin', 'unknownNode', { x: 1 }) === false && tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'unknownNode/sub', { x: 1 }) === false);
+check('unknown: /unknownNode read DENIED for admin', canReadPath(R_U_OFF, 'uid-admin', 'unknownNode') === false && canReadPath(R_ADMIN_NO_PROFILE, 'uid-admin', 'unknownNode/sub') === false);
+check('unknown: /unknownNode write DENIED for user/subadmin/unauth', tryWrite(R_ALL_ON, 'uid-user', 'unknownNode', { x: 1 }) === false && tryWrite(R_SUB_ON, 'uid-subadmin', 'unknownNode', { x: 1 }) === false && tryWrite(R_U_OFF, null, 'unknownNode', { x: 1 }) === false);
+check('unknown: unknown child on known object nodes denied ($other) — settings/evil, ipRules/quizzes/quiz-admin/evil', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'settings/evil', { x: 1 }) === false && tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'ipRules/quizzes/quiz-admin/evil', { x: 1 }) === false);
+
 group('signupPending');
 check('signupPending: self signup writes pending index', tryWrite(R_U_OFF, NEW_UID, 'signupPending/' + NEW_UID, mkSp({ email: NEW_EMAIL, createdAt: NOW })) === true);
 check('signupPending: cannot self-create approved index', tryWrite(R_U_OFF, NEW_UID, 'signupPending/' + NEW_UID, mkSp({ email: NEW_EMAIL, createdAt: NOW, status: 'approved' })) === false);
-check('signupPending: subadmin OFF cannot read queue', canReadPath(R_U_OFF, 'uid-subadmin', 'signupPending') === false);
-check('signupPending: subadmin with approveUsers reads queue WITHOUT listing /users', canReadPath(R_SUB_ON, 'uid-subadmin', 'signupPending') === true && canReadPath(R_SUB_ON, 'uid-subadmin', 'users') === false && canReadPath(R_SUB_PARTIAL, 'uid-subadmin', 'signupPending') === true);
+check('signupPending: subadmin OFF cannot read queue or records', canReadPath(R_U_OFF, 'uid-subadmin', 'signupPending') === false && canReadPath(R_U_OFF, 'uid-subadmin', 'signupPending/uid-pending') === false);
+check('signupPending: subadmin with approveUsers reads plain pending record individually, NOT the whole queue (parent) and NOT /users', canReadPath(R_SUB_ON, 'uid-subadmin', 'signupPending/uid-pending') === true && canReadPath(R_SUB_ON, 'uid-subadmin', 'signupPending') === false && canReadPath(R_SUB_ON, 'uid-subadmin', 'users') === false && canReadPath(R_SUB_PARTIAL, 'uid-subadmin', 'signupPending/uid-pending') === true);
+check('signupPending: subadmin (ALL ON) DENIED reading admin index record (signupPending/uid-admin)', canReadPath(R_SUB_ON, 'uid-subadmin', 'signupPending/uid-admin') === false && canReadPath(R_ALL_ON, 'uid-user', 'signupPending/uid-admin') === false);
+check('signupPending: subadmin cannot read another subadmin record; self reads own record only', canReadPath(R_SUB_ON, 'uid-subadmin', 'signupPending/uid-subadmin2') === false && canReadPath(R_SUB_ON, 'uid-subadmin', 'signupPending/uid-subadmin') === true /* self */ && canReadPath(R_U_OFF, 'uid-user', 'signupPending/uid-user') === true && canReadPath(R_U_OFF, 'uid-user', 'signupPending/uid-pending') === false);
 check('signupPending: plain user cannot read queue', canReadPath(R_ALL_ON, 'uid-user', 'signupPending') === false);
+check('signupPending: admin reads whole queue and admin records without users row', canReadPath(R_ADMIN_NO_PROFILE, 'uid-admin', 'signupPending') === true && canReadPath(R_ADMIN_NO_PROFILE, 'uid-admin', 'signupPending/uid-admin') === true);
 check('signupPending: subadmin with approveUsers flips plain user index', tryWrite(R_SUB_ON, 'uid-subadmin', 'signupPending/uid-pending', Object.assign(clone(SP_PENDING), { status: 'approved', updatedAt: NOW })) === true);
 check('signupPending: subadmin cannot flip admin index', tryWrite(R_SUB_ON, 'uid-subadmin', 'signupPending/uid-admin', Object.assign(clone(SP_PENDING), { email: 'admin@quiz.test', status: 'rejected', updatedAt: NOW })) === false);
 check('signupPending: subadmin cannot soft-delete index', tryWrite(R_SUB_ON, 'uid-subadmin', 'signupPending/uid-pending', Object.assign(clone(SP_PENDING), { deleted: true, deletedAt: NOW, deletedBy: 'uid-subadmin', updatedAt: NOW })) === false);
 check('signupPending: admin soft-deletes index entry', tryWrite(R_U_OFF, 'uid-admin', 'signupPending/uid-pending', Object.assign(clone(SP_PENDING), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })) === true);
 check('signupPending: admin HARD delete (null) DENIED', tryWrite(R_U_OFF, 'uid-admin', 'signupPending/uid-pending', null) === false);
+check('signupPending: fresh ADMIN creates own index directly with status approved (no users row dependency)', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'signupPending/uid-admin', mkSp({ email: 'admin@quiz.test', createdAt: NOW, status: 'approved' })) === true);
+check('signupPending: fresh ADMIN creation rejects deleted true / deletedAt (schema intact)', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'signupPending/uid-admin', mkSp({ email: 'admin@quiz.test', createdAt: NOW, status: 'approved', deleted: true, deletedAt: NOW, deletedBy: 'uid-admin' })) === false && tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'signupPending/uid-admin', mkSp({ email: 'admin@quiz.test', createdAt: NOW, status: 'approved', deletedAt: NOW })) === false);
+check('signupPending: fresh ADMIN creation rejects status pending/rejected for admin-role uid (anti-lockout)', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'signupPending/uid-admin', mkSp({ email: 'admin@quiz.test', createdAt: NOW, status: 'pending' })) === false && tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'signupPending/uid-admin', mkSp({ email: 'admin@quiz.test', createdAt: NOW, status: 'rejected' })) === false);
+check('signupPending: ADMIN updates own pending index → approved (createdAt/email/name preserved)', tryWrite(R_ADMIN_PENDING, 'uid-admin', 'signupPending/uid-admin', mkSp({ email: 'admin@quiz.test', createdAt: T0, status: 'approved' })) === true);
+check('signupPending: ADMIN cannot set own admin index to pending/rejected or deleted true', tryWrite(R_U_OFF, 'uid-admin', 'signupPending/uid-admin', mkSp({ email: 'admin@quiz.test', createdAt: T0, status: 'pending' })) === false && tryWrite(R_U_OFF, 'uid-admin', 'signupPending/uid-admin', mkSp({ email: 'admin@quiz.test', createdAt: T0, status: 'rejected' })) === false && tryWrite(R_U_OFF, 'uid-admin', 'signupPending/uid-admin', mkSp({ email: 'admin@quiz.test', createdAt: T0, status: 'approved', deleted: true, deletedAt: NOW, deletedBy: 'uid-admin' })) === false);
+check('signupPending: non-admin (user/subadmin) cannot create approved index', tryWrite(R_U_OFF, NEW_UID, 'signupPending/' + NEW_UID, mkSp({ email: NEW_EMAIL, createdAt: NOW, status: 'approved' })) === false && tryWrite(R_SUB_NEW, 'uid-sub-new', 'signupPending/uid-sub-new', mkSp({ email: 'uid-sub-new@quiz.test', createdAt: NOW, status: 'approved' })) === false);
+check('signupPending: subadmin cannot self-update pending → approved index (all perms ON)', tryWrite(R_SUB_PENDING_SELF, 'uid-sub-pending', 'signupPending/uid-sub-pending', Object.assign(clone(SP_PENDING), { email: 'uid-sub-pending@quiz.test', status: 'approved', updatedAt: NOW })) === false);
+check('signupPending: subadmin (ALL ON) cannot write admin index (approve/reject/soft-delete)', tryWrite(R_SUB_ON, 'uid-subadmin', 'signupPending/uid-admin', Object.assign(clone(SP_PENDING), { email: 'admin@quiz.test', status: 'approved', updatedAt: NOW })) === false && tryWrite(R_SUB_ON, 'uid-subadmin', 'signupPending/uid-admin', Object.assign(clone(SP_PENDING), { email: 'admin@quiz.test', deleted: true, deletedAt: NOW, deletedBy: 'uid-subadmin', updatedAt: NOW })) === false);
+
+group('signupQueue');
+check('signupQueue: self signup writes write-once true marker for plain user', tryWrite(R_U_OFF, NEW_UID, 'signupQueue/' + NEW_UID, true) === true);
+check('signupQueue: subadmin (approveUsers) lists queue; plain user / subadmin OFF / unauth denied; admin allowed', canReadPath(R_SUB_ON, 'uid-subadmin', 'signupQueue') === true && canReadPath(R_U_OFF, 'uid-user', 'signupQueue') === false && canReadPath(R_U_OFF, 'uid-subadmin', 'signupQueue') === false && canReadPath(R_U_OFF, null, 'signupQueue') === false && canReadPath(R_ADMIN_NO_PROFILE, 'uid-admin', 'signupQueue') === true);
+check('signupQueue: cannot mark admin-role uid (self or admin attempt rejected)', tryWrite(R_U_OFF, 'uid-admin', 'signupQueue/uid-admin', true) === false && tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'signupQueue/uid-admin', true) === false);
+check('signupQueue: marker is write-once true (no overwrite, no false, no null)', tryWrite(R_ALL_ON, 'uid-pending', 'signupQueue/uid-pending', true) === false && tryWrite(R_U_OFF, NEW_UID, 'signupQueue/' + NEW_UID, false) === false && tryWrite(R_U_OFF, NEW_UID, 'signupQueue/' + NEW_UID, null) === false);
 
 /* ── 5.4 quizzes: create / read / edit / soft delete / restore ── */
 group('quizzes');
@@ -928,10 +1019,10 @@ check('quizzes: subadmin OFF cannot edit any quiz', tryWrite(R_U_OFF, 'uid-subad
 check('quizzes: subadmin with editAnyQuiz edits other\'s quiz', tryWrite(R_SUB_ON, 'uid-subadmin', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === true);
 check('quizzes: subadmin with editAnyQuiz but deleteAnyQuiz OFF cannot soft-delete other\'s quiz', tryWrite(R_USER_LIMITED, 'uid-user', 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { deleted: true, deletedAt: NOW, deletedBy: 'uid-user', updatedAt: NOW })) === false);
 const R_DEL_USER = makeRoot({ perms: MATRIX(P_OFF, Object.assign({}, P_OFF, { viewQuizzes: true, deleteAnyQuiz: true })) });
-check('quizzes: user with deleteAnyQuiz soft-deletes other\'s quiz', tryWrite(R_DEL_USER, 'uid-user', 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { deleted: true, deletedAt: NOW, deletedBy: 'uid-user', updatedAt: NOW })) === true);
+check('quizzes: user with deleteAnyQuiz soft-deletes another NON-admin user\'s quiz', tryWrite(R_DEL_USER, 'uid-user', 'quizzes/quiz-sub', Object.assign(clone(QUIZ_SUB), { deleted: true, deletedAt: NOW, deletedBy: 'uid-user', updatedAt: NOW })) === true);
 check('quizzes: user with deleteAnyQuiz restores other\'s quiz', tryWrite(R_DEL_USER, 'uid-user', 'quizzes/quiz-deleted', Object.assign(clone(QUIZ_DELETED), { deleted: false, updatedAt: NOW })) === true);
-check('quizzes: soft-delete denied when deletedBy !== auth.uid', tryWrite(R_DEL_USER, 'uid-user', 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })) === false);
-check('quizzes: soft-delete denied when deletedAt !== now', tryWrite(R_DEL_USER, 'uid-user', 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { deleted: true, deletedAt: T0, deletedBy: 'uid-user', updatedAt: NOW })) === false);
+check('quizzes: soft-delete denied when deletedBy !== auth.uid', tryWrite(R_DEL_USER, 'uid-user', 'quizzes/quiz-sub', Object.assign(clone(QUIZ_SUB), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })) === false);
+check('quizzes: soft-delete denied when deletedAt !== now', tryWrite(R_DEL_USER, 'uid-user', 'quizzes/quiz-sub', Object.assign(clone(QUIZ_SUB), { deleted: true, deletedAt: T0, deletedBy: 'uid-user', updatedAt: NOW })) === false);
 check('quizzes: owner with editOwnQuiz only (no setQuizPassword) cannot change password fields', tryWrite(R_USER_LIMITED, 'uid-user', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { hasPassword: true, passwordSalt: 'saltsaltsalt', passwordUpdatedAt: NOW, updatedAt: NOW })) === true
   && tryWrite(makeRoot({ perms: MATRIX(P_OFF, Object.assign({}, P_OFF, { viewQuizzes: true, editOwnQuiz: true, createQuiz: true, deleteOwnQuiz: true })) }), 'uid-user', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { hasPassword: true, passwordSalt: 'saltsaltsalt', passwordUpdatedAt: NOW, updatedAt: NOW })) === false);
 check('quizzes: owner with setQuizPassword can set password (salt + hasPassword + timestamp)', tryWrite(R_USER_LIMITED, 'uid-user', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { hasPassword: true, passwordSalt: 'saltsaltsalt', passwordUpdatedAt: NOW, updatedAt: NOW })) === true);
@@ -950,7 +1041,29 @@ check('quizzes: anon cannot LIST quizzes', canReadPath(R_U_OFF, null, 'quizzes')
 check('quizzes: owner with a quiz permission reads own quiz; other user cannot read unpublished other quiz; all-OFF owner cannot', canReadPath(R_BASIC_USER, 'uid-user', 'quizzes/quiz-user') === true && canReadPath(R_BASIC_USER, 'uid-user2', 'quizzes/quiz-user') === false && canReadPath(R_U_OFF, 'uid-user', 'quizzes/quiz-user') === false);
 check('quizzes: subadmin OFF cannot read others quiz', canReadPath(R_U_OFF, 'uid-subadmin', 'quizzes/quiz-user') === false);
 check('quizzes: subadmin with editAnyQuiz reads others quiz', canReadPath(R_SUB_ON, 'uid-subadmin', 'quizzes/quiz-user') === true);
-check('quizzes: manageIpRules holder can list quizzes (for per-quiz IP rules)', canReadPath(R_USER_LIMITED, 'uid-user', 'quizzes') === true && canReadPath(R_U_OFF, 'uid-user', 'quizzes') === false);
+check('quizzes: ADMIN lists /quizzes; non-admin (manageIpRules/editAnyQuiz/deleteAnyQuiz ON) cannot list /quizzes', canReadPath(R_U_OFF, 'uid-admin', 'quizzes') === true && canReadPath(R_ADMIN_NO_PROFILE, 'uid-admin', 'quizzes') === true && canReadPath(R_USER_LIMITED, 'uid-user', 'quizzes') === false && canReadPath(R_SUB_ON, 'uid-subadmin', 'quizzes') === false && canReadPath(R_ALL_ON, 'uid-user', 'quizzes') === false);
+
+/* admin 소유 퀴즈 격리: 비관리자는 권한이 아무리 많아도 admin 소유 퀴즈를 편집·삭제·복구·관리할 수 없다 */
+check('quizzes: subadmin (ALL ON: editAnyQuiz) CANNOT edit admin-owned quiz', tryWrite(R_SUB_ON, 'uid-subadmin', 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { title: '하이재킹', updatedAt: NOW })) === false);
+check('quizzes: subadmin (ALL ON: deleteAnyQuiz) CANNOT soft-delete admin-owned quiz', tryWrite(R_SUB_ON, 'uid-subadmin', 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { deleted: true, deletedAt: NOW, deletedBy: 'uid-subadmin', updatedAt: NOW })) === false);
+check('quizzes: user (ALL ON) CANNOT edit or soft-delete admin-owned quiz', tryWrite(R_ALL_ON, 'uid-user', 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { title: '하이재킹', updatedAt: NOW })) === false && tryWrite(R_ALL_ON, 'uid-user', 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { deleted: true, deletedAt: NOW, deletedBy: 'uid-user', updatedAt: NOW })) === false);
+check('quizzes: subadmin (ALL ON) cannot restore an admin-owned deleted quiz', (() => {
+  const r = makeRoot({ perms: MATRIX(P_ALL, P_ALL), mutate: (rr) => { rr.quizzes['quiz-admin-del'] = Object.assign(clone(QUIZ_ADMIN), { deleted: true, deletedAt: T0, deletedBy: 'uid-admin' }); } });
+  return tryWrite(r, 'uid-subadmin', 'quizzes/quiz-admin-del', Object.assign(clone(QUIZ_ADMIN), { deleted: false, updatedAt: NOW })) === false;
+})());
+check('quizzes: subadmin (ALL ON) CANNOT read unpublished admin-owned quiz; anon /play/ still reads published admin quiz meta', (() => {
+  const r = makeRoot({ perms: MATRIX(P_ALL, P_ALL), mutate: (rr) => { rr.quizzes['quiz-admin-draft'] = mkQuiz({ title: '관리자 비공개', ownerUid: 'uid-admin', createdAt: T0, published: false, slideCount: 1 }); } });
+  return canReadPath(r, 'uid-subadmin', 'quizzes/quiz-admin-draft') === false && canReadPath(r, null, 'quizzes/quiz-admin') === true;
+})());
+check('quizContent: subadmin (ALL ON: editAnyQuiz) CANNOT read/write admin-owned quiz content; anon /play/ public read intact', (() => {
+  const r = makeRoot({ perms: MATRIX(P_ALL, P_ALL), mutate: (rr) => {
+    rr.quizContent['quiz-admin-draft'] = { public: clone(CONTENT_PUBLIC) };
+    rr.quizzes['quiz-admin-draft'] = mkQuiz({ title: '관리자 비공개', ownerUid: 'uid-admin', createdAt: T0, published: false, slideCount: 3 });
+  } });
+  return canReadPath(r, 'uid-subadmin', 'quizContent/quiz-admin-draft/public') === false
+    && tryWrite(r, 'uid-subadmin', 'quizContent/quiz-admin/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-subadmin' })) === false
+    && canReadPath(r, null, 'quizContent/quiz-admin/public') === true;
+})());
 
 /* ── 5.5 userQuizzes index ── */
 group('userQuizzes');
@@ -1128,6 +1241,224 @@ check('hierarchy: pending/rejected/deleted users blocked from every write (even 
   }
   return okP;
 })());
+
+/* ── 5.11 역할별 종합 매트릭스 (role-by-role) + ADMIN 전면 접근/격리 증명 ── */
+group('role-matrix');
+
+function withRoleDraft(root) {
+  const r = clone(root);
+  r.quizzes['quiz-draft-other'] = mkQuiz({ title: '다른 사람 임시', ownerUid: 'uid-user2', createdAt: T0, published: false, slideCount: 1 });
+  r.quizContent['quiz-draft-other'] = { public: Object.assign(clone(CONTENT_PUBLIC), { updatedBy: 'uid-user2' }) };
+  // admin 소유의 비밀번호 퀴즈(해시 콘텐츠 포함) — 비관리자는 읽기도 쓰기도 불가해야 한다
+  r.quizzes['quiz-admin-pw'] = Object.assign(clone(QUIZ_PW), { title: '관리자 비밀번호 퀴즈', ownerUid: 'uid-admin' });
+  r.quizContent['quiz-admin-pw'] = { [PW_HASH]: clone(CONTENT_PW) };
+  return r;
+}
+
+function roleProbe(root, uid) {
+  const r = withRoleDraft(root);
+  const roleVal = (uid && root.roles) ? root.roles[uid] : null;
+  const actorRole = roleVal === 'admin' ? 'admin' : roleVal === 'subadmin' ? 'subadmin' : 'user';
+  const actorEmail = uid === 'uid-admin' ? 'admin@quiz.test' : (uid === 'uid-subadmin' ? 'sub@quiz.test' : (uid === 'uid-user' ? 'user@quiz.test' : (uid ? uid + '@quiz.test' : '')));
+  const existingAdmin = root.users && root.users['uid-admin'];
+  const adminTargetNew = existingAdmin ? Object.assign(clone(existingAdmin), { status: 'rejected', updatedAt: NOW }) : mkAdmin({ createdAt: NOW, status: 'rejected' });
+  const selfRec = uid
+    ? ((root.users && root.users[uid])
+      ? Object.assign(clone(root.users[uid]), { status: 'approved', updatedAt: NOW })
+      : mkUser({ email: actorEmail, name: '관리자', createdAt: NOW, status: 'approved' }))
+    : null;
+  return {
+    readPublishedQuiz: canReadPath(root, uid, 'quizzes/quiz-admin'),
+    readUnpublishedQuizUser: canReadPath(r, uid, 'quizzes/quiz-user'),
+    readUnpublishedOther: canReadPath(r, uid, 'quizzes/quiz-draft-other'),
+    readUserList: canReadPath(root, uid, 'users'),
+    readRoles: canReadPath(root, uid, 'roles'),
+    readRolesOwn: uid ? canReadPath(root, uid, 'roles/' + uid) : false,
+    readSignupPendingList: canReadPath(root, uid, 'signupPending'),
+    readSignupPendingRecord: canReadPath(root, uid, 'signupPending/uid-pending'),
+    readSignupQueue: canReadPath(root, uid, 'signupQueue'),
+    readLogs: canReadPath(root, uid, 'accessLogs'),
+    readQuizContentRoot: canReadPath(root, uid, 'quizContent'),
+    readQuizContentQuizParent: canReadPath(root, uid, 'quizContent/quiz-pw'),
+    readQuizContentUnpublishedOther: canReadPath(r, uid, 'quizContent/quiz-draft-other/public'),
+    readQuizContentPasswordHash: canReadPath(root, uid, 'quizContent/quiz-pw/' + PW_HASH),
+    writeCreateQuiz: tryWrite(r, uid, 'quizzes/quiz-role-new', mkQuiz({ ownerUid: uid || 'nobody', createdAt: NOW, published: false, slideCount: 0 })),
+    writeEditOwnQuizUser: uid ? tryWrite(r, uid, 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) : false,
+    writeEditAdminQuiz: tryWrite(r, uid, 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { title: '역할 매트릭스', updatedAt: NOW })),
+    writeSoftDeleteAdminQuiz: tryWrite(r, uid, 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { deleted: true, deletedAt: NOW, deletedBy: uid || 'nobody', updatedAt: NOW })),
+    writeQuizContentOwnUnpublished: uid ? tryWrite(r, uid, 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: uid })) : false,
+    writeQuizContentAdminUnpublished: tryWrite(r, uid, 'quizContent/quiz-draft-other/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: uid || 'nobody' })),
+    writeQuizContentAdminPassword: tryWrite(r, uid, 'quizContent/quiz-admin-pw/' + PW_HASH, Object.assign(clone(CONTENT_PW), { updatedAt: NOW, updatedBy: uid || 'nobody' })),
+    writeApprovePendingUser: tryWrite(root, uid, 'users/uid-pending', Object.assign(clone(USER_PENDING), { status: 'approved', updatedAt: NOW })),
+    writeApproveAdminTarget: tryWrite(root, uid, 'users/uid-admin', adminTargetNew),
+    writeCreateApprovedUser: tryWrite(root, uid, 'users/' + ((uid || 'uid-newbie') + '-new'), mkUser({ email: (uid || 'uid-newbie') + '-new@quiz.test', createdAt: NOW, status: 'approved' })),
+    writeSelfApprove: selfRec ? tryWrite(root, uid, 'users/' + uid, selfRec) : false,
+    writePermissions: tryWrite(root, uid, 'permissions', MATRIX(P_ALL, Object.assign({}, P_OFF, { viewQuizzes: true }))),
+    writePermissionsAdminFalse: uid ? tryWrite(root, uid, 'permissions/admin/viewQuizzes', false) : false,
+    writeRolesAdmin: tryWrite(root, uid, 'roles/uid-user', 'admin'),
+    writeIpMode: tryWrite(root, uid, 'ipRules/global/mode', 'allow'),
+    writeSettingsSecurity: tryWrite(root, uid, 'settings/security', SEC),
+    writeAccessLog: tryWrite(root, uid, 'accessLogs/log-role-new', mkLog({ event: 'auth.login', outcome: 'ok', role: actorRole, uid: uid || '', email: actorEmail })),
+    writeAuditQuizExport: tryWrite(root, uid, 'auditLogs/aud-role-export', mkAudit({ event: 'quiz.export', actorUid: uid || '', actorEmail: actorEmail, actorRole: actorRole })),
+    writeAuditQuizEdit: tryWrite(root, uid, 'auditLogs/aud-role-edit', mkAudit({ event: 'quiz.edit', actorUid: uid || '', actorEmail: actorEmail, actorRole: actorRole })),
+    writeAuditUserApprove: tryWrite(root, uid, 'auditLogs/aud-role-approve', mkAudit({ event: 'user.approve', actorUid: uid || '', actorEmail: actorEmail, actorRole: actorRole, targetUid: 'uid-pending', targetEmail: 'pending@quiz.test' })),
+    writeUnknownRoot: tryWrite(root, uid, 'unknownNode', { x: 1 }),
+  };
+}
+
+function runRoleMatrix(label, root, uid, expected) {
+  const actual = roleProbe(root, uid);
+  for (const k of Object.keys(expected)) {
+    check(`${label}: ${k} → ${expected[k] ? 'ALLOW' : 'DENY'}`, actual[k] === expected[k], 'got ' + actual[k]);
+  }
+}
+
+/* 7개 역할: unauth / pending user / approved user / subadmin perm OFF / subadmin perm ON / admin(users 행 없음) / admin(approved 행) */
+group('role-unauth');
+runRoleMatrix('role-unauth', R_U_OFF, null, {
+  readPublishedQuiz: true, readUnpublishedQuizUser: false, readUnpublishedOther: false, readUserList: false, readRoles: false, readRolesOwn: false,
+  readSignupPendingList: false, readSignupPendingRecord: false, readSignupQueue: false, readLogs: false, readQuizContentRoot: false, readQuizContentQuizParent: false,
+  readQuizContentUnpublishedOther: false, readQuizContentPasswordHash: true,
+  writeCreateQuiz: false, writeEditOwnQuizUser: false, writeEditAdminQuiz: false, writeSoftDeleteAdminQuiz: false, writeQuizContentOwnUnpublished: false,
+  writeQuizContentAdminUnpublished: false, writeQuizContentAdminPassword: false, writeApprovePendingUser: false, writeApproveAdminTarget: false,
+  writeCreateApprovedUser: false, writeSelfApprove: false, writePermissions: false, writePermissionsAdminFalse: false, writeRolesAdmin: false,
+  writeIpMode: false, writeSettingsSecurity: false, writeAccessLog: true, writeAuditQuizExport: false, writeAuditQuizEdit: false,
+  writeAuditUserApprove: false, writeUnknownRoot: false,
+});
+
+group('role-user-pending');
+runRoleMatrix('role-user-pending', R_ALL_ON, 'uid-pending', {
+  readPublishedQuiz: true, readUnpublishedQuizUser: false, readUnpublishedOther: false, readUserList: false, readRoles: false, readRolesOwn: true,
+  readSignupPendingList: false, readSignupPendingRecord: true, readSignupQueue: false, readLogs: false, readQuizContentRoot: false, readQuizContentQuizParent: false,
+  readQuizContentUnpublishedOther: false, readQuizContentPasswordHash: true,
+  writeCreateQuiz: false, writeEditOwnQuizUser: false, writeEditAdminQuiz: false, writeSoftDeleteAdminQuiz: false, writeQuizContentOwnUnpublished: false,
+  writeQuizContentAdminUnpublished: false, writeQuizContentAdminPassword: false, writeApprovePendingUser: false, writeApproveAdminTarget: false,
+  writeCreateApprovedUser: false, writeSelfApprove: false, writePermissions: false, writePermissionsAdminFalse: false, writeRolesAdmin: false,
+  writeIpMode: false, writeSettingsSecurity: false, writeAccessLog: true, writeAuditQuizExport: false, writeAuditQuizEdit: false,
+  writeAuditUserApprove: false, writeUnknownRoot: false,
+});
+
+group('role-user-approved');
+runRoleMatrix('role-user-approved', R_BASIC_USER, 'uid-user', {
+  readPublishedQuiz: true, readUnpublishedQuizUser: true, readUnpublishedOther: false, readUserList: false, readRoles: false, readRolesOwn: true,
+  readSignupPendingList: false, readSignupPendingRecord: false, readSignupQueue: false, readLogs: false, readQuizContentRoot: false, readQuizContentQuizParent: false,
+  readQuizContentUnpublishedOther: false, readQuizContentPasswordHash: true,
+  writeCreateQuiz: true, writeEditOwnQuizUser: true, writeEditAdminQuiz: false, writeSoftDeleteAdminQuiz: false, writeQuizContentOwnUnpublished: true,
+  writeQuizContentAdminUnpublished: false, writeQuizContentAdminPassword: false, writeApprovePendingUser: false, writeApproveAdminTarget: false,
+  writeCreateApprovedUser: false, writeSelfApprove: false, writePermissions: false, writePermissionsAdminFalse: false, writeRolesAdmin: false,
+  writeIpMode: false, writeSettingsSecurity: false, writeAccessLog: true, writeAuditQuizExport: false, writeAuditQuizEdit: true,
+  writeAuditUserApprove: false, writeUnknownRoot: false,
+});
+
+group('role-subadmin-perm-OFF');
+runRoleMatrix('role-subadmin-perm-OFF', R_U_OFF, 'uid-subadmin', {
+  readPublishedQuiz: true, readUnpublishedQuizUser: false, readUnpublishedOther: false, readUserList: false, readRoles: false, readRolesOwn: true,
+  readSignupPendingList: false, readSignupPendingRecord: false, readSignupQueue: false, readLogs: false, readQuizContentRoot: false, readQuizContentQuizParent: false,
+  readQuizContentUnpublishedOther: false, readQuizContentPasswordHash: true,
+  writeCreateQuiz: false, writeEditOwnQuizUser: false, writeEditAdminQuiz: false, writeSoftDeleteAdminQuiz: false, writeQuizContentOwnUnpublished: false,
+  writeQuizContentAdminUnpublished: false, writeQuizContentAdminPassword: false, writeApprovePendingUser: false, writeApproveAdminTarget: false,
+  writeCreateApprovedUser: false, writeSelfApprove: false, writePermissions: false, writePermissionsAdminFalse: false, writeRolesAdmin: false,
+  writeIpMode: false, writeSettingsSecurity: false, writeAccessLog: true, writeAuditQuizExport: false, writeAuditQuizEdit: true,
+  writeAuditUserApprove: false, writeUnknownRoot: false,
+});
+
+group('role-subadmin-perm-ON');
+runRoleMatrix('role-subadmin-perm-ON', R_SUB_ON, 'uid-subadmin', {
+  readPublishedQuiz: true, readUnpublishedQuizUser: true, readUnpublishedOther: true, readUserList: false, readRoles: false, readRolesOwn: true,
+  readSignupPendingList: false, readSignupPendingRecord: true, readSignupQueue: true, readLogs: true, readQuizContentRoot: false, readQuizContentQuizParent: false,
+  readQuizContentUnpublishedOther: true, readQuizContentPasswordHash: true,
+  writeCreateQuiz: true, writeEditOwnQuizUser: true, writeEditAdminQuiz: false, writeSoftDeleteAdminQuiz: false, writeQuizContentOwnUnpublished: true,
+  writeQuizContentAdminUnpublished: true, writeQuizContentAdminPassword: false, writeApprovePendingUser: true, writeApproveAdminTarget: false,
+  writeCreateApprovedUser: false, writeSelfApprove: false, writePermissions: false, writePermissionsAdminFalse: false, writeRolesAdmin: false,
+  writeIpMode: true, writeSettingsSecurity: true, writeAccessLog: true, writeAuditQuizExport: false, writeAuditQuizEdit: true,
+  writeAuditUserApprove: true, writeUnknownRoot: false,
+});
+
+function adminEverywhereChecks(root, label) {
+  const adminReadPaths = [
+    'roles', 'roles/uid-user', 'permissions', 'users', 'users/uid-user', 'signupPending', 'signupPending/uid-pending',
+    'signupQueue', 'quizzes', 'quizzes/quiz-admin', 'quizzes/quiz-user', 'quizzes/quiz-deleted',
+    'quizContent', 'quizContent/quiz-pw', 'quizContent/quiz-pw/' + PW_HASH, 'quizContent/quiz-user/public',
+    'userQuizzes', 'userQuizzes/uid-user', 'accessLogs', 'auditLogs', 'ipRules', 'ipRules/global/block', 'settings', 'settings/security',
+  ];
+  const deniedReads = adminReadPaths.filter((p) => canReadPath(root, 'uid-admin', p) !== true);
+  check(`${label}: ADMIN reads every defined internal node (${adminReadPaths.length} paths incl. quizContent parent + password hash + signupQueue + settings root)`, deniedReads.length === 0, deniedReads.join(', '));
+
+  const r = clone(root);
+  r.quizzes['quiz-admin-2'] = mkQuiz({ ownerUid: 'uid-admin', createdAt: T0, published: false, slideCount: 0 });
+  r.quizzes['quiz-user-2'] = mkQuiz({ ownerUid: 'uid-user', createdAt: T0, published: false, slideCount: 0 });
+  r.accessLogs['log-admin-del'] = Object.assign(clone(ACCESS_LOG), { deleted: true, deletedAt: T0, deletedBy: 'uid-admin' });
+  r.auditLogs['aud-admin-del'] = Object.assign(clone(AUDIT_LOG), { deleted: true, deletedAt: T0, deletedBy: 'uid-admin' });
+  r.ipRules.global.allow[IP_KEY] = Object.assign({}, IP_ENTRY, { deleted: true, deletedAt: T0, deletedBy: 'uid-admin', updatedAt: T0 });
+  const hasAdminProfile = !!(root.users && root.users['uid-admin']);
+  const hasSpAdmin = !!(root.signupPending && root.signupPending['uid-admin']);
+  const writes = {
+    'users self approved+deleted=false': tryWrite(root, 'uid-admin', 'users/uid-admin', mkAdmin(hasAdminProfile ? {} : { createdAt: NOW })),
+    'users approve other pending': tryWrite(root, 'uid-admin', 'users/uid-pending', Object.assign(clone(USER_PENDING), { status: 'approved', updatedAt: NOW })),
+    'users soft-delete non-admin': tryWrite(root, 'uid-admin', 'users/uid-user', Object.assign(clone(USER_U), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })),
+    'users restore non-admin': tryWrite(root, 'uid-admin', 'users/uid-deleted', Object.assign(clone(USER_DELETED), { deleted: false, updatedAt: NOW })),
+    'signupPending self approved': tryWrite(root, 'uid-admin', 'signupPending/uid-admin', mkSp({ email: 'admin@quiz.test', createdAt: hasSpAdmin ? T0 : NOW, status: 'approved' })),
+    'signupPending approve pending': tryWrite(root, 'uid-admin', 'signupPending/uid-pending', Object.assign(clone(SP_PENDING), { status: 'approved', updatedAt: NOW })),
+    'signupPending soft-delete': tryWrite(root, 'uid-admin', 'signupPending/uid-pending', Object.assign(clone(SP_PENDING), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })),
+    'quizzes create own': tryWrite(r, 'uid-admin', 'quizzes/quiz-admin-3', mkQuiz({ ownerUid: 'uid-admin', createdAt: NOW, published: false, slideCount: 0 })),
+    'quizzes edit any': tryWrite(r, 'uid-admin', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN),
+    'quizzes soft-delete any': tryWrite(r, 'uid-admin', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })),
+    'quizzes restore any': tryWrite(r, 'uid-admin', 'quizzes/quiz-deleted', Object.assign(clone(QUIZ_DELETED), { deleted: false, updatedAt: NOW })),
+    'quizContent write public': tryWrite(r, 'uid-admin', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_EDIT), { updatedBy: 'uid-admin' })),
+    'quizContent write password hash': tryWrite(r, 'uid-admin', 'quizContent/quiz-pw/' + PW_HASH, Object.assign(clone(CONTENT_PW), { updatedAt: NOW, updatedBy: 'uid-admin' })),
+    'userQuizzes add own index': tryWrite(r, 'uid-admin', 'userQuizzes/uid-admin/quiz-admin-2', true),
+    'userQuizzes add index for other owner': tryWrite(r, 'uid-admin', 'userQuizzes/uid-user/quiz-user-2', true),
+    'permissions write matrix': tryWrite(r, 'uid-admin', 'permissions', MATRIX(P_ALL, Object.assign({}, P_OFF, { viewQuizzes: true }))),
+    'accessLogs create': tryWrite(r, 'uid-admin', 'accessLogs/log-admin-new', mkLog({ event: 'auth.login', outcome: 'ok', role: 'admin', uid: 'uid-admin', email: 'admin@quiz.test' })),
+    'accessLogs soft-delete': tryWrite(r, 'uid-admin', 'accessLogs/log-existing', Object.assign(clone(ACCESS_LOG), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin' })),
+    'accessLogs restore': tryWrite(r, 'uid-admin', 'accessLogs/log-admin-del', Object.assign(clone(ACCESS_LOG), { deleted: false })),
+    'auditLogs create (quiz.export)': tryWrite(r, 'uid-admin', 'auditLogs/aud-admin-new', mkAudit({ event: 'quiz.export' })),
+    'auditLogs soft-delete': tryWrite(r, 'uid-admin', 'auditLogs/audit-existing', Object.assign(clone(AUDIT_LOG), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin' })),
+    'auditLogs restore': tryWrite(r, 'uid-admin', 'auditLogs/aud-admin-del', Object.assign(clone(AUDIT_LOG), { deleted: false })),
+    'ipRules add entry': tryWrite(r, 'uid-admin', 'ipRules/global/block/' + IP_KEY_NEW, mkIp()),
+    'ipRules soft-delete entry': tryWrite(r, 'uid-admin', 'ipRules/global/block/' + IP_KEY, Object.assign({}, IP_ENTRY, { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })),
+    'ipRules restore entry': tryWrite(r, 'uid-admin', 'ipRules/global/allow/' + IP_KEY, Object.assign({}, IP_ENTRY, { deleted: false, updatedAt: NOW })),
+    'ipRules global mode': tryWrite(r, 'uid-admin', 'ipRules/global/mode', 'allow'),
+    'settings/security write': tryWrite(r, 'uid-admin', 'settings/security', SEC),
+  };
+  const deniedWrites = Object.keys(writes).filter((k) => writes[k] !== true);
+  check(`${label}: ADMIN can write/soft-delete/restore every defined internal node (${Object.keys(writes).length} write paths)`, deniedWrites.length === 0, deniedWrites.join(', '));
+
+  const hardDeletes = [
+    ['users/uid-user', 'users'], ['signupPending/uid-pending', 'signupPending'], ['quizzes/quiz-user', 'quizzes'],
+    ['quizContent/quiz-user/public', 'quizContent'], ['accessLogs/log-existing', 'accessLogs'], ['auditLogs/audit-existing', 'auditLogs'],
+    ['ipRules/global/block/' + IP_KEY, 'ipRules'], ['settings/security', 'settings'], ['permissions', 'permissions'],
+  ];
+  const hardDenied = hardDeletes.filter(([p]) => tryWrite(root, 'uid-admin', p, null) !== false);
+  check(`${label}: HARD delete (null) DENIED on every record path (${hardDeletes.length}) — soft delete only`, hardDenied.length === 0, hardDenied.map((x) => x[1]).join(', '));
+  check(`${label}: roles .write false + permissions/admin=false + unknown root/external path DENIED`, tryWrite(root, 'uid-admin', 'roles/uid-user', 'admin') === false && tryWrite(root, 'uid-admin', 'permissions/admin/viewQuizzes', false) === false && tryWrite(root, 'uid-admin', 'unknownNode', { x: 1 }) === false && canReadPath(root, 'uid-admin', 'unknownNode') === false);
+}
+
+group('role-admin-no-profile');
+runRoleMatrix('role-admin-no-profile', R_ADMIN_NO_PROFILE, 'uid-admin', {
+  readPublishedQuiz: true, readUnpublishedQuizUser: true, readUnpublishedOther: true, readUserList: true, readRoles: true, readRolesOwn: true,
+  readSignupPendingList: true, readSignupPendingRecord: true, readSignupQueue: true, readLogs: true, readQuizContentRoot: true, readQuizContentQuizParent: true,
+  readQuizContentUnpublishedOther: true, readQuizContentPasswordHash: true,
+  writeCreateQuiz: true, writeEditOwnQuizUser: true, writeEditAdminQuiz: true, writeSoftDeleteAdminQuiz: true, writeQuizContentOwnUnpublished: true,
+  writeQuizContentAdminUnpublished: true, writeQuizContentAdminPassword: true, writeApprovePendingUser: true, writeApproveAdminTarget: false,
+  writeCreateApprovedUser: true, writeSelfApprove: true, writePermissions: true, writePermissionsAdminFalse: false, writeRolesAdmin: false,
+  writeIpMode: true, writeSettingsSecurity: true, writeAccessLog: true, writeAuditQuizExport: true, writeAuditQuizEdit: true,
+  writeAuditUserApprove: true, writeUnknownRoot: false,
+});
+adminEverywhereChecks(R_ADMIN_NO_PROFILE, 'role-admin-no-profile');
+
+group('role-admin-approved');
+runRoleMatrix('role-admin-approved', R_U_OFF, 'uid-admin', {
+  readPublishedQuiz: true, readUnpublishedQuizUser: true, readUnpublishedOther: true, readUserList: true, readRoles: true, readRolesOwn: true,
+  readSignupPendingList: true, readSignupPendingRecord: true, readSignupQueue: true, readLogs: true, readQuizContentRoot: true, readQuizContentQuizParent: true,
+  readQuizContentUnpublishedOther: true, readQuizContentPasswordHash: true,
+  writeCreateQuiz: true, writeEditOwnQuizUser: true, writeEditAdminQuiz: true, writeSoftDeleteAdminQuiz: true, writeQuizContentOwnUnpublished: true,
+  writeQuizContentAdminUnpublished: true, writeQuizContentAdminPassword: true, writeApprovePendingUser: true, writeApproveAdminTarget: false,
+  writeCreateApprovedUser: true, writeSelfApprove: true, writePermissions: true, writePermissionsAdminFalse: false, writeRolesAdmin: false,
+  writeIpMode: true, writeSettingsSecurity: true, writeAccessLog: true, writeAuditQuizExport: true, writeAuditQuizEdit: true,
+  writeAuditUserApprove: true, writeUnknownRoot: false,
+});
+adminEverywhereChecks(R_U_OFF, 'role-admin-approved');
 
 /* ═══════════════════════════════════════════════════════════════════════════
    6. 요약

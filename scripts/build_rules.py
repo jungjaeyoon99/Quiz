@@ -112,7 +112,8 @@ perm_flags = "[" + ",".join(f"'{p}'" for p in PERMS) + "]"
 
 admin_perms_node = {}
 for p in PERMS:
-    admin_perms_node[p] = {".validate": "newData.isBoolean() && newData.val() === true"}
+    # 엄격한 리터럴 true: false · 문자열 · 누락 모두 거부 (관리자 권한은 절대 낮출 수 없다)
+    admin_perms_node[p] = {".validate": "newData.val() === true"}
 admin_perms_node["$other"] = {".validate": False}
 
 sub_cascade = " && ".join(
@@ -169,13 +170,16 @@ USER_STATUS_ENUM = "['pending','approved','rejected']"
 
 users_uid_write = (
     "newData.exists() && auth != null && ("
-    # 1) 본인 가입(최초 생성, status=pending)
+    # 1) 관리자: 승인/거부/대기/soft delete/restore 포함 전체 관리 (users/{uid} 행 없이도)
+    + ADMIN + " "
+    # 2) 비관리자는 admin 레코드를 절대 수정/승인/거부/삭제할 수 없다 (roles/{uid} === 'admin' 차단)
+    "|| (root.child('roles').child($uid).val() !== 'admin' && ("
+    # 2a) 본인 가입(최초 생성, status=pending)
     "(auth.uid === $uid && data.exists() === false && newData.child('status').val() === 'pending' && newData.child('deleted').val() === false) "
-    # 2) 관리자: 승인/거부/대기/soft delete/restore 포함 전체 관리
-    "|| " + ADMIN + " "
-    # 3) 승인 권한을 받은 subadmin: 승인 대기 중 일반 사용자만 status 변경 가능
+    # 2b) 승인 권한을 받은 subadmin: 승인 대기 중 일반 사용자만 status 변경 가능
     "|| (auth != null && " + ROLE_SUB + f" && root.child('permissions').child('subadmin').child('approveUsers').val() === true && {SELF_APPROVED} "
-    "&& data.exists() === true && data.child('status').val() === 'pending' && root.child('roles').child($uid).val() !== 'admin' && root.child('roles').child($uid).val() !== 'subadmin')"
+    "&& data.exists() === true && data.child('status').val() === 'pending' && root.child('roles').child($uid).val() !== 'subadmin')"
+    "))"
     ")"
 )
 
@@ -192,11 +196,18 @@ users_uid_validate = (
     "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
     "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
     "&& (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) "
+    # 관리자 역할(roles/{uid} === 'admin')은 절대 잠글 수 없다:
+    # 어떤 쓰기에서도 status=approved · deleted=false 만 허용 (본인/다른 관리자 모두 강등·거부·휴지통 이동 불가)
+    "&& (root.child('roles').child($uid).val() !== 'admin' || (newData.child('status').val() === 'approved' && newData.child('deleted').val() === false)) "
     # 생성 vs 수정
+    # 최초 생성(data.exists() === false):
+    #   · ADMIN 은 기존 users/{uid} 행이 없어도 status(approved 포함)를 직접 지정해 만들 수 있다
+    #     (autoApproveAdmin · 대리 승인 등). 의무 필드 형식(createdAt===now, deleted===false, deletedAt/By 없음)은 그대로.
+    #   · 그 외(본인 가입)는 반드시 status=pending && email === auth.token.email 이어야 한다.
     "&& (data.exists() === false ? ("
-    "newData.child('status').val() === 'pending' && newData.child('createdAt').val() === now && newData.child('deleted').val() === false "
+    "newData.child('createdAt').val() === now && newData.child('deleted').val() === false "
     "&& !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() "
-    "&& newData.child('email').val() === auth.token.email"
+    f"&& ({ADMIN} || (newData.child('status').val() === 'pending' && newData.child('email').val() === auth.token.email))"
     ") : ("
     "newData.child('createdAt').val() === data.child('createdAt').val() "
     "&& newData.child('email').val() === data.child('email').val() "
@@ -221,18 +232,25 @@ users = {
 
 # ── signupPending ──────────────────────────────────────────────────────────
 SP_FIELDS = "['email','name','status','createdAt','updatedAt','deleted']"
-sp_read = (
-    "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' "
-    "|| (root.child('roles').child(auth.uid).val() === 'subadmin' "
-    "&& root.child('permissions').child('subadmin').child('approveUsers').val() === true "
-    f"&& {SELF_APPROVED}))"
+# /signupPending 부모 목록 읽기는 ADMIN 전용 — 비관리자에게 admin 레코드가 섞인 전체 목록을 절대 열어주지 않는다.
+# 부관리자는 signupPending/$uid 를 (admin·subadmin 이 아닌) 대상만 개별 읽고, uid 목록은 signupQueue 인덱스로 받는다.
+sp_read_parent = ADMIN
+sp_uid_read = (
+    "auth != null && ("
+    + ADMIN + " "
+    "|| (auth.uid === $uid) "
+    + f"|| ({ROLE_SUB} && root.child('permissions').child('subadmin').child('approveUsers').val() === true && {SELF_APPROVED} "
+    "&& root.child('roles').child($uid).val() !== 'admin' && root.child('roles').child($uid).val() !== 'subadmin')"
+    ")"
 )
 sp_uid_write = (
     "newData.exists() && auth != null && ("
+    + ADMIN + " "
+    "|| (root.child('roles').child($uid).val() !== 'admin' && ("
     "(auth.uid === $uid && data.exists() === false && newData.child('status').val() === 'pending' && newData.child('deleted').val() === false) "
-    "|| " + ADMIN + " "
     "|| (auth != null && " + ROLE_SUB + f" && root.child('permissions').child('subadmin').child('approveUsers').val() === true && {SELF_APPROVED} "
-    "&& data.exists() === true && data.child('status').val() === 'pending' && root.child('roles').child($uid).val() !== 'admin' && root.child('roles').child($uid).val() !== 'subadmin')"
+    "&& data.exists() === true && data.child('status').val() === 'pending' && root.child('roles').child($uid).val() !== 'subadmin')"
+    "))"
     ")"
 )
 sp_uid_validate = (
@@ -247,10 +265,12 @@ sp_uid_validate = (
     "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
     "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
     "&& (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) "
+    # 관리자 역할(roles/{uid} === 'admin')은 절대 잠글 수 없다 (status=approved · deleted=false 만 허용)
+    "&& (root.child('roles').child($uid).val() !== 'admin' || (newData.child('status').val() === 'approved' && newData.child('deleted').val() === false)) "
     "&& (data.exists() === false ? ("
-    "newData.child('status').val() === 'pending' && newData.child('createdAt').val() === now && newData.child('deleted').val() === false "
+    "newData.child('createdAt').val() === now && newData.child('deleted').val() === false "
     "&& !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() "
-    "&& newData.child('email').val() === auth.token.email"
+    f"&& ({ADMIN} || (newData.child('status').val() === 'pending' && newData.child('email').val() === auth.token.email))"
     ") : ("
     "newData.child('createdAt').val() === data.child('createdAt').val() "
     "&& newData.child('email').val() === data.child('email').val() "
@@ -260,12 +280,38 @@ sp_uid_validate = (
     "))"
 )
 signupPending = {
-    ".read": sp_read,
+    ".read": sp_read_parent,
     "$uid": {
+        ".read": sp_uid_read,
         ".write": sp_uid_write,
         ".validate": sp_uid_validate,
         **lit(["email", "name", "status", "createdAt", "updatedAt", "deleted", "deletedAt", "deletedBy"]),
         "$other": {".validate": False},
+    },
+}
+
+# ── signupQueue (부관리자 승인 대기 uid 인덱스, write-once) ────────────────
+# /signupPending 전체 목록은 부관리자에게 열지 않는다(admin 레코드 은닉).
+# 부관리자는 이 인덱스로 uid 목록만 받고, 일반 사용자 signupPending/{uid} 만 개별 조회한다.
+# admin 역할 uid 는 인덱스에도 쓸 수 없다.
+sq_parent_read = (
+    "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' "
+    + f"|| ({ROLE_SUB} && root.child('permissions').child('subadmin').child('approveUsers').val() === true && {SELF_APPROVED}))"
+)
+signupQueue = {
+    ".read": sq_parent_read,
+    ".write": False,
+    "$uid": {
+        ".read": (
+            "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || auth.uid === $uid "
+            + f"|| ({ROLE_SUB} && root.child('permissions').child('subadmin').child('approveUsers').val() === true && {SELF_APPROVED}))"
+        ),
+        ".write": (
+            "newData.exists() && auth != null && data.exists() === false "
+            "&& (auth.uid === $uid || " + ADMIN + ") "
+            "&& root.child('roles').child($uid).val() !== 'admin'"
+        ),
+        ".validate": "$uid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.isBoolean() && newData.val() === true",
     },
 }
 
@@ -292,7 +338,7 @@ def _quiz_read():
     return (
         "(data.child('published').val() === true && data.child('deleted').val() !== true) "
         "|| (auth != null && root.child('roles').child(auth.uid).val() === 'admin') "
-        f"|| (auth != null && {APPROVED} && ((data.child('ownerUid').val() === auth.uid && {own}) || {anyq}))"
+        f"|| (auth != null && {APPROVED} && root.child('roles').child(data.child('ownerUid').val()).val() !== 'admin' && ((data.child('ownerUid').val() === auth.uid && {own}) || {anyq}))"
     )
 
 
@@ -303,8 +349,8 @@ quiz_write = (
     f"|| (data.exists() === false && {can('createQuiz')} && newData.child('ownerUid').val() === auth.uid) "
     # 수정: admin 전권 (모든 퀴즈 편집/soft delete/restore)
     f"|| (data.exists() === true && root.child('roles').child(auth.uid).val() === 'admin') "
-    # 수정: 승인된 subadmin/user — 계층/권한 가드
-    f"|| (data.exists() === true && auth != null && {APPROVED} && ("
+    # 수정: 승인된 subadmin/user — 계층/권한 가드 (관리자 소유 퀴즈는 절대 편집·삭제·복구 불가)
+    f"|| (data.exists() === true && auth != null && {APPROVED} && root.child('roles').child(data.child('ownerUid').val()).val() !== 'admin' && ("
     f"(data.child('deleted').val() !== true && ({perm('editAnyQuiz')} || (data.child('ownerUid').val() === auth.uid && {perm('editOwnQuiz')})) && newData.child('deleted').val() === false) "
     f"|| (data.child('deleted').val() !== true && newData.child('deleted').val() === true && ({perm('deleteAnyQuiz')} || (data.child('ownerUid').val() === auth.uid && {perm('deleteOwnQuiz')})) && newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid) "
     f"|| (data.child('deleted').val() === true && newData.child('deleted').val() === false && ({perm('deleteAnyQuiz')} || (data.child('ownerUid').val() === auth.uid && {perm('deleteOwnQuiz')}))) "
@@ -355,10 +401,9 @@ quiz_validate = (
     "))"
 )
 
-quizzes_read_parent = (
-    "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' "
-    f"|| (auth != null && {APPROVED} && ({perm('manageIpRules')} || {perm('editAnyQuiz')} || {perm('deleteAnyQuiz')})))"
-)
+# 전체 퀴즈 목록(/quizzes) 읽기는 ADMIN 전용 — 비관리자는 admin 소유 퀴즈가 섞인 목록을 열람할 수 없다.
+# 비관리자는 자기 userQuizzes/{uid} 인덱스 + 개별 quizzes/{id} 읽기(아래 _quiz_read)만 사용한다.
+quizzes_read_parent = ADMIN
 
 quizzes = {
     ".read": quizzes_read_parent,
@@ -379,7 +424,7 @@ qc_pub_ok = (
     "&& root.child('quizzes').child($quizId).child('deleted').val() !== true"
 )
 qc_editor = (
-    f"({APPROVED} && (({ROLE_SUB} && (root.child('permissions').child('subadmin').child('editAnyQuiz').val() === true "
+    f"({APPROVED} && root.child('roles').child(root.child('quizzes').child($quizId).child('ownerUid').val()).val() !== 'admin' && (({ROLE_SUB} && (root.child('permissions').child('subadmin').child('editAnyQuiz').val() === true "
     "|| (root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid && root.child('permissions').child('subadmin').child('editOwnQuiz').val() === true))) "
     "|| (" + ROLE_USER + " && (root.child('permissions').child('user').child('editAnyQuiz').val() === true "
     "|| (root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid && root.child('permissions').child('user').child('editOwnQuiz').val() === true)))))"
@@ -429,7 +474,8 @@ content_validate = (
 )
 slides_validate = "newData.exists() && newData.hasChildren(['0'])"
 quizContent = {
-    ".read": False,
+    # ADMIN 은 모든 퀴즈 콘텐츠(비밀번호 해시 경로 포함)를 읽을 수 있다. 공개 읽기는 $contentKey 규칙이 따로 허용.
+    ".read": ADMIN,
     ".write": False,
     "$quizId": {
         ".read": "auth != null && root.child('roles').child(auth.uid).val() === 'admin'",
@@ -454,16 +500,19 @@ quizContent = {
 }
 
 # ── userQuizzes (소유 인덱스, write-once) ──────────────────────────────────
+# 소유 인덱스: write-once(data.exists() === false) · 하드 삭제/덮어쓰기 불가.
+# ADMIN 은 기존 프로필 행과 무관하게, 소유자(quizzes/{quizId}.ownerUid === $uid)의 빠진 인덱스 항목을 추가할 수 있다.
 uq_write = (
-    "auth != null && newData.exists() && data.exists() === false && auth.uid === $uid "
+    "auth != null && newData.exists() && data.exists() === false "
     "&& newData.isBoolean() && newData.val() === true "
-    "&& root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid "
+    "&& root.child('quizzes').child($quizId).child('ownerUid').val() === $uid "
     "&& root.child('quizzes').child($quizId).child('deleted').val() === false "
-    f"&& (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && {can('createQuiz')}))"
+    f"&& ((auth.uid === $uid && {can('createQuiz')}) || {ADMIN})"
 )
 userQuizzes = {
+    ".read": ADMIN,
     "$uid": {
-        ".read": "auth != null && (auth.uid === $uid || root.child('roles').child(auth.uid).val() === 'admin')",
+        ".read": "auth != null && (auth.uid === $uid || " + ADMIN + ")",
         "$quizId": {
             ".write": uq_write,
             ".validate": "newData.isBoolean() && newData.val() === true",
@@ -695,6 +744,7 @@ ipRules = {
             ".write": False,
             "allow": ip_list_node(),
             "block": ip_list_node(),
+            "$other": {".validate": False},
         },
     },
     "$other": {".validate": False},
@@ -702,6 +752,7 @@ ipRules = {
 
 # ── settings/security ──────────────────────────────────────────────────────
 settings = {
+    ".read": ADMIN,
     "security": {
         ".read": True,
         ".write": IP_WRITE_RULE,
@@ -715,16 +766,20 @@ settings = {
         "failedWindowMinutes": {".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 1440 && newData.val() % 1 === 0"},
         "updatedAt": {".validate": "newData.isNumber() && newData.val() === now"},
         "$other": {".validate": False},
-    }
+    },
+    "$other": {".validate": False},
 }
 
 rules = {
     ".read": False,
     ".write": False,
+    # 정의되지 않은 최상위(외부) 경로는 누구도(ADMIN 포함) 읽거나 쓸 수 없다.
+    "$other": {".validate": False},
     "roles": roles,
     "permissions": permissions,
     "users": users,
     "signupPending": signupPending,
+    "signupQueue": signupQueue,
     "quizzes": quizzes,
     "quizContent": quizContent,
     "userQuizzes": userQuizzes,

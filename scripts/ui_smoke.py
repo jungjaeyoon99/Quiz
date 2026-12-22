@@ -141,7 +141,7 @@ def build_seed():
         return {"slides": slides_obj(slides), "updatedAt": T0 - 5000, "updatedBy": updater}
 
     db = {
-        "roles": {"uid-admin": "admin", "uid-sub": "subadmin", "uid-user": "user"},
+        "roles": {"uid-admin": "admin", "uid-sub": "subadmin", "uid-user": "user", "uid-fresh-admin": "admin"},
         "permissions": perms,
         "users": {
             "uid-admin": {"email": "admin@quiz.test", "name": "관리자", "status": "approved", "createdAt": T0 - 9e6, "updatedAt": T0 - 9e6, "deleted": False},
@@ -155,6 +155,7 @@ def build_seed():
             "uid-pending": {"email": "pending@quiz.test", "name": "대기자", "status": "pending", "createdAt": T0 - 60000, "updatedAt": T0 - 60000, "deleted": False},
             "uid-user": {"email": "user@quiz.test", "name": "사용자", "status": "approved", "createdAt": T0 - 7e6, "updatedAt": T0 - 7e6, "deleted": False},
         },
+        "signupQueue": {"uid-pending": True, "uid-user": True},
         "quizzes": {
             "quiz-relay": quiz_meta("quiz-relay", "릴레이 맞히기", "relay-quiz", "uid-user", relay_slides, subtitle="QUIZ", font="galmuri-bold"),
             "quiz-charades": quiz_meta("quiz-charades", "몸으로 말해요", "charades", "uid-admin", charades_slides,
@@ -215,6 +216,7 @@ def build_seed():
         "uid-sub": {"email": "sub@quiz.test", "password": "sub1234"},
         "uid-user": {"email": "user@quiz.test", "password": "user1234"},
         "uid-pending": {"email": "pending@quiz.test", "password": "pending1234"},
+        "uid-fresh-admin": {"email": "freshadmin@quiz.test", "password": "fresh1234"},
     }
     return {"db": db, "accounts": accounts}, pw_key
 
@@ -509,6 +511,8 @@ def main():
         sp = page.evaluate(f"window.__mockGet('signupPending/{new_uid}')")
         C.check("signup: users/{uid} created with status=pending & deleted=false", prof and prof["status"] == "pending" and prof["deleted"] is False, str(prof))
         C.check("signup: signupPending/{uid} created with status=pending", sp and sp["status"] == "pending")
+        sq_mark = page.evaluate(f"window.__mockGet('signupQueue/{new_uid}')")
+        C.check("signup: signupQueue/{uid} marker written true (write-once approval queue index)", sq_mark is True, str(sq_mark))
         page.wait_for_timeout(500)
         signup_logs = [o for o in ops(page) if o["path"].startswith("accessLogs/") and o["value"]["event"] == "auth.signup"]
         C.check("signup: accessLogs auth.signup written", len(signup_logs) == 1, str(len(signup_logs)))
@@ -519,6 +523,245 @@ def main():
         C.check("pending user auto-redirects to console after approval (live listener)", page.is_visible("#console"))
         # newly approved plain user has user perms from seed (viewQuizzes etc.) → console visible
         C.check("signup flow: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # A4. 역할별 UI 검증 (role-by-role): unauth · pending · approved · subadmin OFF/ON · admin(no profile/approved)
+        # ══════════════════════════════════════════════════════════════════
+        WATCH_PANEL_JS = '''
+        (function () {
+          try { window.name = (window.name || '') + 'doc:' + location.pathname + ';'; } catch (e) {}
+          document.addEventListener('DOMContentLoaded', function () {
+            ['statusPanel', 'stateDenied', 'stateNoPerms'].forEach(function (id) {
+              var n = document.getElementById(id);
+              if (!n) return;
+              var chk = function () {
+                if (!n.hidden) {
+                  try { if ((window.name || '').indexOf(id + '-visible') < 0) window.name = (window.name || '') + id + '-visible;'; } catch (e) {}
+                }
+              };
+              try { new MutationObserver(chk).observe(n, { attributes: true, attributeFilter: ['hidden'] }); } catch (e) {}
+              chk();
+            });
+          });
+        })();
+        '''
+
+        C.set_group("role-unauth")
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#stateGuest", state="visible")
+        C.check("unauth: /admin/ shows login-required screen, console hidden", page.is_visible("#stateGuest") and not page.is_visible("#console") and "로그인이 필요" in page.inner_text("#stateGuest"))
+        C.check("unauth: zero DB writes", len(ops(page)) == 0, str(ops(page)[:2]))
+        C.check("unauth: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        C.check("unauth: / shows login form only (signup + status panel hidden)", page.is_visible("#loginForm") and not page.is_visible("#signupForm") and not page.is_visible("#statusPanel"))
+        C.check("unauth: / loads with 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        C.set_group("role-user-pending")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-pending", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#stateDenied", state="visible")
+        C.check("pending user: /admin/ blocked with 승인 대기 screen (no console)", page.is_visible("#stateDenied") and "승인 대기" in page.inner_text("#deniedTitle") and not page.is_visible("#console"))
+        C.check("pending user: zero DB writes (cannot self-approve)", len(ops(page)) == 0, str(ops(page)[:2]))
+        C.check("pending user: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        C.set_group("role-user-approved")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-user", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        C.check("approved user: console opens with 일반 사용자 badge", "일반 사용자" in page.inner_text("#userRoleBadge"))
+        u_tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("approved user: tabs limited to quizzes/templates (no permissions/users/ip/logs)", u_tabs == ["quizzes", "templates"], str(u_tabs))
+        u_cards = page.evaluate("Array.from(document.querySelectorAll('#quizList .quiz-card')).map(c => c.dataset.quizId)")
+        C.check("approved user: sees only own quizzes (no admin-owned quiz rows)", sorted(u_cards) == ["quiz-deleted", "quiz-own", "quiz-relay"], str(u_cards))
+        u_reads = page.evaluate("window.__mockReads || []")
+        C.check("approved user: never reads whole /quizzes, /users, /roles, /signupPending", all(p not in u_reads for p in ("quizzes", "users", "roles", "signupPending")), str([r for r in u_reads if r in ("quizzes", "users", "roles", "signupPending")]))
+        C.check("approved user: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # subadmin with every permission OFF → no-permission screen
+        C.set_group("role-subadmin-perm-OFF")
+        seed_off = json.loads(seed_json)
+        for k in list(seed_off["db"]["permissions"]["subadmin"].keys()):
+            seed_off["db"]["permissions"]["subadmin"][k] = False
+        for k in list(seed_off["db"]["permissions"]["user"].keys()):
+            seed_off["db"]["permissions"]["user"][k] = False
+        ctx, _st = make_context(browser, json.dumps(seed_off, ensure_ascii=False), base, uid="uid-sub", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#stateNoPerms", state="visible")
+        C.check("subadmin (perm OFF): /admin/ shows no-permission screen (no console)", page.is_visible("#stateNoPerms") and "아직 부여된 권한이 없어요" in page.inner_text("#stateNoPerms") and not page.is_visible("#console"))
+        C.check("subadmin (perm OFF): zero DB writes", len(ops(page)) == 0, str(ops(page)[:2]))
+        C.check("subadmin (perm OFF): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # subadmin with every permission ON → console (no permissions tab, no admin-owned rows, queue via signupQueue)
+        C.set_group("role-subadmin-perm-ON")
+        seed_on = json.loads(seed_json)
+        for k in list(seed_on["db"]["permissions"]["subadmin"].keys()):
+            seed_on["db"]["permissions"]["subadmin"][k] = True
+        for k in list(seed_on["db"]["permissions"]["user"].keys()):
+            seed_on["db"]["permissions"]["user"][k] = True
+        ctx, _st = make_context(browser, json.dumps(seed_on, ensure_ascii=False), base, uid="uid-sub", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizEmpty", state="visible")
+        C.check("subadmin (perm ON): console opens with 부관리자 badge", "부관리자" in page.inner_text("#userRoleBadge"))
+        st_tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("subadmin (perm ON): tabs = quizzes/users/ip/logs/templates (permissions tab stays admin-only)", st_tabs == ["quizzes", "users", "ip", "logs", "templates"], str(st_tabs))
+        C.check("subadmin (perm ON): scope switch hidden + only own list (no admin-owned quiz rows)", not page.is_visible("#quizScopeSwitch") and page.is_visible("#quizEmpty") and page.locator("#quizList .quiz-card").count() == 0)
+        st_reads = page.evaluate("window.__mockReads || []")
+        C.check("subadmin (perm ON): never reads whole /quizzes, /roles, /users, /signupPending (admin isolation)", all(p not in st_reads for p in ("quizzes", "roles", "users", "signupPending")), str([r for r in st_reads if r in ("quizzes", "roles", "users", "signupPending")]))
+        page.click("#adminTabs .tab[data-tab='users']")
+        page.wait_for_selector("#tab-users .queue-card")
+        st_reads2 = page.evaluate("window.__mockReads || []")
+        C.check("subadmin (perm ON): approval queue loads via signupQueue index + per-uid signupPending (never parent signupPending/roles/users)", ("signupQueue" in st_reads2) and ("signupPending/uid-pending" in st_reads2) and all(p not in st_reads2 for p in ("signupPending", "roles", "users")), str([r for r in st_reads2 if r.startswith("signupPending") or r in ("signupQueue", "roles", "users")]))
+        C.check("subadmin (perm ON): queue shows only plain pending user, no full user table", page.locator("#tab-users .queue-card").count() == 1 and "pending@quiz.test" in page.inner_text("#tab-users .queue-card") and page.locator("#tab-users table.tbl").count() == 0)
+        n0 = len(ops(page))
+        page.locator("#tab-users .queue-card [data-uact='approve']").first.click()
+        page.wait_for_timeout(600)
+        st_ap = ops_since(page, n0)
+        C.check("subadmin (perm ON): approve writes users/uid-pending + signupPending/uid-pending approved", any(o["path"] == "users/uid-pending" and o["value"].get("status") == "approved" for o in st_ap) and any(o["path"] == "signupPending/uid-pending" and o["value"].get("status") == "approved" for o in st_ap))
+        page.click("#adminTabs .tab[data-tab='ip']")
+        page.wait_for_selector("#ipGlobalMode")
+        C.check("subadmin (perm ON): IP tab loads own quizzes only (never reads whole /quizzes)", "quizzes" not in (page.evaluate("window.__mockReads || []")))
+        no_hard_delete(page, "(subadmin perm ON session)")
+        C.check("subadmin (perm ON): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # admin with NO users/{uid} row → logs in on / → straight to /admin/, approved profile created, never sees 승인 대기
+        C.set_group("role-admin-no-profile")
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.add_init_script(WATCH_PANEL_JS)
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        page.fill("#loginEmail", "freshadmin@quiz.test")
+        page.fill("#loginPassword", "fresh1234")
+        page.click("#loginBtn")
+        page.wait_for_url("**/admin/", timeout=8000)
+        page.wait_for_selector("#console", state="visible")
+        fresh = page.evaluate("window.__mockGet('users/uid-fresh-admin')")
+        C.check("admin (no users row): login on / lands straight in /admin/ console with 관리자 badge", page.is_visible("#console") and "관리자" in page.inner_text("#userRoleBadge"))
+        C.check("admin (no users row): users/uid-fresh-admin created status=approved, deleted=false", bool(fresh) and fresh.get("status") == "approved" and fresh.get("deleted") is False, str(fresh))
+        C.check("admin (no users row): profile fields valid (email/name/createdAt/updatedAt, no deletedAt/deletedBy)", bool(fresh) and fresh.get("email") == "freshadmin@quiz.test" and fresh.get("name") == "freshadmin" and fresh.get("createdAt", 0) > T0 and fresh.get("updatedAt", 0) > T0 and "deletedAt" not in fresh and "deletedBy" not in fresh, str(fresh))
+        wname = page.evaluate("window.name")
+        C.check("admin (no users row): / never showed 승인 대기 status panel before redirect (no flash)", "statusPanel-visible" not in wname and "doc:/;" in wname, wname)
+        adm_tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("admin (no users row): all 6 tabs visible (full console access)", adm_tabs == ["quizzes", "permissions", "users", "ip", "logs", "templates"], str(adm_tabs))
+        C.check("admin (no users row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # admin with NO users/{uid} row → direct /admin/ → console, never flashes 승인 대기
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-fresh-admin", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.add_init_script(WATCH_PANEL_JS)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_timeout(300)
+        fresh2 = page.evaluate("window.__mockGet('users/uid-fresh-admin')")
+        C.check("admin (no users row): direct /admin/ opens console and creates approved profile", page.is_visible("#console") and bool(fresh2) and fresh2.get("status") == "approved" and fresh2.get("deleted") is False, str(fresh2))
+        wname2 = page.evaluate("window.name")
+        C.check("admin (no users row): /admin/ never showed stateDenied 승인 대기 screen (no flash)", "stateDenied-visible" not in wname2, wname2)
+        C.check("admin (no users row): direct /admin/ 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # admin whose users row is pending (legacy) → auto-fixed to approved preserving createdAt/email/name
+        seed_admin_pending = json.loads(seed_json)
+        seed_admin_pending["db"]["users"]["uid-admin"]["status"] = "pending"
+        ctx, _st = make_context(browser, json.dumps(seed_admin_pending, ensure_ascii=False), base, uid="uid-admin", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_timeout(300)
+        profp = page.evaluate("window.__mockGet('users/uid-admin')")
+        C.check("admin (pending users row): console opens and profile auto-fixed to approved preserving createdAt/email/name", bool(profp) and profp.get("status") == "approved" and profp.get("deleted") is False and profp.get("createdAt") == seed_admin_pending["db"]["users"]["uid-admin"]["createdAt"] and profp.get("email") == "admin@quiz.test" and profp.get("name") == "관리자", str(profp))
+        C.check("admin (pending users row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # admin whose users row is soft-deleted → restored to deleted:false + console
+        seed_admin_del = json.loads(seed_json)
+        seed_admin_del["db"]["users"]["uid-admin"]["deleted"] = True
+        seed_admin_del["db"]["users"]["uid-admin"]["deletedAt"] = T0 + 1234
+        seed_admin_del["db"]["users"]["uid-admin"]["deletedBy"] = "uid-admin"
+        ctx, _st = make_context(browser, json.dumps(seed_admin_del, ensure_ascii=False), base, uid="uid-admin", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_timeout(300)
+        profd = page.evaluate("window.__mockGet('users/uid-admin')")
+        C.check("admin (soft-deleted users row): console opens and profile restored to status=approved, deleted=false", bool(profd) and profd.get("status") == "approved" and profd.get("deleted") is False, str(profd))
+        C.check("admin (soft-deleted users row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # signup with pre-assigned admin role → approved directly (no pending race)
+        C.set_group("admin-signup-preassigned")
+        seed_pre = json.loads(seed_json)
+        pre_uid = "uid-new" + str(len(seed_pre["accounts"]) + 1)
+        seed_pre["db"]["roles"][pre_uid] = "admin"
+        ctx, _st = make_context(browser, json.dumps(seed_pre, ensure_ascii=False), base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.add_init_script(WATCH_PANEL_JS)
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        page.click("#tabSignup")
+        page.fill("#signupEmail", "preassigned@quiz.test")
+        page.fill("#signupPassword", "preass1234")
+        page.fill("#signupPassword2", "preass1234")
+        page.click("#signupBtn")
+        page.wait_for_url("**/admin/", timeout=8000)
+        page.wait_for_selector("#console", state="visible")
+        prof_pre = page.evaluate(f"window.__mockGet('users/{pre_uid}')")
+        C.check("signup (pre-assigned admin): lands in /admin/ and profile is status=approved", page.is_visible("#console") and bool(prof_pre) and prof_pre.get("status") == "approved" and prof_pre.get("deleted") is False, str(prof_pre))
+        C.check("signup (pre-assigned admin): never wrote pending signupPending/signupQueue (no race)", page.evaluate(f"window.__mockGet('signupPending/{pre_uid}')") is None and page.evaluate(f"window.__mockGet('signupQueue/{pre_uid}')") is None)
+        C.check("signup (pre-assigned admin): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # admin with approved users/{uid} row → full console + admin rows locked in users tab
+        C.set_group("role-admin-approved")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-admin", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        aa_tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("admin (approved row): console opens with 관리자 badge and all 6 tabs", "관리자" in page.inner_text("#userRoleBadge") and aa_tabs == ["quizzes", "permissions", "users", "ip", "logs", "templates"], str(aa_tabs))
+        aa_cards = page.evaluate("Array.from(document.querySelectorAll('#quizList .quiz-card')).map(c => c.dataset.quizId)")
+        C.check("admin (approved row): sees ALL quizzes incl admin-owned and soft-deleted", len(aa_cards) == 8 and "quiz-charades" in aa_cards, str(len(aa_cards)))
+        aa_reads = page.evaluate("window.__mockReads || []")
+        C.check("admin (approved row): reads whole /quizzes and /users (admin full access)", ("quizzes" in aa_reads) and ("users" in aa_reads))
+        page.click("#adminTabs .tab[data-tab='users']")
+        page.wait_for_selector("#tab-users table.tbl")
+        admin_row = page.locator("#tab-users table.tbl tr", has_text="admin@quiz.test")
+        C.check("admin (approved row): admin row shows lock badge with Korean tooltip '관리자 계정은 잠글 수 없어요'", admin_row.locator(".admin-lock-note[title='관리자 계정은 잠글 수 없어요']").count() == 1 and "관리자 계정은 잠글 수 없어요" in admin_row.inner_text())
+        C.check("admin (approved row): admin row has NO reject/pending/softdelete buttons", admin_row.locator("[data-uact='reject']").count() == 0 and admin_row.locator("[data-uact='pending']").count() == 0 and admin_row.locator("[data-uact='softdelete']").count() == 0)
+        user_row = page.locator("#tab-users table.tbl tr", has_text="user@quiz.test")
+        C.check("admin (approved row): non-admin rows keep reject/pending/softdelete buttons", user_row.locator("[data-uact='reject']").count() == 1 and user_row.locator("[data-uact='pending']").count() == 1 and user_row.locator("[data-uact='softdelete']").count() == 1)
+        C.check("admin (approved row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
         ctx.close()
 
         # ══════════════════════════════════════════════════════════════════
