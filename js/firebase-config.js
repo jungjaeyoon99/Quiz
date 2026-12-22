@@ -13,16 +13,15 @@
    6) 첫 관리자: Realtime Database 데이터 탭에서
         roles/{내 UID} = "admin"  직접 추가 (콘솔은 규칙을 우회합니다)
    ========================================================================== */
-
-window.FIREBASE_CONFIG = {
-  apiKey: 'YOUR_FIREBASE_API_KEY',
-  authDomain: 'YOUR_PROJECT_ID.firebaseapp.com',
-  databaseURL: 'https://YOUR_PROJECT_ID-default-rtdb.asia-southeast1.firebasedatabase.app',
-  projectId: 'YOUR_PROJECT_ID',
-  storageBucket: 'YOUR_PROJECT_ID.firebasestorage.app',
-  messagingSenderId: 'YOUR_SENDER_ID',
-  appId: 'YOUR_APP_ID',
-  measurementId: 'G-YOUR_MEASUREMENT_ID',
+const firebaseConfig = {
+  apiKey: "AIzaSyAR5EBoXr8F3FrWoYy-S-aPd_OgmLUi_Xg",
+  authDomain: "quiz-75889.firebaseapp.com",
+  databaseURL: "https://quiz-75889-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "quiz-75889",
+  storageBucket: "quiz-75889.firebasestorage.app",
+  messagingSenderId: "17318325365",
+  appId: "1:17318325365:web:6f573995f6e62d7401dc3c",
+  measurementId: "G-6HSWWT5R48"
 };
 
 /* /play/ 접속 IP 확인용 (2.5초 타임아웃으로 병렬 조회) */
