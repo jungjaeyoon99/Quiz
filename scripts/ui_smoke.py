@@ -27,6 +27,16 @@ os.makedirs(DOWNLOADS, exist_ok=True)
 from playwright.sync_api import sync_playwright  # noqa: E402
 
 MOCK_JS = open(os.path.join(HERE, "mock_firebase.js"), encoding="utf-8").read()
+RULE_ENGINE_JS = open(os.path.join(HERE, "rule_engine.js"), encoding="utf-8").read()
+RULES_PATH = os.path.join(REPO, "database.rules.json")
+RULES_RAW = open(RULES_PATH, encoding="utf-8").read()
+RULES_JSON = json.loads(RULES_RAW)
+RULES_SHA256 = hashlib.sha256(RULES_RAW.encode("utf-8")).hexdigest()
+# mock SDK 는 실제 database.rules.json 을 그대로 평가한다 (rule_engine.js + rules + mock_firebase.js).
+MOCK_BUNDLE_JS = (
+    "window.__QUIZ_MOCK_RULES = " + json.dumps(RULES_JSON, ensure_ascii=False) + ";\n"
+    + RULE_ENGINE_JS + "\n" + MOCK_JS
+)
 DEFAULT_VIEWPORT = {"width": 1440, "height": 900}
 T0 = 1766000000000
 
@@ -292,7 +302,7 @@ def make_context(browser, seed_json, base, uid=None, config="mock", ip_v4="203.0
                     route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body=f.read())
                 return
             if "gstatic.com/firebasejs" in url and config != "placeholder":
-                route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body=MOCK_JS)
+                route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body=MOCK_BUNDLE_JS)
                 return
             if "api.ipify.org" in url:
                 state["ip_hits"] += 1
@@ -379,6 +389,46 @@ def no_hard_delete(page, label=""):
     C.check("no hard delete (remove/null) in mock ops " + label, len(bad) == 0, str(bad[:3]))
 
 
+def denied(page):
+    """규칙 엔진이 거부한( PERMISSION_DENIED ) 읽기/쓰기 목록."""
+    return page.evaluate("window.__mockDenied || []")
+
+
+def clear_denied(page):
+    try:
+        page.evaluate("window.__mockDenied.length = 0; 0")
+    except Exception:
+        pass
+
+
+def no_denied(page, label=""):
+    """실제 database.rules.json 이 거부할 작업이 하나도 없었는지 (허용 기대 작업 전부 통과)."""
+    d = denied(page)
+    C.check("0 PERMISSION_DENIED (rules-enforced mock) " + label, len(d) == 0, str(d[:5]))
+    return d
+
+
+def sdk_read(page, path):
+    """페이지의 mock Firebase SDK 로 직접 읽기 시도 → 'ALLOW' 또는 오류 code."""
+    return page.evaluate(
+        "async (p) => { try { await firebase.database().ref(p).once('value'); return 'ALLOW'; } catch (e) { return (e && e.code) || ('ERR:' + e.message); } }",
+        path,
+    )
+
+
+def sdk_write(page, path, value=None, method="set"):
+    """페이지의 mock Firebase SDK 로 직접 쓰기 시도 → 'ALLOW' 또는 오류 code."""
+    return page.evaluate(
+        "async (a) => { try { const ref = firebase.database().ref(a.path); if (a.method === 'remove') await ref.remove(); else await ref.set(a.value); return 'ALLOW'; } catch (e) { return (e && e.code) || ('ERR:' + e.message); } }",
+        {"path": path, "value": value, "method": method},
+    )
+
+
+def wait_ops(page, js_pred, timeout=8000):
+    """window.__mockOps 에서 조건을 만족하는 작업이 생길 때까지 대기."""
+    page.wait_for_function(js_pred, timeout=timeout)
+
+
 def main():
     want_shots = "--screenshots" in sys.argv or True  # 항상 스크린샷 저장
     json_out = None
@@ -409,6 +459,7 @@ def main():
         C.check("placeholder: login button disabled (no fake writes)", page.is_disabled("#loginBtn"))
         C.check("placeholder: zero DB writes", len(ops(page)) == 0, str(ops(page)[:2]))
         C.check("placeholder: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(placeholder config)")
         ctx.close()
 
         # A1.5 Firebase 설정 감지 — 실제 firebase-config.js (const firebaseConfig + window.QUIZ_FIREBASE_CONFIG)
@@ -431,6 +482,7 @@ def main():
         C.check("real config: no setup banner, login button enabled, config notice hidden",
                 page.locator("#setupBanner").count() == 0 and not page.is_disabled("#loginBtn") and not page.is_visible("#configNotice"))
         C.check("real config: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(real config)")
         ctx.close()
 
         # raw Firebase Console snippet (const firebaseConfig only, no window assignment) → common.js fallback
@@ -443,6 +495,7 @@ def main():
         C.check("raw snippet: const firebaseConfig only → isPlaceholderConfig() false via typeof fallback",
                 page.evaluate("Quiz.isPlaceholderConfig() === false && !!Quiz.getFirebaseConfig() && Quiz.getFirebaseConfig().projectId === 'quiz-test'"))
         C.check("raw snippet: no setup banner, login enabled", page.locator("#setupBanner").count() == 0 and not page.is_disabled("#loginBtn"))
+        no_denied(page, "(raw config)")
         ctx.close()
 
         # A2. login page (mock config) — screenshot + login failure + login success redirect
@@ -489,6 +542,7 @@ def main():
         ok_logs = [v for v in db_after_login.get("accessLogs", {}).values() if v.get("event") == "auth.login" and v.get("outcome") == "ok"]
         C.check("login success: accessLogs auth.login(ok) written with role=admin (seed 1 + real 1)", len(ok_logs) == 2 and all(l["role"] == "admin" for l in ok_logs) and any(l["ts"] > T0 for l in ok_logs), str(len(ok_logs)))
         C.check("login flow: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(login flow: auth.login.fail + auth.login + admin console read)")
         ctx.close()
 
         # A3. signup → pending status panel → auto-redirect when admin approves
@@ -523,6 +577,7 @@ def main():
         C.check("pending user auto-redirects to console after approval (live listener)", page.is_visible("#console"))
         # newly approved plain user has user perms from seed (viewQuizzes etc.) → console visible
         C.check("signup flow: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(signup: users/signupPending/signupQueue + auth.signup log + approved console)")
         ctx.close()
 
         # ══════════════════════════════════════════════════════════════════
@@ -556,6 +611,7 @@ def main():
         C.check("unauth: /admin/ shows login-required screen, console hidden", page.is_visible("#stateGuest") and not page.is_visible("#console") and "로그인이 필요" in page.inner_text("#stateGuest"))
         C.check("unauth: zero DB writes", len(ops(page)) == 0, str(ops(page)[:2]))
         C.check("unauth: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(unauth /admin/)")
         ctx.close()
         ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
         errs = []
@@ -564,6 +620,7 @@ def main():
         page.wait_for_selector("#loginForm", state="visible")
         C.check("unauth: / shows login form only (signup + status panel hidden)", page.is_visible("#loginForm") and not page.is_visible("#signupForm") and not page.is_visible("#statusPanel"))
         C.check("unauth: / loads with 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(unauth /)")
         ctx.close()
 
         C.set_group("role-user-pending")
@@ -575,6 +632,7 @@ def main():
         C.check("pending user: /admin/ blocked with 승인 대기 screen (no console)", page.is_visible("#stateDenied") and "승인 대기" in page.inner_text("#deniedTitle") and not page.is_visible("#console"))
         C.check("pending user: zero DB writes (cannot self-approve)", len(ops(page)) == 0, str(ops(page)[:2]))
         C.check("pending user: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(pending user /admin/)")
         ctx.close()
 
         C.set_group("role-user-approved")
@@ -592,6 +650,7 @@ def main():
         u_reads = page.evaluate("window.__mockReads || []")
         C.check("approved user: never reads whole /quizzes, /users, /roles, /signupPending", all(p not in u_reads for p in ("quizzes", "users", "roles", "signupPending")), str([r for r in u_reads if r in ("quizzes", "users", "roles", "signupPending")]))
         C.check("approved user: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(approved user console)")
         ctx.close()
 
         # subadmin with every permission OFF → no-permission screen
@@ -609,6 +668,7 @@ def main():
         C.check("subadmin (perm OFF): /admin/ shows no-permission screen (no console)", page.is_visible("#stateNoPerms") and "아직 부여된 권한이 없어요" in page.inner_text("#stateNoPerms") and not page.is_visible("#console"))
         C.check("subadmin (perm OFF): zero DB writes", len(ops(page)) == 0, str(ops(page)[:2]))
         C.check("subadmin (perm OFF): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(subadmin perm OFF)")
         ctx.close()
 
         # subadmin with every permission ON → console (no permissions tab, no admin-owned rows, queue via signupQueue)
@@ -645,6 +705,7 @@ def main():
         C.check("subadmin (perm ON): IP tab loads own quizzes only (never reads whole /quizzes)", "quizzes" not in (page.evaluate("window.__mockReads || []")))
         no_hard_delete(page, "(subadmin perm ON session)")
         C.check("subadmin (perm ON): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(subadmin perm ON: own list + queue + approve + IP tab)")
         ctx.close()
 
         # admin with NO users/{uid} row → logs in on / → straight to /admin/, approved profile created, never sees 승인 대기
@@ -669,6 +730,7 @@ def main():
         adm_tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
         C.check("admin (no users row): all 6 tabs visible (full console access)", adm_tabs == ["quizzes", "permissions", "users", "ip", "logs", "templates"], str(adm_tabs))
         C.check("admin (no users row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(admin without users row: auto-approve creation + console)")
         ctx.close()
 
         # admin with NO users/{uid} row → direct /admin/ → console, never flashes 승인 대기
@@ -684,6 +746,7 @@ def main():
         wname2 = page.evaluate("window.name")
         C.check("admin (no users row): /admin/ never showed stateDenied 승인 대기 screen (no flash)", "stateDenied-visible" not in wname2, wname2)
         C.check("admin (no users row): direct /admin/ 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(admin without users row: direct /admin/ auto-approve)")
         ctx.close()
 
         # admin whose users row is pending (legacy) → auto-fixed to approved preserving createdAt/email/name
@@ -698,6 +761,7 @@ def main():
         profp = page.evaluate("window.__mockGet('users/uid-admin')")
         C.check("admin (pending users row): console opens and profile auto-fixed to approved preserving createdAt/email/name", bool(profp) and profp.get("status") == "approved" and profp.get("deleted") is False and profp.get("createdAt") == seed_admin_pending["db"]["users"]["uid-admin"]["createdAt"] and profp.get("email") == "admin@quiz.test" and profp.get("name") == "관리자", str(profp))
         C.check("admin (pending users row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(admin pending users row auto-fix)")
         ctx.close()
 
         # admin whose users row is soft-deleted → restored to deleted:false + console
@@ -714,6 +778,7 @@ def main():
         profd = page.evaluate("window.__mockGet('users/uid-admin')")
         C.check("admin (soft-deleted users row): console opens and profile restored to status=approved, deleted=false", bool(profd) and profd.get("status") == "approved" and profd.get("deleted") is False, str(profd))
         C.check("admin (soft-deleted users row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(admin soft-deleted users row restore)")
         ctx.close()
 
         # signup with pre-assigned admin role → approved directly (no pending race)
@@ -738,6 +803,7 @@ def main():
         C.check("signup (pre-assigned admin): lands in /admin/ and profile is status=approved", page.is_visible("#console") and bool(prof_pre) and prof_pre.get("status") == "approved" and prof_pre.get("deleted") is False, str(prof_pre))
         C.check("signup (pre-assigned admin): never wrote pending signupPending/signupQueue (no race)", page.evaluate(f"window.__mockGet('signupPending/{pre_uid}')") is None and page.evaluate(f"window.__mockGet('signupQueue/{pre_uid}')") is None)
         C.check("signup (pre-assigned admin): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(signup pre-assigned admin auto-approve)")
         ctx.close()
 
         # admin with approved users/{uid} row → full console + admin rows locked in users tab
@@ -762,6 +828,7 @@ def main():
         user_row = page.locator("#tab-users table.tbl tr", has_text="user@quiz.test")
         C.check("admin (approved row): non-admin rows keep reject/pending/softdelete buttons", user_row.locator("[data-uact='reject']").count() == 1 and user_row.locator("[data-uact='pending']").count() == 1 and user_row.locator("[data-uact='softdelete']").count() == 1)
         C.check("admin (approved row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(admin approved row)")
         ctx.close()
 
         # ══════════════════════════════════════════════════════════════════
@@ -1143,6 +1210,7 @@ def main():
         qr_rec = next((o["value"] for o in qr_ops if o["path"] == "quizzes/quiz-own"), None)
         C.check("quiz restore: deleted=false (history kept) + audit quiz.restore", bool(qr_rec) and qr_rec.get("deleted") is False and any(o["value"]["event"] == "quiz.restore" for o in qr_ops if o["path"].startswith("auditLogs/")))
         no_hard_delete(page, "(admin session)")
+        no_denied(page, "(admin full session: save/publish quiz, permissions+reauth, users approve/reject/softdelete/restore, IP mode/add/softdelete/settings, logs softdelete, quiz softdelete/restore, export audits)")
         C.check("admin session: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
         ctx.close()
 
@@ -1183,6 +1251,7 @@ def main():
         C.check("subadmin approve: writes users/uid-pending + signupPending/uid-pending approved + audit user.approve", any(o["path"] == "users/uid-pending" and o["value"]["status"] == "approved" for o in sa_ops) and any(o["path"] == "signupPending/uid-pending" and o["value"]["status"] == "approved" for o in sa_ops) and any(o["value"]["event"] == "user.approve" and o["value"]["actorRole"] == "subadmin" for o in sa_ops if o["path"].startswith("auditLogs/")))
         no_hard_delete(page, "(subadmin session)")
         C.check("subadmin session: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_denied(page, "(subadmin restricted session: queue approve)")
         ctx.close()
 
         C.set_group("user-console")
@@ -1205,6 +1274,7 @@ def main():
         page.wait_for_selector("#quizListView", state="visible")
         no_hard_delete(page, "(user session)")
         C.check("user session: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(approved user session)")
         ctx.close()
 
         # pending user → denied screen
@@ -1219,6 +1289,7 @@ def main():
         page.evaluate("window.__mockUpdate('users/uid-pending', {email:'pending@quiz.test', name:'대기자', status:'approved', createdAt:1766000000000, updatedAt:1766000000001, deleted:false}); 0")
         page.wait_for_selector("#console", state="visible", timeout=5000)
         C.check("pending user: admin approval auto-opens console in real time (no manual refresh)", page.is_visible("#console") and page.is_visible("#quizListView"))
+        no_denied(page, "(pending user after console approval live-opened)")
         ctx.close()
 
         # ══════════════════════════════════════════════════════════════════
@@ -1312,6 +1383,7 @@ def main():
         page.keyboard.press("Home") if False else None
         for _ in range(4):
             pass
+        no_denied(page, "(play relay public read + play.visit log)")
         ctx.close()
 
         # screenshot relay prompt (fresh page)
@@ -1325,6 +1397,7 @@ def main():
         clear_toasts(page)
         page.wait_for_timeout(700)
         page.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-play-relay.png"))
+        C.check("relay screenshot context: 0 permission denials", len(denied(page)) == 0, str(denied(page)[:3]))
         ctx_shot.close()
 
         # charades play
@@ -1367,6 +1440,7 @@ def main():
         page.click("#playTimerBtn")
         C.check("charades play: timer pause button toggles label", "시작" in page.inner_text("#playTimerBtn"))
         C.check("charades play: play.visit logged + 0 console errors", len([o for o in ops(page) if o["value"].get("event") == "play.visit"]) == 1 and len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(play charades public read + play.visit log)")
         ctx.close()
 
         # ── 비밀번호 퀴즈
@@ -1396,6 +1470,11 @@ def main():
         page.click("#pwSubmit")
         page.wait_for_timeout(400)
         C.check("password gate: rate limit blocks even correct password after max fails", "초과" in page.inner_text("#pwMsg") and len([o for o in ops(page) if o["value"].get("event") == "play.password.ok"]) == 0, page.inner_text("#pwMsg"))
+        # 잘못된 비밀번호 해시 경로는 규칙(qc_key_shape_read 의 data.exists())이 의도적으로 읽기를 거부한다 → 3회 실패 = 3건의 기대된 거부
+        d_wrong = denied(page)
+        C.check("password gate: wrong password hash reads are denied by rule (3 expected PERMISSION_DENIED, no content leak)", len(d_wrong) == 3 and all(x["op"] == "read" and x["path"].startswith("quizContent/quiz-pw/") for x in d_wrong), str(d_wrong[:4]))
+        clear_denied(page)
+        no_denied(page, "(password gate wrong-password context — only the 3 expected hash denies cleared)")
         ctx.close()
 
         # correct password in a fresh context (fresh localStorage)
@@ -1415,6 +1494,7 @@ def main():
         ok_logs = [o for o in ops(page) if o["value"].get("event") == "play.password.ok"]
         C.check("password gate: play.password.ok logged", len(ok_logs) == 1 and ok_logs[0]["value"]["outcome"] == "ok")
         C.check("password gate: 0 console errors (correct unlock)", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(password gate correct unlock + play.password.ok log)")
         ctx.close()
 
         # ── IP 규칙
@@ -1432,6 +1512,7 @@ def main():
         C.check("IP global block: blocked screen shown (접속이 제한된 IP)", "접속이 제한된 IP" in gt and "203.0.113.7" in gt, gt[:80])
         C.check("IP global block: player hidden", not page.is_visible("#playPlayer"))
         C.check("IP global block: play.blocked log written", any(o["value"].get("event") == "play.blocked" and o["value"]["outcome"] == "blocked" for o in ops(page)))
+        no_denied(page, "(play IP global block)")
         ctx.close()
 
         allow_seed = json.loads(seed_json)
@@ -1441,6 +1522,7 @@ def main():
         page.goto(base + "play/?q=quiz-relay")
         page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
         C.check("IP global allow (not listed): blocked", "허용 목록에 없는" in page.inner_text("#playGateCard"))
+        no_denied(page, "(play IP global allow not listed)")
         ctx.close()
 
         allow_seed["db"]["ipRules"]["global"]["allow"]["ip_203_0_113_7"] = {"ip": "203.0.113.7", "note": "허용", "deleted": False, "createdAt": T0, "updatedAt": T0}
@@ -1449,6 +1531,7 @@ def main():
         page.goto(base + "play/?q=quiz-relay")
         page.wait_for_selector("#playPlayer", state="visible", timeout=8000)
         C.check("IP global allow (listed): player opens", page.is_visible("#playPlayer"))
+        no_denied(page, "(play IP global allow listed)")
         ctx.close()
 
         # per-quiz rules
@@ -1457,12 +1540,14 @@ def main():
         page.goto(base + "play/?q=quiz-ipblock")
         page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
         C.check("IP per-quiz block: quiz-ipblock blocks IP (퀴즈의 차단 목록)", "이 퀴즈의 차단 목록" in page.inner_text("#playGateCard"))
+        no_denied(page, "(play IP per-quiz block)")
         ctx.close()
         ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
         page = open_page(ctx, [])
         page.goto(base + "play/?q=quiz-ipallow")
         page.wait_for_selector("#playPlayer", state="visible", timeout=8000)
         C.check("IP per-quiz allow: quiz-ipallow allows listed IP", page.is_visible("#playPlayer"))
+        no_denied(page, "(play IP per-quiz allow)")
         ctx.close()
         allow_noip = json.loads(seed_json)
         del allow_noip["db"]["ipRules"]["quizzes"]["quiz-ipallow"]["allow"]["ip_203_0_113_7"]
@@ -1471,6 +1556,7 @@ def main():
         page.goto(base + "play/?q=quiz-ipallow")
         page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
         C.check("IP per-quiz allow (not listed): blocked", "이 퀴즈의 허용 목록에 없는" in page.inner_text("#playGateCard"))
+        no_denied(page, "(play IP per-quiz allow not listed)")
         ctx.close()
 
         # ── IP 조회 타임아웃 (2.5s) — 학교 방화벽에서도 재생이 멈추지 않음
@@ -1487,24 +1573,35 @@ def main():
         page.wait_for_timeout(400)
         v_logs = [o for o in ops(page) if o["value"].get("event") == "play.visit"]
         C.check("IP timeout: visit log still written (graceful null ip)", len(v_logs) == 1 and v_logs[0]["value"]["ip"] == "")
+        no_denied(page, "(play IP timeout)")
         ctx.close()
 
-        # ── 게시/삭제/오류 상태
+        # ── 게시/삭제/오류 상태 (하arsh 규칙: 비게시/삭제/없는 퀴즈 메타 읽기 자체가 PERMISSION_DENIED)
         C.set_group("play-gates")
         ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
         page = open_page(ctx, [])
         page.goto(base + "play/?q=quiz-draft")
         page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
-        C.check("play draft quiz: '아직 게시되지 않은 퀴즈' gate", "게시되지 않은" in page.inner_text("#playGateCard"))
+        draft_gate = page.inner_text("#playGateCard")
+        C.check("play draft quiz (unpublished): meta read denied by rules → '퀴즈를 열 수 없어요' gate, not leakable", "퀴즈를 열 수 없어요" in draft_gate and "공유 링크" in draft_gate, draft_gate[:80])
+        d_draft = denied(page)
+        C.check("play draft quiz: exactly 1 expected PERMISSION_DENIED read (quizzes/quiz-draft) + 0 writes", d_draft == [{"op": "read", "path": "quizzes/quiz-draft", "code": "READ", "detail": ""}] and len(ops(page)) == 0, str(d_draft))
         page.goto(base + "play/?q=quiz-deleted")
         page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
-        C.check("play deleted quiz: '삭제된 퀴즈' gate", "삭제된 퀴즈" in page.inner_text("#playGateCard"))
+        deleted_gate = page.inner_text("#playGateCard")
+        C.check("play deleted quiz: meta read denied by rules → '퀴즈를 열 수 없어요' gate", "퀴즈를 열 수 없어요" in deleted_gate, deleted_gate[:80])
+        d_del = denied(page)
+        C.check("play deleted quiz: exactly 1 expected PERMISSION_DENIED read (quizzes/quiz-deleted) + 0 writes", len(d_del) == 1 and d_del[0]["op"] == "read" and d_del[0]["path"] == "quizzes/quiz-deleted" and len(ops(page)) == 0, str(d_del))
         page.goto(base + "play/?q=does-not-exist")
         page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
-        C.check("play unknown quiz: '찾을 수 없어요' gate", "찾을 수 없" in page.inner_text("#playGateCard"))
+        unknown_gate = page.inner_text("#playGateCard")
+        C.check("play unknown quiz: nonexistent meta is not readable by rules → '퀴즈를 열 수 없어요' gate", "퀴즈를 열 수 없어요" in unknown_gate, unknown_gate[:80])
+        d_unk = denied(page)
+        C.check("play unknown quiz: exactly 1 expected PERMISSION_DENIED read (quizzes/does-not-exist) + 0 writes", len(d_unk) == 1 and d_unk[0]["op"] == "read" and d_unk[0]["path"] == "quizzes/does-not-exist" and len(ops(page)) == 0, str(d_unk))
         page.goto(base + "play/")
         page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
         C.check("play without q: '주소가 올바르지 않아요' gate", "주소" in page.inner_text("#playGateCard"))
+        no_denied(page, "(play without q does no DB reads)")
         ctx.close()
 
         # ── placeholder config on /play/ (no fake writes)
@@ -1513,6 +1610,7 @@ def main():
         page.goto(base + "play/?q=quiz-relay")
         page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
         C.check("play placeholder config: Korean setup notice, no writes", "Firebase 설정이 필요해요" in page.inner_text("#playGateCard") and len(ops(page)) == 0)
+        no_denied(page, "(play placeholder config)")
         ctx.close()
 
         # ── 공통 유틸: SHA-256 일치 확인 (JS crypto.subtle vs Python hashlib)
@@ -1529,6 +1627,474 @@ def main():
         C.check("util: contentKey === sha256('quiz-content:salt:pw')", fb_hash == pw_key)
         ipk = page.evaluate("Quiz.ipKey('203.0.113.7') + '|' + Quiz.ipKey('2001:db8::1')")
         C.check("util: ipKey formats IPv4/IPv6 safely", ipk == "ip_203_0_113_7|ip_2001_db8__1", ipk)
+        no_denied(page, "(util)")
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # E. 규칙이 실제로 강제되는 mock 에서의 전체 기능 액션 커버리지
+        #    (admin with/without users row · subadmin perm ON/OFF/partial · user · pending · unauth)
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("rules-admin-no-profile-writes")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-fresh-admin", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        C.check("admin (no users row): auto-applied a users row before any action", page.evaluate("window.__mockGet('users/uid-fresh-admin') || null") is not None)
+        page.click("#newQuizBtn")
+        page.wait_for_selector("#quizEditorView", state="visible")
+        page.fill("#edTitle", "신규관리자 테스트 퀴즈")
+        page.click("#editorSaveBtn")
+        wait_ops(page, "window.__mockOps.some(o => o.path.startsWith('quizzes/') && o.value && o.value.title === '신규관리자 테스트 퀴즈')")
+        admin_new_id = page.evaluate("window.__mockOps.find(o => o.path.startsWith('quizzes/') && o.value && o.value.title === '신규관리자 테스트 퀴즈').path.split('/')[1]")
+        first_meta = page.evaluate("window.__mockOps.find(o => o.path.startsWith('quizzes/') && o.value && o.value.title === '신규관리자 테스트 퀴즈').value")
+        C.check("admin (no users row): can create quiz (quizzes + userQuizzes + quizContent + audit) with zero denials", len(ops(page)) >= 4 and first_meta.get("createdAt") == first_meta.get("updatedAt") and len(denied(page)) == 0, str(denied(page)[:3]))
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")  # second save in same session (createdAt placeholder leak regression)
+        wait_ops(page, f"window.__mockOps.length > {n_before} && window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/{admin_new_id}')")
+        second_meta = page.evaluate(f"window.__mockOps.slice({n_before}).find(o => o.path === 'quizzes/{admin_new_id}').value")
+        C.check("admin (no users row): second save succeeds and preserves numeric createdAt", second_meta.get("createdAt") == first_meta.get("createdAt") and second_meta.get("updatedAt") >= first_meta.get("updatedAt"), str(second_meta)[:160])
+        n_before = len(ops(page))
+        page.click("#editorPublishBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/{admin_new_id}' && o.value.published === true)")
+        C.check("admin (no users row): publish succeeds in same editor session", any(o["path"] == f"quizzes/{admin_new_id}" and o["value"].get("published") is True for o in ops_since(page, n_before)))
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        page.click("#adminTabs .tab[data-tab='ip']")
+        page.wait_for_selector("#ipGlobalMode")
+        page.select_option("#ipGlobalMode", "block")
+        n_before = len(ops(page))
+        page.click("#ipModeSave")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'ipRules/global/mode' && o.value === 'block')")
+        C.check("admin (no users row): IP mode write + audit ip.update allowed", any(o["path"] == "ipRules/global/mode" for o in ops_since(page, n_before)) and any(o["value"].get("event") == "ip.update" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
+        C.check("admin (no users row) writes: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_denied(page, "(admin no-profile: auto-approve, create/save/save/publish quiz, IP mode)")
+        ctx.close()
+
+        # ── subadmin ALL ON: quiz authoring + password set/change/remove (tombstone) + IP + logs + audit
+        C.set_group("subadmin-all-on-writes")
+        seed_sub_all = json.loads(seed_json)
+        for k in list(seed_sub_all["db"]["permissions"]["subadmin"].keys()):
+            seed_sub_all["db"]["permissions"]["subadmin"][k] = True
+        ctx, _st = make_context(browser, json.dumps(seed_sub_all, ensure_ascii=False), base, uid="uid-sub", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizEmpty", state="visible")
+        page.click("#newQuizBtn")
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("subadmin ALL ON: export stays admin-only (locked note)", page.is_visible("#edExportLocked") and not page.is_visible("#edExportJson"))
+        page.fill("#edTitle", "부관리자 전체권한 퀴즈")
+        page.check("#edPwEnabled")
+        page.fill("#edPwInput", "1234")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, "window.__mockOps.some(o => o.path.startsWith('quizzes/') && o.value && o.value.title === '부관리자 전체권한 퀴즈')")
+        page.wait_for_timeout(400)
+        q_ops = ops_since(page, n_before)
+        q_create = next((o for o in q_ops if o["path"].startswith("quizzes/") and o["value"].get("title") == "부관리자 전체권한 퀴즈"), None)
+        sub_qid = q_create["path"].split("/")[1] if q_create else ""
+        meta_ops = [o for o in q_ops if o["path"] == f"quizzes/{sub_qid}"]
+        final_meta = meta_ops[-1] if meta_ops else None
+        c_ops = [o for o in q_ops if o["path"].startswith(f"quizContent/{sub_qid}/")]
+        hash_key1 = c_ops[0]["path"].split("/")[2] if c_ops else ""
+        C.check("subadmin ALL ON: creates own quiz (two-step password create: hasPassword false → true) + userQuizzes index + password-hash content (64-hex key)", bool(sub_qid) and len(meta_ops) == 2 and meta_ops[0]["value"].get("hasPassword") is False and meta_ops[0]["value"].get("published") is False and final_meta["value"].get("hasPassword") is True and final_meta["value"].get("createdAt") == meta_ops[0]["value"].get("createdAt") and len(hash_key1) == 64 and any(o["path"] == f"userQuizzes/uid-sub/{sub_qid}" for o in q_ops), str([o["path"] for o in q_ops])[:200])
+        C.check("subadmin ALL ON: quiz.create audit logged", any(o["value"].get("event") == "quiz.create" and o["value"].get("actorRole") == "subadmin" for o in q_ops if o["path"].startswith("auditLogs/")))
+        created_at0 = final_meta["value"].get("createdAt") if final_meta else None
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")  # second save with password unchanged
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/{sub_qid}')")
+        page.wait_for_timeout(300)
+        second = next(o for o in ops_since(page, n_before) if o["path"] == f"quizzes/{sub_qid}")
+        C.check("subadmin ALL ON: second save keeps createdAt and writes same hash key content", second["value"].get("createdAt") == created_at0 and any(o["path"] == f"quizContent/{sub_qid}/{hash_key1}" for o in ops_since(page, n_before)))
+        n_before = len(ops(page))
+        page.click("#editorPublishBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/{sub_qid}' && o.value && o.value.published === true && o.value.hasPassword === true)")
+        C.check("subadmin ALL ON: publish (quiz.publish audit) allowed", any(o["value"].get("event") == "quiz.publish" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
+        # 비밀번호 변경 1234 → 5678: 새 해시 경로 + 이전 해시 경로 tombstone
+        page.fill("#edPwInput", "5678")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path.startsWith('quizContent/{sub_qid}/') && o.path.split('/')[2] !== '{hash_key1}' && o.path.split('/')[2] !== 'public')")
+        page.wait_for_timeout(400)
+        ch_ops = ops_since(page, n_before)
+        new_content = [o for o in ch_ops if o["path"].startswith(f"quizContent/{sub_qid}/") and o["path"].split("/")[2] not in (hash_key1, "public")]
+        hash_key2 = new_content[0]["path"].split("/")[2] if new_content else ""
+        tomb = next((o for o in ch_ops if o["path"] == f"quizContent/{sub_qid}/{hash_key1}"), None)
+        C.check("subadmin ALL ON: password change writes new 64-hex hash path", len(hash_key2) == 64 and hash_key2 != hash_key1)
+        C.check("subadmin ALL ON: password change tombstones the previous hash path (soft delete slide)", bool(tomb) and tomb["value"]["slides"]["0"].get("deleted") is True and tomb["value"]["slides"]["0"].get("deletedBy") == "uid-sub" and tomb["value"]["slides"]["0"].get("deletedAt", 0) > 0, str(tomb)[:180])
+        C.check("subadmin ALL ON: quiz.password audit logged", any(o["value"].get("event") == "quiz.password" for o in ch_ops if o["path"].startswith("auditLogs/")))
+        # 비밀번호 해제: public 경로로 돌아가고 이전 해시 경로 tombstone 은 시도하지 않는다 (규칙상 불가)
+        page.uncheck("#edPwEnabled")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizContent/{sub_qid}/public')")
+        page.wait_for_timeout(400)
+        off_ops = ops_since(page, n_before)
+        off_meta = next((o for o in off_ops if o["path"] == f"quizzes/{sub_qid}"), None)
+        C.check("subadmin ALL ON: password removal switches quiz to hasPassword=false/public content", bool(off_meta) and off_meta["value"].get("hasPassword") is False and off_meta["value"].get("passwordSalt") == "" and off_meta["value"].get("passwordUpdatedAt") == 0 and bool(off_meta["value"].get("passwordUpdatedAt") is not None))
+        C.check("subadmin ALL ON: no tombstone attempted on hash key after password removal", not any(o["path"] == f"quizContent/{sub_qid}/{hash_key2}" for o in off_ops))
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        page.wait_for_selector(f"#quizList [data-quiz-id='{sub_qid}']")
+        C.check("subadmin ALL ON: own quiz appears in list (userQuizzes index + own quiz read)", page.locator(f"#quizList [data-quiz-id='{sub_qid}']").count() == 1)
+        # IP tab (manageIpRules): mode + add + soft delete + security settings
+        page.click("#adminTabs .tab[data-tab='ip']")
+        page.wait_for_selector("#ipGlobalMode")
+        page.select_option("#ipGlobalMode", "allow")
+        n_before = len(ops(page))
+        page.click("#ipModeSave")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'ipRules/global/mode' && o.value === 'allow')")
+        C.check("subadmin ALL ON (manageIpRules): global IP mode saved", any(o["path"] == "ipRules/global/mode" and o["value"] == "allow" for o in ops_since(page, n_before)))
+        page.wait_for_selector("[data-ipinput='global:allow']")
+        page.fill("[data-ipinput='global:allow']", "192.0.2.55")
+        page.fill("[data-ipnote='global:allow']", "부관리자 허용")
+        n_before = len(ops(page))
+        page.locator("[data-ipact='add'][data-scope='global'][data-list='allow']").click()
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'ipRules/global/allow/ip_192_0_2_55')")
+        page.wait_for_timeout(300)
+        add_op = next((o for o in ops_since(page, n_before) if o["path"] == "ipRules/global/allow/ip_192_0_2_55"), None)
+        C.check("subadmin ALL ON (manageIpRules): IP allow entry created (createdAt=updatedAt=now)", bool(add_op) and add_op["value"].get("deleted") is False and add_op["value"].get("createdAt") == add_op["value"].get("updatedAt") and add_op["value"].get("createdAt", 0) > T0)
+        n_before = len(ops(page))
+        page.locator("[data-ipact='softdelete'][data-scope='global'][data-list='allow']").first.click()
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path.startsWith('ipRules/global/allow/') && o.value && o.value.deleted === true)")
+        C.check("subadmin ALL ON (manageIpRules): IP entry soft delete allowed + audit ip.update", any(o["value"].get("event") == "ip.update" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
+        page.wait_for_timeout(300)
+        page.fill("#ipMaxFail", "5")
+        page.fill("#ipFailWindow", "12")
+        n_before = len(ops(page))
+        page.click("#ipSecSave")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'settings/security')")
+        C.check("subadmin ALL ON (manageIpRules): settings/security saved + audit settings.update", any(o["path"] == "settings/security" and o["value"]["maxFailedPasswordAttempts"] == 5 for o in ops_since(page, n_before)) and any(o["value"].get("event") == "settings.update" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
+        # logs tab (viewLogs): read logs + block IP from log
+        page.click("#adminTabs .tab[data-tab='logs']")
+        page.wait_for_selector("#logList .log-card", timeout=8000)
+        C.check("subadmin ALL ON (viewLogs): access logs readable", page.locator("#logList .log-card").count() >= 2)
+        n_before = len(ops(page))
+        page.locator("#logList .log-card [data-logact='blockip']").first.click()
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path.startsWith('ipRules/global/block/'))")
+        C.check("subadmin ALL ON (manageIpRules): block IP from log card allowed + audit ip.update", any(o["value"].get("event") == "ip.update" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
+        page.wait_for_timeout(300)
+        page.click("#logSubSeg [data-logsub='audit']")
+        page.wait_for_selector("#logList .log-card")
+        C.check("subadmin ALL ON (viewLogs): audit logs readable", page.locator("#logList .log-card").count() >= 1)
+        C.check("subadmin ALL ON writes: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_hard_delete(page, "(subadmin ALL ON writes)")
+        no_denied(page, "(subadmin ALL ON: quiz create/save/publish/password change+tombstone/remove, IP mode/add/softdelete/settings, logs blockip)")
+        ctx.close()
+
+        # ── fresh signup → subadmin approves (users.createdAt === signupPending.createdAt from one multi-path update)
+        C.set_group("signup-then-subadmin-approve")
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        page.click("#tabSignup")
+        page.fill("#signupEmail", "fresh@quiz.test")
+        page.fill("#signupPassword", "fresh1234")
+        page.fill("#signupPassword2", "fresh1234")
+        page.click("#signupBtn")
+        page.wait_for_selector("#statusPanel", state="visible", timeout=8000)
+        page.wait_for_timeout(500)
+        new_uid = page.evaluate("window.firebase.auth().currentUser.uid")
+        prof_new = page.evaluate(f"window.__mockGet('users/{new_uid}')")
+        sp_new = page.evaluate(f"window.__mockGet('signupPending/{new_uid}')")
+        C.check("fresh signup: users + signupPending created with identical server createdAt (single multi-path update)", bool(prof_new) and bool(sp_new) and prof_new.get("status") == "pending" and sp_new.get("status") == "pending" and prof_new.get("createdAt") == sp_new.get("createdAt") and prof_new.get("updatedAt") == sp_new.get("updatedAt"), str((prof_new, sp_new)))
+        C.check("fresh signup: signupQueue index true + auth.signup log written", page.evaluate(f"window.__mockGet('signupQueue/{new_uid}')") is True and any(isinstance(o.get("value"), dict) and o["value"].get("event") == "auth.signup" for o in ops(page)))
+        no_denied(page, "(fresh signup multi-path write + signupQueue + auth.signup log)")
+        # 로그아웃 → 부관리자 로그인 (같은 탭 = 같은 mock DB 세션)
+        page.click("#logoutBtn")
+        page.wait_for_selector("#loginForm", state="visible")
+        page.fill("#loginEmail", "sub@quiz.test")
+        page.fill("#loginPassword", "sub1234")
+        page.click("#loginBtn")
+        page.wait_for_url("**/admin/", timeout=8000)
+        page.wait_for_selector("#console", state="visible")
+        page.click("#adminTabs .tab[data-tab='users']")
+        page.wait_for_selector("#tab-users .queue-card")
+        fresh_card = page.locator("#tab-users .queue-card", has_text="fresh@quiz.test")
+        C.check("fresh signup: pending user appears in subadmin queue via signupQueue index", fresh_card.count() == 1)
+        n_before = len(ops(page))
+        fresh_card.locator("[data-uact='approve']").click()
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'users/{new_uid}' && o.value && o.value.status === 'approved')")
+        page.wait_for_timeout(400)
+        ap_ops = ops_since(page, n_before)
+        approved_user = next((o["value"] for o in ap_ops if o["path"] == f"users/{new_uid}"), None)
+        approved_sp = next((o["value"] for o in ap_ops if o["path"] == f"signupPending/{new_uid}"), None)
+        C.check("subadmin approves freshly signed-up user: users + signupPending approved with createdAt preserved", bool(approved_user) and approved_user.get("status") == "approved" and approved_user.get("createdAt") == prof_new.get("createdAt") and bool(approved_sp) and approved_sp.get("status") == "approved" and approved_sp.get("createdAt") == sp_new.get("createdAt"), str((approved_user, approved_sp))[:220])
+        C.check("subadmin approves freshly signed-up user: audit user.approve (actorRole subadmin)", any(o["value"].get("event") == "user.approve" and o["value"].get("actorRole") == "subadmin" and o["value"].get("targetUid") == new_uid for o in ap_ops if o["path"].startswith("auditLogs/")))
+        C.check("signup-then-approve flow: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_denied(page, "(subadmin approves fresh signup: users + signupPending + audit)")
+        ctx.close()
+
+        # ── permission combination: createQuiz ON without editOwnQuiz → no half-broken authoring UI
+        C.set_group("perm-combo-create-without-edit")
+        seed_create_only = json.loads(seed_json)
+        seed_create_only["db"]["permissions"]["subadmin"] = {k: False for k in seed_create_only["db"]["permissions"]["subadmin"].keys()}
+        seed_create_only["db"]["permissions"]["subadmin"]["createQuiz"] = True
+        seed_create_only["db"]["permissions"]["subadmin"]["viewQuizzes"] = True
+        seed_create_only["db"]["permissions"]["user"] = {k: False for k in seed_create_only["db"]["permissions"]["user"].keys()}
+        ctx, _st = make_context(browser, json.dumps(seed_create_only, ensure_ascii=False), base, uid="uid-sub", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizEmpty", state="visible")
+        C.check("createQuiz without editOwnQuiz: new-quiz button hidden (would create meta then fail quizContent write)", not page.is_visible("#newQuizBtn"))
+        C.check("createQuiz without editOwnQuiz: list note explains edit permission is also required", "내 퀴즈 편집" in page.inner_text("#quizListSub"), page.inner_text("#quizListSub"))
+        page.click("#adminTabs .tab[data-tab='templates']")
+        page.wait_for_selector(".tpl-card")
+        tpl_new_btns = page.locator(".tpl-card [data-tplact='new']")
+        C.check("createQuiz without editOwnQuiz: template 'new quiz' buttons disabled + note", tpl_new_btns.count() == 2 and all(tpl_new_btns.nth(i).is_disabled() for i in range(2)) and "editOwnQuiz" in page.inner_text("#tab-templates"))
+        C.check("createQuiz without editOwnQuiz: zero DB writes, zero denials", len(ops(page)) == 0 and len(denied(page)) == 0, str(denied(page)[:3]))
+        C.check("createQuiz without editOwnQuiz: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_denied(page, "(createQuiz-only subadmin)")
+        ctx.close()
+
+        # ── permission combination: deleteOwnQuiz ON without editOwnQuiz → soft delete + restore only
+        C.set_group("perm-combo-delete-without-edit")
+        seed_del_only = json.loads(seed_json)
+        seed_del_only["db"]["permissions"]["subadmin"] = {k: False for k in seed_del_only["db"]["permissions"]["subadmin"].keys()}
+        seed_del_only["db"]["permissions"]["subadmin"]["viewQuizzes"] = True
+        seed_del_only["db"]["permissions"]["subadmin"]["deleteOwnQuiz"] = True
+        seed_del_only["db"]["permissions"]["user"] = {k: False for k in seed_del_only["db"]["permissions"]["user"].keys()}
+        sub_slides = [slide("cover", 0), slide("prompt", 1, category="테스트", prompt="부관리자 문제", answer="정답")]
+        seed_del_only["db"]["quizzes"]["quiz-sub"] = quiz_meta("quiz-sub", "부관리자 퀴즈", "relay-quiz", "uid-sub", sub_slides, published=False, updated=T0 - 20000)
+        seed_del_only["db"]["quizContent"]["quiz-sub"] = {"public": {"slides": slides_obj(sub_slides), "updatedAt": T0 - 4000, "updatedBy": "uid-sub"}}
+        seed_del_only["db"]["userQuizzes"]["uid-sub"] = {"quiz-sub": True}
+        ctx, _st = make_context(browser, json.dumps(seed_del_only, ensure_ascii=False), base, uid="uid-sub", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-sub']")
+        card_sub = page.locator("#quizList [data-quiz-id='quiz-sub']")
+        C.check("deleteOwnQuiz without editOwnQuiz: delete button shown, edit/duplicate hidden", card_sub.locator("[data-act='delete']").count() == 1 and card_sub.locator("[data-act='edit']").count() == 0 and card_sub.locator("[data-act='duplicate']").count() == 0)
+        n_before = len(ops(page))
+        card_sub.locator("[data-act='delete']").click()
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path === 'quizzes/quiz-sub' && o.value && o.value.deleted === true)")
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-sub'].deleted")
+        del_rec = next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizzes/quiz-sub")
+        C.check("deleteOwnQuiz without editOwnQuiz: own quiz soft-deleted (deleted true, deletedBy uid-sub, audit quiz.delete)", del_rec.get("deleted") is True and del_rec.get("deletedBy") == "uid-sub" and del_rec.get("deletedAt", 0) > 0 and any(o["value"].get("event") == "quiz.delete" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
+        C.check("deleteOwnQuiz without editOwnQuiz: deleted card keeps restore but no edit", page.locator("#quizList [data-quiz-id='quiz-sub'].deleted [data-act='restore']").count() == 1 and page.locator("#quizList [data-quiz-id='quiz-sub'] [data-act='edit']").count() == 0)
+        n_before = len(ops(page))
+        page.locator("#quizList [data-quiz-id='quiz-sub'].deleted [data-act='restore']").click()
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path === 'quizzes/quiz-sub' && o.value && o.value.deleted === false)")
+        page.wait_for_timeout(300)
+        res_rec = next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizzes/quiz-sub")
+        C.check("deleteOwnQuiz without editOwnQuiz: restore allowed without editOwnQuiz (deleted false, deletedAt history kept, audit quiz.restore)", res_rec.get("deleted") is False and res_rec.get("deletedAt") == del_rec.get("deletedAt") and any(o["value"].get("event") == "quiz.restore" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
+        C.check("deleteOwnQuiz without editOwnQuiz: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_denied(page, "(deleteOwnQuiz-only subadmin: soft delete + restore)")
+        ctx.close()
+
+        # ── approved USER write flow: edit/save/save(delete slide persisted)/publish/save + restore + soft delete + duplicate
+        C.set_group("user-write-actions")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-user", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        page.locator("#quizList [data-quiz-id='quiz-own'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("user write: export hidden/locked, password toggle disabled", page.is_visible("#edExportLocked") and not page.is_visible("#edExportJson") and page.is_disabled("#edPwEnabled"))
+        page.locator("#edSlideList .slide-row").nth(1).locator("[data-act='delete']").click()
+        page.wait_for_function("document.querySelectorAll('#edSlideList .slide-row').length === 1")
+        page.fill("#edTitle", "내 퀴즈 수정")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path === 'quizzes/quiz-own' && o.value && o.value.title === '내 퀴즈 수정')")
+        page.wait_for_timeout(400)
+        save1 = ops_since(page, n_before)
+        meta1 = next(o["value"] for o in save1 if o["path"] == "quizzes/quiz-own")
+        content1 = next(o["value"] for o in save1 if o["path"] == "quizContent/quiz-own/public")
+        C.check("user write: save edits quiz-own (createdAt preserved, slideCount 1) and content slide '1' soft-deleted with deletedAt/deletedBy", meta1.get("createdAt") == T0 - 100000 and meta1.get("slideCount") == 1 and content1["slides"]["1"].get("deleted") is True and content1["slides"]["1"].get("deletedAt", 0) > 0 and content1["slides"]["1"].get("deletedBy") == "uid-user", str((meta1.get("createdAt"), content1["slides"]["1"])))
+        C.check("user write: quiz.edit audit logged with actorRole user", any(o["value"].get("event") == "quiz.edit" and o["value"].get("actorRole") == "user" for o in save1 if o["path"].startswith("auditLogs/")))
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")  # second save after a persisted slide soft delete (deletedAt leak regression + createdAt placeholder)
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path === 'quizzes/quiz-own')")
+        page.wait_for_timeout(400)
+        save2 = ops_since(page, n_before)
+        meta2 = next(o["value"] for o in save2 if o["path"] == "quizzes/quiz-own")
+        content2 = next(o["value"] for o in save2 if o["path"] == "quizContent/quiz-own/public")
+        C.check("user write: second save keeps createdAt and re-writes deleted slide with numeric deletedAt (no VALIDATE deny)", meta2.get("createdAt") == T0 - 100000 and content2["slides"]["1"].get("deleted") is True and content2["slides"]["1"].get("deletedAt", 0) > 0 and len(denied(page)) == 0, str(denied(page)[:2]))
+        n_before = len(ops(page))
+        page.click("#editorPublishBtn")
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path === 'quizzes/quiz-own' && o.value && o.value.published === true)")
+        page.wait_for_timeout(300)
+        pub_meta = next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizzes/quiz-own")
+        C.check("user write: publish own quiz allowed (published true, createdAt preserved, quiz.publish audit)", pub_meta.get("published") is True and pub_meta.get("createdAt") == T0 - 100000 and any(o["value"].get("event") == "quiz.publish" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")  # save again after publish
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path === 'quizzes/quiz-own')")
+        C.check("user write: save after publish allowed", any(o["path"] == "quizzes/quiz-own" for o in ops_since(page, n_before)))
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        # restore own soft-deleted quiz
+        n_before = len(ops(page))
+        page.locator("#quizList [data-quiz-id='quiz-deleted'] [data-act='restore']").click()
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path === 'quizzes/quiz-deleted' && o.value && o.value.deleted === false)")
+        page.wait_for_timeout(300)
+        C.check("user write: restore own soft-deleted quiz allowed (deleteOwnQuiz)", any(o["value"].get("event") == "quiz.restore" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
+        # soft delete + restore own active quiz
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-relay'] [data-act='delete']")
+        n_before = len(ops(page))
+        page.locator("#quizList [data-quiz-id='quiz-relay'] [data-act='delete']").click()
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path === 'quizzes/quiz-relay' && o.value && o.value.deleted === true)")
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-relay'].deleted [data-act='restore']")
+        C.check("user write: soft delete own quiz allowed (deleted true, deletedBy uid-user)", next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizzes/quiz-relay").get("deletedBy") == "uid-user")
+        n_before = len(ops(page))
+        page.locator("#quizList [data-quiz-id='quiz-relay'].deleted [data-act='restore']").click()
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path === 'quizzes/quiz-relay' && o.value && o.value.deleted === false)")
+        page.wait_for_timeout(300)
+        # duplicate own quiz
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-own'] [data-act='duplicate']")
+        n_before = len(ops(page))
+        page.locator("#quizList [data-quiz-id='quiz-own'] [data-act='duplicate']").click()
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path.startsWith('quizzes/') && o.value && String(o.value.title || '').includes('(복사)'))")
+        page.wait_for_timeout(400)
+        dup_ops = ops_since(page, n_before)
+        dup_meta = next(o for o in dup_ops if o["path"].startswith("quizzes/") and "(복사)" in str(o["value"].get("title", "")))
+        dup_id = dup_meta["path"].split("/")[1]
+        C.check("user write: duplicate own quiz writes meta + userQuizzes index + public content + audit quiz.create", any(o["path"] == f"userQuizzes/uid-user/{dup_id}" for o in dup_ops) and any(o["path"] == f"quizContent/{dup_id}/public" for o in dup_ops) and any(o["value"].get("event") == "quiz.create" for o in dup_ops if o["path"].startswith("auditLogs/")))
+        C.check("user write flow: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_hard_delete(page, "(user write flow)")
+        no_denied(page, "(approved user: edit/save x2/slide soft-delete/publish/save, restore, soft delete, duplicate)")
+        ctx.close()
+
+        # ── admin edits an EXISTING password-protected quiz: change password (new hash + tombstone) then remove password → public
+        C.set_group("admin-password-quiz-writes")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-admin", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        page.locator("#quizList [data-quiz-id='quiz-pw'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("admin edit quiz-pw: password toggle checked + enabled", page.is_checked("#edPwEnabled") and not page.is_disabled("#edPwEnabled"))
+        page.fill("#edPwInput", "9999")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path.startsWith('quizContent/quiz-pw/') && o.path.split('/')[2] !== '{pw_key}' && o.path.split('/')[2] !== 'public')")
+        page.wait_for_timeout(400)
+        ch_ops = ops_since(page, n_before)
+        new_c = [o for o in ch_ops if o["path"].startswith("quizContent/quiz-pw/") and o["path"].split("/")[2] not in (pw_key, "public")]
+        new_key = new_c[0]["path"].split("/")[2] if new_c else ""
+        tomb = next((o for o in ch_ops if o["path"] == f"quizContent/quiz-pw/{pw_key}"), None)
+        C.check("admin edit quiz-pw: password change writes new 64-hex hash path + tombstones old seed hash", len(new_key) == 64 and new_key != pw_key and bool(tomb) and tomb["value"]["slides"]["0"].get("deleted") is True and tomb["value"]["slides"]["0"].get("deletedBy") == "uid-admin")
+        C.check("admin edit quiz-pw: quiz.password audit logged (actorRole admin)", any(o["value"].get("event") == "quiz.password" and o["value"].get("actorRole") == "admin" for o in ch_ops if o["path"].startswith("auditLogs/")))
+        page.uncheck("#edPwEnabled")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, "window.__mockOps.slice(" + str(n_before) + ").some(o => o.path === 'quizContent/quiz-pw/public')")
+        page.wait_for_timeout(400)
+        off_ops = ops_since(page, n_before)
+        off_meta = next((o for o in off_ops if o["path"] == "quizzes/quiz-pw"), None)
+        C.check("admin edit quiz-pw: password removed → hasPassword false, salt '', public content written, no hash tombstone", bool(off_meta) and off_meta["value"].get("hasPassword") is False and off_meta["value"].get("passwordSalt") == "" and off_meta["value"].get("passwordUpdatedAt") == 0 and not any(o["path"] == f"quizContent/quiz-pw/{new_key}" for o in off_ops))
+        C.check("admin password quiz writes: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_denied(page, "(admin edits existing password quiz: change pw + tombstone + remove pw)")
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # F. 규칙 엔진이 브라우저 mock 에서 실제로 거부하는지 (negative matrix, 역할별)
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("rules-engine-negative")
+        # F1. unauth
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        page = open_page(ctx, [])
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        C.check("engine unauth: reading published quiz public meta ALLOWED", sdk_read(page, "quizzes/quiz-relay") == "ALLOW")
+        C.check("engine unauth: reading unpublished quiz meta DENIED", sdk_read(page, "quizzes/quiz-draft") == "PERMISSION_DENIED")
+        C.check("engine unauth: reading admin users list DENIED", sdk_read(page, "users") == "PERMISSION_DENIED")
+        C.check("engine unauth: reading quizContent list DENIED, published public content ALLOWED (playback), wrong password hash DENIED", sdk_read(page, "quizContent/quiz-relay") == "PERMISSION_DENIED" and sdk_read(page, "quizContent/quiz-relay/public") == "ALLOW" and sdk_read(page, "quizContent/quiz-pw/" + "0" * 64) == "PERMISSION_DENIED")
+        C.check("engine unauth: writing ANY node DENIED (users/quizzes/ipRules/permissions)", sdk_write(page, "users/uid-x", {"email": "x@quiz.test", "name": "x", "status": "pending", "createdAt": 1, "updatedAt": 1, "deleted": False}) == "PERMISSION_DENIED" and sdk_write(page, "ipRules/global/mode", "block") == "PERMISSION_DENIED" and sdk_write(page, "permissions", {"admin": {}, "subadmin": {}, "user": {}}) == "PERMISSION_DENIED")
+        C.check("engine unauth: hard delete accessLogs/log-1 DENIED", sdk_write(page, "accessLogs/log-1", None, method="remove") == "PERMISSION_DENIED")
+        C.check("engine unauth: 8 denied ops recorded by mock", len(denied(page)) == 8, str(denied(page)))
+        C.check("engine unauth: rule engine actually evaluated every read/write (>=10 checks)", page.evaluate("window.__mockRuleChecks") >= 10, str(page.evaluate("window.__mockRuleChecks")))
+        clear_denied(page)
+        no_denied(page, "(unauth negative matrix cleared)")
+        ctx.close()
+        # F2. admin (with users row)
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-admin", config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        clear_denied(page)
+        q_own = page.evaluate("window.__mockGet('quizzes/quiz-own')")
+        q_evil = dict(q_own); q_evil["evil"] = 1
+        admin_rec = page.evaluate("window.__mockGet('users/uid-admin')")
+        admin_pending = dict(admin_rec); admin_pending["status"] = "pending"; admin_pending["updatedAt"] = 1
+        C.check("engine admin: hard delete quiz DENIED (set null)", sdk_write(page, "quizzes/quiz-own", None) == "PERMISSION_DENIED")
+        C.check("engine admin: hard delete quiz DENIED (remove())", sdk_write(page, "quizzes/quiz-own", None, method="remove") == "PERMISSION_DENIED")
+        C.check("engine admin: roles write DENIED (console-only)", sdk_write(page, "roles/uid-user", "admin") == "PERMISSION_DENIED")
+        C.check("engine admin: permissions/admin/*=false DENIED (strict literal true)", sdk_write(page, "permissions/admin/viewQuizzes", False) == "PERMISSION_DENIED")
+        C.check("engine admin: unknown root path DENIED", sdk_write(page, "unknownNode", {"x": 1}) == "PERMISSION_DENIED")
+        C.check("engine admin: unknown field on known node ($other) DENIED", sdk_write(page, "quizzes/quiz-own", q_evil) == "PERMISSION_DENIED")
+        C.check("engine admin: own admin profile status=pending DENIED (anti-lockout)", sdk_write(page, "users/uid-admin", admin_pending) == "PERMISSION_DENIED")
+        C.check("engine admin: deleting own admin profile (deleted:true) DENIED", sdk_write(page, "users/uid-admin", dict(admin_rec, deleted=True, deletedAt=1, deletedBy="uid-admin", updatedAt=1)) == "PERMISSION_DENIED")
+        C.check("engine admin: valid IP mode write ALLOWED", sdk_write(page, "ipRules/global/mode", "block") == "ALLOW" and sdk_write(page, "ipRules/global/mode", "off") == "ALLOW")
+        C.check("engine admin: 8 denied ops recorded", len(denied(page)) == 8, str(denied(page)))
+        clear_denied(page)
+        no_denied(page, "(admin negative matrix cleared)")
+        ctx.close()
+        # F3. subadmin (default seed perms)
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-sub", config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        clear_denied(page)
+        admin_quiz = page.evaluate("window.__mockGet('quizzes/quiz-charades')")
+        admin_target = page.evaluate("window.__mockGet('users/uid-admin')")
+        user_u = page.evaluate("window.__mockGet('users/uid-user')")
+        C.check("engine subadmin: reading /users, /roles, /signupPending, /quizzes DENIED (admin isolation)", sdk_read(page, "users") == "PERMISSION_DENIED" and sdk_read(page, "roles") == "PERMISSION_DENIED" and sdk_read(page, "signupPending") == "PERMISSION_DENIED" and sdk_read(page, "quizzes") == "PERMISSION_DENIED")
+        C.check("engine subadmin: reading own roles record + signupQueue ALLOWED", sdk_read(page, "roles/uid-sub") == "ALLOW" and sdk_read(page, "signupQueue") == "ALLOW")
+        C.check("engine subadmin: write permissions DENIED", sdk_write(page, "permissions", {"admin": {}, "subadmin": {}, "user": {}}) == "PERMISSION_DENIED")
+        C.check("engine subadmin: edit admin-owned quiz DENIED", sdk_write(page, "quizzes/quiz-charades", dict(admin_quiz, title="탈취")) == "PERMISSION_DENIED")
+        C.check("engine subadmin: approve/reject admin-role target DENIED", sdk_write(page, "users/uid-admin", dict(admin_target, status="rejected", updatedAt=1)) == "PERMISSION_DENIED" and sdk_write(page, "users/uid-admin", dict(admin_target, deleted=True, deletedAt=1, deletedBy="uid-sub", updatedAt=1)) == "PERMISSION_DENIED")
+        C.check("engine subadmin: flip already-approved user to pending/rejected DENIED", sdk_write(page, "users/uid-user", dict(user_u, status="rejected", updatedAt=1)) == "PERMISSION_DENIED")
+        C.check("engine subadmin: self-approve own pending profile DENIED", sdk_write(page, "users/uid-sub", dict(page.evaluate("window.__mockGet('users/uid-sub')"), status="pending", updatedAt=1)) == "PERMISSION_DENIED")
+        C.check("engine subadmin: export audit quiz.export DENIED", sdk_write(page, "auditLogs/x1", {"event": "quiz.export", "actorUid": "uid-sub", "actorEmail": "sub@quiz.test", "actorRole": "subadmin", "targetUid": "", "targetEmail": "", "quizId": "", "outcome": "ok", "detail": "", "ts": int(time.time() * 1000), "deleted": False}) == "PERMISSION_DENIED")
+        C.check("engine subadmin: 11 denied ops recorded", len(denied(page)) == 11, str(denied(page)))
+        clear_denied(page)
+        no_denied(page, "(subadmin negative matrix cleared)")
+        ctx.close()
+        # F4. approved user + pending user
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-user", config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        clear_denied(page)
+        admin_quiz = page.evaluate("window.__mockGet('quizzes/quiz-charades')")
+        admin_content = page.evaluate("window.__mockGet('quizContent/quiz-charades/public')")
+        C.check("engine user: reading own profile ALLOWED, admin profile / users list DENIED", sdk_read(page, "users/uid-user") == "ALLOW" and sdk_read(page, "users/uid-admin") == "PERMISSION_DENIED" and sdk_read(page, "users") == "PERMISSION_DENIED")
+        C.check("engine user: edit admin quiz DENIED", sdk_write(page, "quizzes/quiz-charades", dict(admin_quiz, title="탈취")) == "PERMISSION_DENIED")
+        C.check("engine user: write admin quiz content DENIED", sdk_write(page, "quizContent/quiz-charades/public", dict(admin_content, updatedAt=1, updatedBy="uid-user")) == "PERMISSION_DENIED")
+        C.check("engine user: IP mode / settings DENIED", sdk_write(page, "ipRules/global/mode", "allow") == "PERMISSION_DENIED" and sdk_write(page, "settings/security", {"maxFailedPasswordAttempts": 1, "failedWindowMinutes": 1, "updatedAt": 1}) == "PERMISSION_DENIED")
+        C.check("engine user: hard delete own quiz DENIED", sdk_write(page, "quizzes/quiz-own", None) == "PERMISSION_DENIED")
+        C.check("engine user: 7 denied ops recorded", len(denied(page)) == 7, str(denied(page)))
+        clear_denied(page)
+        no_denied(page, "(approved user negative matrix cleared)")
+        ctx.close()
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-pending", config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "admin/")
+        page.wait_for_selector("#stateDenied", state="visible")
+        clear_denied(page)
+        pending_u = page.evaluate("window.__mockGet('users/uid-pending')")
+        C.check("engine pending: reading own profile + own role ALLOWED", sdk_read(page, "users/uid-pending") == "ALLOW" and sdk_read(page, "roles/uid-pending") == "ALLOW")
+        C.check("engine pending (ALL user perms ON seed): self-approve DENIED", sdk_write(page, "users/uid-pending", dict(pending_u, status="approved", updatedAt=int(time.time() * 1000))) == "PERMISSION_DENIED")
+        C.check("engine pending: creating quiz DENIED", sdk_write(page, "quizzes/q-pending", dict(page.evaluate("window.__mockGet('quizzes/quiz-own')"), ownerUid="uid-pending", title="대기자 퀴즈", createdAt=int(time.time() * 1000), updatedAt=int(time.time() * 1000))) == "PERMISSION_DENIED")
+        C.check("engine pending: writing permissions DENIED", sdk_write(page, "permissions", {"admin": {}, "subadmin": {}, "user": {}}) == "PERMISSION_DENIED")
+        C.check("engine pending: 3 denied ops recorded", len(denied(page)) == 3, str(denied(page)))
+        clear_denied(page)
+        no_denied(page, "(pending user negative matrix cleared)")
         ctx.close()
 
         browser.close()
@@ -1540,7 +2106,7 @@ def main():
         "checks_total": total, "checks_passed": C.passed, "checks_failed": len(C.failures),
         "groups": C.groups, "failures": C.failures,
         "screenshots": sorted([f for f in os.listdir(DOWNLOADS) if f.startswith("quiz-preview-")]),
-        "note": "Playwright Chromium + local static server + scripts/mock_firebase.js in-memory SDK (zero writes to real Firebase)",
+        "note": "Playwright Chromium + local static server + scripts/mock_firebase.js in-memory SDK with scripts/rule_engine.js evaluating database.rules.json on every read/write (zero writes to real Firebase)",
     }
     print("──────────────────────────────────────────────────────────────")
     for g in C.groups:

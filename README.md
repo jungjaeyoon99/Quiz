@@ -21,7 +21,7 @@ templates/ manifest.json
            relay-quiz/  manifest.json · cover.png · content.png · end.png
            charades/    manifest.json · cover.png · info.png · rules.png · prompt-a.png · prompt-b.png · end.png
 fonts/     Galmuri11(.woff2) · Galmuri11-Bold.woff2 · DungGeunMo.woff2 · 210-8bit-Bold.otf · 210-Nemojin-UltraBold.otf · 210-Nemojin-Bold.otf · ArcadeGamer-Regular.otf
-scripts/   build_rules.py · check_rules.js · extract_fonts.py · extract_charades_bg.py · ui_smoke.py
+scripts/   build_rules.py · check_rules.js · rule_engine.js · extract_fonts.py · extract_charades_bg.py · mock_firebase.js · ui_smoke.py
 database.rules.json
 ```
 
@@ -87,5 +87,7 @@ python3 scripts/extract_fonts.py
 # 몸으로 말해요 템플릿 배경 PNG(글자 없음) 추출
 python3 scripts/extract_charades_bg.py
 # UI 스모크 테스트 (Playwright + 로컬 mock Firebase — 실제 DB 미사용)
+#   mock Firebase 는 scripts/rule_engine.js 로 실제 database.rules.json 을 모든 읽기/쓰기마다 평가하며,
+#   규칙이 거부할 작업(PERMISSION_DENIED)이 하나라도 있으면 해당 테스트가 실패합니다.
 python3 scripts/ui_smoke.py
 ```

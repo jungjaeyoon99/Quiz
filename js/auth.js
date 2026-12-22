@@ -180,11 +180,16 @@
         redirectToAdmin();
         return;
       }
-      await Q.fb.db.ref('users/' + user.uid).set({
-        email: emailVal, name: name, status: 'pending', createdAt: ts, updatedAt: ts, deleted: false,
-      });
-      await Q.fb.db.ref('signupPending/' + user.uid).set({
-        email: emailVal, name: name, status: 'pending', createdAt: ts, updatedAt: ts, deleted: false,
+      // users/{uid} 와 signupPending/{uid} 는 한 번의 멀티패스 업데이트로 함께 만든다.
+      // 그래야 두 레코드의 createdAt(ServerValue.TIMESTAMP)이 같은 서버 시각으로 기록되고,
+      // 나중에 부관리자가 승인할 때 users.createdAt === signupPending.createdAt (규칙의 createdAt 불변 검사)이 성립한다.
+      await Q.fb.db.ref().update({
+        ['users/' + user.uid]: {
+          email: emailVal, name: name, status: 'pending', createdAt: ts, updatedAt: ts, deleted: false,
+        },
+        ['signupPending/' + user.uid]: {
+          email: emailVal, name: name, status: 'pending', createdAt: ts, updatedAt: ts, deleted: false,
+        },
       });
       // 부관리자 승인 대기 목록 인덱스(uid → true, write-once). admin 레코드 은닉을 위해 일반 가입자만 기록한다.
       try { await Q.fb.db.ref('signupQueue/' + user.uid).set(true); } catch (_) { /* best-effort */ }

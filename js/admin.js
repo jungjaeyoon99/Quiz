@@ -245,6 +245,11 @@
      ═══════════════════════════════════════════════════════════════════════ */
   function isOwn(q) { return q && q.ownerUid === S.user.uid; }
   function canCreateQuiz() { return S.isAdmin || S.perms.createQuiz === true; }
+  /* 새 퀴즈를 '만들어 저장'하려면 createQuiz(메타 생성)와 편집 권한(quizContent 쓰기: editOwnQuiz/editAnyQuiz)이 모두 필요하다.
+     createQuiz 만 있고 편집 권한이 없으면 quizContent 쓰기가 규칙(qc_editor)에서 거부되므로 편집기를 열지 않는다. */
+  function canAuthorQuiz() {
+    return S.isAdmin || (S.perms.createQuiz === true && (S.perms.editOwnQuiz === true || S.perms.editAnyQuiz === true));
+  }
   function canEditQuiz(q) {
     if (S.isAdmin) return true;
     if (!q || q.deleted === true) return false;
@@ -304,11 +309,13 @@
     const showScope = !S.isAdmin && S.hasAllRead;
     scopeSwitch.hidden = !showScope;
     $$('.seg-btn', scopeSwitch).forEach((b) => b.classList.toggle('active', b.dataset.scope === S.quizScope));
-    $('#newQuizBtn').hidden = !canCreateQuiz();
+    $('#newQuizBtn').hidden = !canAuthorQuiz();
     $('#quizListTitle').textContent = S.isAdmin ? '퀴즈 관리 (전체)' : '퀴즈 관리';
     $('#quizListSub').textContent = S.isAdmin
       ? '모든 퀴즈를 편집·게시·휴지통 이동·복구할 수 있어요. 삭제는 모두 soft delete 로 보관돼요.'
-      : '내 퀴즈를 관리할 수 있어요. 삭제는 모두 soft delete(휴지통)로 보관돼요.';
+      : (canCreateQuiz() && !canAuthorQuiz()
+        ? '내 퀴즈를 관리할 수 있어요. 새 퀴즈를 만들려면 [내 퀴즈 편집] 권한도 함께 필요해요.'
+        : '내 퀴즈를 관리할 수 있어요. 삭제는 모두 soft delete(휴지통)로 보관돼요.');
 
     let list = S.quizAll.slice();
     if (S.quizScope === 'mine' || !S.isAdmin) {
@@ -327,7 +334,7 @@
       const edit = canEditQuiz(q) || (deleted && S.isAdmin);
       const del = !deleted && canDeleteQuiz(q);
       const restore = deleted && canDeleteQuiz(q);
-      const dup = canCreateQuiz() && !deleted && (S.isAdmin || isOwn(q) || S.perms.editAnyQuiz === true);
+      const dup = canAuthorQuiz() && !deleted && (S.isAdmin || isOwn(q) || S.perms.editAnyQuiz === true);
       const share = q.published === true && !deleted;
       const thumb = templateThumb(q.templateId);
       const badges = [];
@@ -407,7 +414,7 @@
   }
 
   async function duplicateQuiz(q) {
-    if (!canCreateQuiz()) { Q.toast('퀴즈 만들기 권한이 없어요', 'err'); return; }
+    if (!canAuthorQuiz()) { Q.toast('복제에는 [퀴즈 만들기]와 [내 퀴즈 편집] 권한이 모두 필요해요', 'err'); return; }
     try {
       // 내용 읽기: 비밀번호 퀴즈는 관리자만(부모 읽기), 아니면 비밀번호를 알아야 함
       let content = null;
@@ -476,7 +483,10 @@
       published: q.published === true,
       hasPassword: q.hasPassword === true,
       passwordSalt: q.hasPassword === true ? String(q.passwordSalt || '') : '',
-      passwordUpdatedAt: q.hasPassword === true ? (Number(q.passwordUpdatedAt) || Number(ts) || 1) : 0,
+      passwordUpdatedAt: q.hasPassword === true
+        ? ((typeof q.passwordUpdatedAt === 'number' && q.passwordUpdatedAt > 0) ? q.passwordUpdatedAt
+          : ((typeof ts === 'number' && ts > 0) ? ts : Date.now()))
+        : 0,
       ipMode: ['global', 'allow', 'block'].indexOf(q.ipMode) >= 0 ? q.ipMode : 'global',
       slideCount: clampInt(q.slideCount, 0, 500),
       settings: {
@@ -485,12 +495,16 @@
         showProgress: st.showProgress !== false,
         randomize: st.randomize === true,
       },
-      createdAt: q.createdAt || ts,
+      createdAt: (typeof q.createdAt === 'number' && q.createdAt > 0) ? q.createdAt : ts,
       updatedAt: ts,
       deleted: q.deleted === true,
     };
-    if (q.deleted === true) { rec.deletedAt = q.deletedAt || ts; rec.deletedBy = q.deletedBy || S.user.uid; }
-    else if (q.deletedAt && q.deletedBy) { rec.deletedAt = q.deletedAt; rec.deletedBy = q.deletedBy; }
+    if (q.deleted === true) {
+      rec.deletedAt = (typeof q.deletedAt === 'number' && q.deletedAt > 0) ? q.deletedAt : ts;
+      rec.deletedBy = q.deletedBy || S.user.uid;
+    } else if (typeof q.deletedAt === 'number' && q.deletedAt > 0 && q.deletedBy) {
+      rec.deletedAt = q.deletedAt; rec.deletedBy = q.deletedBy;
+    }
     return rec;
   }
 
@@ -661,7 +675,7 @@
     $('#editorSaveBtn').disabled = false;
     $('#editorSaveBtn').textContent = E.isNew ? '저장' : '저장';
     const pubBtn = $('#editorPublishBtn');
-    pubBtn.hidden = !(S.isAdmin || canCreateQuiz() || (E.meta && (S.perms.editOwnQuiz || S.perms.editAnyQuiz)));
+    pubBtn.hidden = !(S.isAdmin || canAuthorQuiz() || (E.meta && (S.perms.editOwnQuiz || S.perms.editAnyQuiz)));
     pubBtn.textContent = E.meta.published === true ? '게시 내리기' : '게시하기';
     pubBtn.className = 'btn btn-sm ' + (E.meta.published === true ? '' : 'btn-primary');
     $('#edPresetCard').hidden = !E.isNew;
@@ -1067,14 +1081,30 @@
     const contentRec = buildContentForWrite(ts, uid);
     const btn = $('#editorSaveBtn');
     btn.disabled = true;
+    let savedCreatedAt = null;
     try {
-      await Q.fb.db.ref('quizzes/' + E.id).set(metaRec);
+      const quizRef = Q.fb.db.ref('quizzes/' + E.id);
+      if (E.isNew && hasPassword) {
+        // 규칙(quiz_validate 생성 분기): 새 퀴즈(data.exists()===false)는 hasPassword===false 로만 생성할 수 있다.
+        // 1) 비밀번호 없이 비공개로 생성 → 2) 서버가 해석한 createdAt 을 읽어 → 3) 비밀번호/게시 상태로 업데이트.
+        const createRec = Object.assign({}, metaRec, { hasPassword: false, passwordSalt: '', passwordUpdatedAt: 0, published: false });
+        await quizRef.set(createRec);
+        const createdSnap = await quizRef.once('value');
+        const createdMeta = createdSnap.val();
+        if (!createdMeta || typeof createdMeta.createdAt !== 'number') throw new Error('생성된 createdAt 을 확인하지 못했어요');
+        savedCreatedAt = createdMeta.createdAt;
+        const updateRec = Object.assign({}, metaRec, { createdAt: createdMeta.createdAt });
+        await quizRef.set(updateRec);
+      } else {
+        await quizRef.set(metaRec);
+      }
       if (E.isNew) {
         await Q.fb.db.ref('userQuizzes/' + uid + '/' + E.id).set(true);
       }
       await Q.fb.db.ref('quizContent/' + E.id + '/' + contentKey).set(contentRec);
       // 비밀번호가 바뀌어 해시 경로가 달라졌으면, 예전 해시 경로는 안전한 자리표시(soft tombstone)로 덮는다.
-      if (!E.isNew && passwordChanged && E.previousContentKey && E.previousContentKey !== contentKey && /^[a-f0-9]{64}$/.test(E.previousContentKey)) {
+      // 비밀번호를 '해제'한 경우(hasPassword=false)에는 규칙상 해시 경로 쓰기가 허용되지 않고(키 모양 불변식) 읽을 수도 없으므로 건너뛴다.
+      if (!E.isNew && passwordChanged && hasPassword && E.previousContentKey && E.previousContentKey !== contentKey && /^[a-f0-9]{64}$/.test(E.previousContentKey)) {
         try { await Q.fb.db.ref('quizContent/' + E.id + '/' + E.previousContentKey).set(tombstoneContent(ts, uid)); } catch (_) {}
       }
       // 감사 로그
@@ -1084,16 +1114,12 @@
       if (passwordChanged) await Q.logAudit('quiz.password', { actorRole: S.role, quizId: E.id, detail: hasPassword ? '비밀번호 설정/변경 (해시 경로)' : '비밀번호 해제 (public 경로)' });
 
       // 상태 반영
+      const wasNew = E.isNew;
       E.isNew = false;
-      E.original = JSON.parse(JSON.stringify(Object.assign({}, metaRec, { id: undefined })));
-      E.meta = Object.assign({ id: E.id }, metaRec);
       E.previousContentKey = contentKey;
       E.previousHasPassword = hasPassword;
       E.contentKey = contentKey;
-      E.allSlides.forEach((s) => {
-        if (!s._persisted && !s.deleted) { s._persisted = true; s._local = false; }
-        if (s.deleted && s._pendingDelete) { s._pendingDelete = false; s._persistedDeleted = true; s._persisted = true; }
-      });
+      await syncEditorAfterSave(contentKey, uid, savedCreatedAt);
       E.dirty = false;
       $('#edPwInput').value = '';
       $('#edPwBadge').textContent = hasPassword ? '켜짐 · 해시 경로 저장' : '꺼짐';
@@ -1105,7 +1131,7 @@
       pubBtn.textContent = finalPublished ? '게시 내리기' : '게시하기';
       pubBtn.className = 'btn btn-sm ' + (finalPublished ? '' : 'btn-primary');
       updateShareUi();
-      Q.toast(E.isNew ? '저장했어요' : '저장했어요', 'ok');
+      Q.toast(wasNew ? '저장했어요' : '저장했어요', 'ok');
       return true;
     } catch (e) {
       console.error('저장 실패', e);
@@ -1113,6 +1139,53 @@
       return false;
     } finally {
       btn.disabled = false;
+    }
+  }
+
+  /* 저장 직후 편집기 상태를 '서버에 실제로 기록된 값'으로 다시 맞춘다.
+     ServerValue.TIMESTAMP placeholder({'.sv':'timestamp'})를 그대로 E.meta 에 두면
+     다음 저장/게시 때 createdAt 이 새 now 로 다시 해석되어 quiz_validate(newData.createdAt === data.createdAt) 에서
+     PERMISSION_DENIED 가 된다. 같은 이유로 삭제된 슬라이드의 deletedAt/deletedBy 도 서버 값으로 채운다. */
+  async function syncEditorAfterSave(contentKey, uid, savedCreatedAt) {
+    const pendingDeletedIds = E.allSlides.filter((s) => s.deleted && s._pendingDelete).map((s) => String(s.id));
+    let freshMeta = null;
+    try { freshMeta = (await Q.fb.db.ref('quizzes/' + E.id).once('value')).val(); } catch (_) { freshMeta = null; }
+    if (freshMeta && typeof freshMeta === 'object') {
+      E.meta = Object.assign({ id: E.id }, freshMeta);
+      E.original = Object.assign({}, JSON.parse(JSON.stringify(freshMeta)), { id: undefined });
+    } else {
+      const prev = E.original || {};
+      const meta = Object.assign({}, E.meta);
+      const clientNow = Date.now();
+      meta.createdAt = (typeof meta.createdAt === 'number' && meta.createdAt > 0) ? meta.createdAt
+        : ((typeof savedCreatedAt === 'number' && savedCreatedAt > 0) ? savedCreatedAt
+          : ((typeof prev.createdAt === 'number' && prev.createdAt > 0) ? prev.createdAt : clientNow));
+      meta.updatedAt = clientNow;
+      if (meta.deleted === true && !(typeof meta.deletedAt === 'number' && meta.deletedAt > 0)) meta.deletedAt = clientNow;
+      if (meta.hasPassword === true && !(typeof meta.passwordUpdatedAt === 'number' && meta.passwordUpdatedAt > 0)) meta.passwordUpdatedAt = clientNow;
+      E.meta = meta;
+      E.original = Object.assign({}, JSON.parse(JSON.stringify(meta)), { id: undefined });
+    }
+    let freshContent = null;
+    try { freshContent = (await Q.fb.db.ref('quizContent/' + E.id + '/' + contentKey).once('value')).val(); } catch (_) { freshContent = null; }
+    E.allSlides.forEach((s) => {
+      if (!s._persisted && !s.deleted) { s._persisted = true; s._local = false; }
+      if (s.deleted && s._pendingDelete) { s._pendingDelete = false; s._persistedDeleted = true; s._persisted = true; }
+      const dbS = (freshContent && freshContent.slides) ? freshContent.slides[String(s.id)] : null;
+      if (dbS && typeof dbS === 'object') {
+        s._persisted = true;
+        if (dbS.deleted === true) {
+          s.deleted = true; s._persistedDeleted = true;
+          s.deletedAt = dbS.deletedAt; s.deletedBy = dbS.deletedBy;
+        }
+      }
+    });
+    if (!(freshContent && freshContent.slides)) {
+      const clientNow = Date.now();
+      pendingDeletedIds.forEach((id) => {
+        const s = E.allSlides.find((x) => String(x.id) === id);
+        if (s) { s.deletedAt = (typeof s.deletedAt === 'number' && s.deletedAt > 0) ? s.deletedAt : clientNow; s.deletedBy = s.deletedBy || uid; }
+      });
     }
   }
 
@@ -1921,8 +1994,8 @@
       '<p>' + Q.esc(t.description || '') + '</p>' +
       '<div class="row-wrap"><span class="badge accent">기본 폰트 · ' + Q.esc(Q.fontPreset(t.defaultFont).name.split(' (')[0]) + '</span><span class="badge">16:9</span></div>' +
       '<div class="row-wrap"><button class="btn btn-sm" data-tplact="preview" type="button">👁 미리보기</button>' +
-      '<button class="btn btn-sm btn-primary" data-tplact="new" type="button"' + (canCreateQuiz() ? '' : ' disabled') + '>이 템플릿으로 새 퀴즈</button></div>' +
-      (canCreateQuiz() ? '' : '<p class="small muted">새 퀴즈를 만들려면 [createQuiz] 권한이 필요해요.</p>') +
+      '<button class="btn btn-sm btn-primary" data-tplact="new" type="button"' + (canAuthorQuiz() ? '' : ' disabled') + '>이 템플릿으로 새 퀴즈</button></div>' +
+      (canAuthorQuiz() ? '' : '<p class="small muted">새 퀴즈를 만들려면 [createQuiz] 와 [editOwnQuiz] 권한이 필요해요.</p>') +
       '</article>').join('');
     host.innerHTML = '<div class="panel-head"><div><h1>🧩 템플릿 목록</h1><p class="muted small">템플릿은 <code>templates/</code> 폴더에서 <code>templates/manifest.json</code> 으로 불러와요. 배경 위에 글씨만 얹는 오버레이 방식이라, 문제를 고쳐도 배경은 그대로 예요.</p></div></div>' +
       '<div class="tpl-grid">' + cards + '</div>' +
@@ -1936,7 +2009,7 @@
         const card = btn.closest('[data-tpl-id]');
         const id = card.dataset.tplId;
         if (btn.dataset.tplact === 'new') {
-          if (!canCreateQuiz()) return;
+          if (!canAuthorQuiz()) { Q.toast('새 퀴즈에는 [퀴즈 만들기]와 [내 퀴즈 편집] 권한이 모두 필요해요', 'err'); return; }
           try {
             const tpl = await loadTemplate(id);
             E = newEditor(id, null);
@@ -2010,7 +2083,10 @@
     });
     // 퀴즈 목록 버튼들
     $('#newQuizBtn').addEventListener('click', async () => {
-      if (!canCreateQuiz()) { Q.toast('퀴즈 만들기 권한이 없어요', 'err'); return; }
+      if (!canAuthorQuiz()) {
+        Q.toast(canCreateQuiz() ? '새 퀴즈를 만들려면 [내 퀴즈 편집] 권한도 필요해요' : '퀴즈 만들기 권한이 없어요', 'err');
+        return;
+      }
       try {
         await ensureManifest();
         const firstTpl = (S.manifest.templates && S.manifest.templates[0] && S.manifest.templates[0].id) || 'relay-quiz';

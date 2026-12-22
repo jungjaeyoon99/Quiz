@@ -2,7 +2,17 @@
    Quiz — scripts/mock_firebase.js
    UI 스모크 테스트 전용 '가짜 Firebase SDK' (브라우저 인메모리, 실제 DB 접근 0)
    실제 firebase-*-compat.js 요청을 가로채 이 파일로 응답한다.
+
+   규칙 평가 (2026-12-23 추가)
+   · scripts/rule_engine.js 가 읽어들인 실제 database.rules.json 규칙을
+     모든 읽기(.read)와 쓰기(.write/.validate)에서 그대로 평가한다.
+   · 쓰기 시 ServerValue.TIMESTAMP 는 규칙의 now 와 동일한 값으로 치환된다.
+   · 거부된 작업은 DB 를 바꾸지 않고 code:'PERMISSION_DENIED' 오류로 reject 하며,
+     window.__mockDenied 에 { op, path, code } 로 기록된다 (UI 테스트가 0 건을 검사).
+   · 시드 데이터는 콘솔에서 직접 넣은 것으로 간주해 검증하지 않는다.
+
    seed: window.__QUIZ_MOCK_SEED = { db: {...}, accounts: { uid: {email, password} } }
+   rules: window.__QUIZ_MOCK_RULES = { rules: {...} }  (+ window.QuizRuleEngine)
    ========================================================================== */
 (function () {
   'use strict';
@@ -18,15 +28,25 @@
   const accounts = JSON.parse(JSON.stringify(SEED.accounts || {}));
   window.__mockOps = [];
   window.__mockReads = [];
+  window.__mockDenied = [];
+  window.__mockRuleChecks = 0;
   let listeners = [];
   let pushSeq = 0;
 
+  /* ── 규칙 엔진 ─────────────────────────────────────────────────────────── */
+  const RULES = window.__QUIZ_MOCK_RULES || null;
+  const ENGINE = (window.QuizRuleEngine && RULES) ? window.QuizRuleEngine.createEngine(RULES) : null;
+  if (!ENGINE) {
+    try { console.error('[mock_firebase] rule engine/rules missing — refusing to run unenforced'); } catch (_) {}
+    throw new Error('mock_firebase: window.QuizRuleEngine and window.__QUIZ_MOCK_RULES are required');
+  }
+
   function deepClone(o) { return o === undefined ? undefined : JSON.parse(JSON.stringify(o)); }
-  function resolveTs(v) {
+  function resolveTs(v, now) {
     if (v && typeof v === 'object') {
-      if (v['.sv'] === 'timestamp') return Date.now();
+      if (v['.sv'] === 'timestamp') return now;
       const out = Array.isArray(v) ? [] : {};
-      Object.keys(v).forEach((k) => { out[k] = resolveTs(v[k]); });
+      Object.keys(v).forEach((k) => { const r = resolveTs(v[k], now); if (r !== undefined) out[k] = r; });
       return out;
     }
     return v;
@@ -41,18 +61,56 @@
     }
     return cur === undefined ? null : deepClone(cur);
   }
-  function setPath(path, val) {
+  function applySet(rootObj, path, val) {
     const segs = normPath(path).split('/').filter(Boolean);
-    if (!segs.length) { DB = deepClone(val) || {}; return; }
-    let cur = DB;
+    if (!segs.length) return (val === null || val === undefined) ? {} : deepClone(val);
+    let cur = rootObj;
     for (let i = 0; i < segs.length - 1; i++) {
       if (cur[segs[i]] == null || typeof cur[segs[i]] !== 'object') cur[segs[i]] = {};
       cur = cur[segs[i]];
     }
     if (val === null || val === undefined) delete cur[segs[segs.length - 1]];
     else cur[segs[segs.length - 1]] = deepClone(val);
+    return rootObj;
+  }
+  function setPath(path, val) {
+    const segs = normPath(path).split('/').filter(Boolean);
+    if (!segs.length) { DB = deepClone(val) || {}; persistDb(); return; }
+    applySet(DB, path, val);
     persistDb();
   }
+
+  /* ── 인증 컨텍스트 (규칙의 auth / auth.token.email) ────────────────────── */
+  function authCtx() {
+    if (!currentUser) return null;
+    return { uid: currentUser.uid, token: { email: currentUser.email || '' } };
+  }
+  function permissionError(kind, path, detail) {
+    const e = new Error('PERMISSION_DENIED: Permission denied (' + kind + ' ' + (path || '/') + (detail ? ' — ' + detail : '') + ')');
+    e.code = 'PERMISSION_DENIED';
+    return e;
+  }
+  function recordDenied(op, path, code, detail) {
+    window.__mockDenied.push({ op: op, path: path || '', code: code || 'DENIED', detail: detail || '' });
+  }
+  function checkRead(path) {
+    window.__mockRuleChecks++;
+    const ok = ENGINE.canRead(path, { auth: authCtx(), root: DB });
+    if (!ok) recordDenied('read', path, 'READ', '');
+    return ok;
+  }
+  function checkWrite(path, value, now) {
+    window.__mockRuleChecks++;
+    const res = ENGINE.checkWrite(path, value, { auth: authCtx(), root: DB, now: now });
+    if (!res.allowed) recordDenied('write', path, res.code, res.detail || res.path || '');
+    return res;
+  }
+  function recordOp(op, path, value) {
+    const rec = { op: op, path: path };
+    if (value !== undefined) rec.value = deepClone(value);
+    window.__mockOps.push(rec);
+  }
+
   function snapVal(path, limit) {
     let v = getPath(path);
     if (limit && v && typeof v === 'object') {
@@ -83,8 +141,21 @@
 
   function makeQuery(q) {
     return {
-      once() { window.__mockReads.push(q.path); return Promise.resolve(makeSnap(q)); },
-      on(ev, cb) { const l = { path: q.path, limit: q.limit, cb }; listeners.push(l); setTimeout(() => { try { cb(makeSnap(q)); } catch (e) { console.error(e); } }, 0); return cb; },
+      once() {
+        window.__mockReads.push(q.path);
+        if (!checkRead(q.path)) return Promise.reject(permissionError('read', q.path));
+        return Promise.resolve(makeSnap(q));
+      },
+      on(ev, cb, cancelCb) {
+        if (!checkRead(q.path)) {
+          if (typeof cancelCb === 'function') setTimeout(() => { try { cancelCb(permissionError('read', q.path)); } catch (_) {} }, 0);
+          return cb;
+        }
+        const l = { path: q.path, limit: q.limit, cb };
+        listeners.push(l);
+        setTimeout(() => { try { cb(makeSnap(q)); } catch (e) { console.error(e); } }, 0);
+        return cb;
+      },
       off(ev, cb) { if (cb) listeners = listeners.filter((l) => !(l.path === q.path && l.limit === q.limit && l.cb === cb)); else listeners = listeners.filter((l) => l.path !== q.path); },
     };
   }
@@ -94,29 +165,61 @@
     return {
       key: path.split('/').pop() || null,
       child(p) { return makeRef(path ? path + '/' + p : p); },
-      once() { window.__mockReads.push(path); return Promise.resolve(makeSnap({ path })); },
-      on(ev, cb) { const l = { path, cb }; listeners.push(l); setTimeout(() => { try { cb(makeSnap({ path })); } catch (e) { console.error(e); } }, 0); return cb; },
+      once() {
+        window.__mockReads.push(path);
+        if (!checkRead(path)) return Promise.reject(permissionError('read', path));
+        return Promise.resolve(makeSnap({ path }));
+      },
+      on(ev, cb, cancelCb) {
+        if (!checkRead(path)) {
+          if (typeof cancelCb === 'function') setTimeout(() => { try { cancelCb(permissionError('read', path)); } catch (_) {} }, 0);
+          return cb;
+        }
+        const l = { path, cb };
+        listeners.push(l);
+        setTimeout(() => { try { cb(makeSnap({ path })); } catch (e) { console.error(e); } }, 0);
+        return cb;
+      },
       off(ev, cb) { if (cb) listeners = listeners.filter((l) => !(l.path === path && l.cb === cb)); else listeners = listeners.filter((l) => l.path !== path); },
       set(val) {
-        const resolved = resolveTs(val);
-        window.__mockOps.push({ op: 'set', path, value: deepClone(resolved) });
-        setPath(path, resolved);
+        const now = Date.now();
+        const resolved = resolveTs(val, now);
+        const res = checkWrite(path, resolved === undefined ? null : resolved, now);
+        if (!res.allowed) return Promise.reject(permissionError('write', path, res.code));
+        recordOp('set', path, resolved);
+        setPath(path, resolved === undefined ? null : resolved);
         setTimeout(() => notify(path), 0);
         return Promise.resolve();
       },
       remove() {
-        window.__mockOps.push({ op: 'remove', path });
+        const now = Date.now();
+        const res = checkWrite(path, null, now);
+        if (!res.allowed) return Promise.reject(permissionError('write', path, res.code));
+        recordOp('remove', path);
         setPath(path, null);
         setTimeout(() => notify(path), 0);
         return Promise.resolve();
       },
       update(obj) {
-        Object.keys(obj).forEach((k) => {
-          const p = path ? path + '/' + k : k;
-          const resolved = resolveTs(obj[k]);
-          window.__mockOps.push({ op: 'set', path: p, value: deepClone(resolved) });
-          setPath(p, resolved);
+        const now = Date.now();
+        const entries = Object.keys(obj).map((k) => {
+          const p = normPath((path ? path + '/' : '') + k);
+          return [p, resolveTs(obj[k], now)];
         });
+        // 멀티패스 업데이트: 모든 경로가 허용돼야 전체 적용 (하나라도 거부되면 아무것도 쓰지 않음)
+        let temp = deepClone(DB);
+        for (const [p, rawVal] of entries) {
+          window.__mockRuleChecks++;
+          const res = ENGINE.checkWrite(p, rawVal === undefined ? null : rawVal, { auth: authCtx(), root: temp, now: now });
+          if (!res.allowed) {
+            recordDenied('write', p, res.code, res.detail || res.path || '');
+            return Promise.reject(permissionError('write', p, res.code));
+          }
+          applySet(temp, p, rawVal === undefined ? null : rawVal);
+        }
+        DB = temp;
+        persistDb();
+        entries.forEach(([p, rawVal]) => recordOp('set', p, rawVal));
         setTimeout(() => notify(path), 0);
         return Promise.resolve();
       },
@@ -125,9 +228,16 @@
         const key = '-Nmock' + pushSeq + Math.random().toString(36).slice(2, 6);
         const p = path ? path + '/' + key : key;
         if (val === undefined) return makeRef(p);
-        const resolved = resolveTs(val);
-        window.__mockOps.push({ op: 'set', path: p, value: deepClone(resolved) });
-        setPath(p, resolved);
+        const now = Date.now();
+        const resolved = resolveTs(val, now);
+        const res = checkWrite(p, resolved === undefined ? null : resolved, now);
+        if (!res.allowed) {
+          const pr = Promise.reject(permissionError('write', p, res.code));
+          pr.key = key;
+          return pr;
+        }
+        recordOp('set', p, resolved);
+        setPath(p, resolved === undefined ? null : resolved);
         setTimeout(() => notify(path), 0);
         const pr = Promise.resolve({ key });
         pr.key = key;
@@ -218,6 +328,8 @@
     ref(path) { return makeRef(path); },
     ServerValue: { TIMESTAMP: { '.sv': 'timestamp' } },
   };
+  /* 실제 compat SDK 처럼 firebase.database.ServerValue.TIMESTAMP 노출 (Q.serverTs 가 placeholder 를 쓰도록) */
+  firebase.database.ServerValue = dbObj.ServerValue;
   /* firebase.auth.EmailAuthProvider.credential(email, password) (compat SDK) */
   firebase.auth.EmailAuthProvider = {
     credential(email, password) {
@@ -226,9 +338,9 @@
   };
   window.firebase = firebase;
 
-  /* 테스트 헬퍼: 서버 측 변경 시뮬레이션 (리스너 알림) */
+  /* 테스트 헬퍼: 서버 측 변경 시뮬레이션 (규칙 우회 — 콘솔에서 직접 수정한 것과 동일, 리스너 알림) */
   window.__mockUpdate = function (path, value) { setPath(path, deepClone(value)); notify(normPath(path)); };  // setPath persists
   window.__mockGet = function (path) { return getPath(path); };
   window.__mockDump = function () { return deepClone(DB); };
-  window.__mockClearOps = function () { window.__mockOps.length = 0; window.__mockReads.length = 0; };
+  window.__mockClearOps = function () { window.__mockOps.length = 0; window.__mockReads.length = 0; window.__mockDenied.length = 0; };
 })();
