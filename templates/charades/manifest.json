@@ -1,0 +1,183 @@
+{
+  "id": "charades",
+  "name": "몸으로 말해요",
+  "description": "말 없이 몸으로 제시어를 설명하는 레트로 픽셀 게임. 제시어 배경이 A/B 두 종류로 번갈아 나와요.",
+  "aspect": "16:9",
+  "defaultFont": "210-8bit",
+  "promptVariants": ["promptA", "promptB"],
+  "backgrounds": {
+    "cover": "cover.png",
+    "info": "info.png",
+    "rules": "rules.png",
+    "promptA": "prompt-a.png",
+    "promptB": "prompt-b.png",
+    "end": "end.png"
+  },
+  "layouts": {
+    "cover": {
+      "bg": "cover",
+      "fields": [
+        {
+          "source": "brand",
+          "box": { "x": 6.12, "y": 8.89, "w": 26, "h": 5.5 },
+          "size": 2.25, "color": "#0B2855", "align": "left", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{subtitle}",
+          "box": { "x": 24, "y": 8.15, "w": 52, "h": 7.5 },
+          "size": 2.9, "color": "#FFFFFF", "align": "center", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{title}",
+          "box": { "x": 17, "y": 16.5, "w": 66, "h": 45 },
+          "size": 9.6, "color": "#FFE24C", "align": "center", "valign": "middle", "lineHeight": 1.02, "fit": "shrink"
+        },
+        {
+          "value": "start",
+          "box": { "x": 43.5, "y": 67.95, "w": 14.05, "h": 7.58 },
+          "size": 3.0, "color": "#FFFFFF", "align": "center", "valign": "middle"
+        }
+      ]
+    },
+    "info": {
+      "bg": "info",
+      "fields": [
+        {
+          "source": "brand",
+          "box": { "x": 6.12, "y": 8.89, "w": 26, "h": 5.5 },
+          "size": 2.25, "color": "#0B2855", "align": "left", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{prompt}",
+          "box": { "x": 20, "y": 18, "w": 60, "h": 13 },
+          "size": 5.8, "color": "#0B2855", "align": "center", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{body}",
+          "box": { "x": 15.66, "y": 40.49, "w": 68.67, "h": 29.19 },
+          "size": 2.36, "color": "#0B2855", "align": "center", "valign": "top", "lineHeight": 1.6, "fit": "shrink"
+        }
+      ]
+    },
+    "rules": {
+      "bg": "rules",
+      "fields": [
+        {
+          "source": "brand",
+          "box": { "x": 6.12, "y": 8.89, "w": 26, "h": 5.5 },
+          "size": 2.25, "color": "#0B2855", "align": "left", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{prompt}",
+          "box": { "x": 20, "y": 12.88, "w": 60, "h": 15.86 },
+          "size": 6.1, "color": "#0B2855", "align": "center", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "01",
+          "box": { "x": 15.09, "y": 36.89, "w": 7.2, "h": 7.3 },
+          "size": 2.88, "color": "#E63C3C", "align": "left", "valign": "middle"
+        },
+        {
+          "value": "{bodyLine1}",
+          "box": { "x": 25.4, "y": 37.11, "w": 57, "h": 7.24 },
+          "size": 2.36, "color": "#0B2855", "align": "left", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "02",
+          "box": { "x": 15.09, "y": 52.25, "w": 7.2, "h": 7.3 },
+          "size": 2.88, "color": "#E63C3C", "align": "left", "valign": "middle"
+        },
+        {
+          "value": "{bodyLine2}",
+          "box": { "x": 25.4, "y": 52.46, "w": 57, "h": 7.24 },
+          "size": 2.36, "color": "#0B2855", "align": "left", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "03",
+          "box": { "x": 15.09, "y": 67.6, "w": 7.2, "h": 7.3 },
+          "size": 2.88, "color": "#E63C3C", "align": "left", "valign": "middle"
+        },
+        {
+          "value": "{bodyLine3}",
+          "box": { "x": 25.4, "y": 67.81, "w": 57, "h": 7.24 },
+          "size": 2.36, "color": "#0B2855", "align": "left", "valign": "middle", "fit": "shrink"
+        }
+      ]
+    },
+    "promptA": {
+      "bg": "promptA",
+      "fields": [
+        {
+          "source": "brand",
+          "box": { "x": 6.12, "y": 8.89, "w": 26, "h": 5.5 },
+          "size": 2.25, "color": "#0B2855", "align": "left", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{categoryDot}{index} / {total}",
+          "box": { "x": 26.14, "y": 8.15, "w": 47.71, "h": 7.5 },
+          "size": 2.78, "color": "#FFFFFF", "align": "center", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{prompt}",
+          "box": { "x": 9.28, "y": 29, "w": 81.44, "h": 24 },
+          "size": 7.0, "color": "#1B4978", "align": "center", "valign": "middle", "fit": "shrink", "lineHeight": 1.1
+        },
+        {
+          "source": "source", "prefix": "참고: ",
+          "box": { "x": 15, "y": 53.5, "w": 70, "h": 6 },
+          "size": 2.0, "color": "#1B4978", "align": "center", "valign": "middle", "fit": "shrink"
+        }
+      ]
+    },
+    "promptB": {
+      "bg": "promptB",
+      "fields": [
+        {
+          "source": "brand",
+          "box": { "x": 6.12, "y": 8.89, "w": 26, "h": 5.5 },
+          "size": 2.25, "color": "#0B2855", "align": "left", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{categoryDot}{index} / {total}",
+          "box": { "x": 26.14, "y": 8.15, "w": 47.71, "h": 7.5 },
+          "size": 2.78, "color": "#FFFFFF", "align": "center", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{prompt}",
+          "box": { "x": 9.28, "y": 29, "w": 81.44, "h": 24 },
+          "size": 7.0, "color": "#1B4978", "align": "center", "valign": "middle", "fit": "shrink", "lineHeight": 1.1
+        },
+        {
+          "source": "source", "prefix": "참고: ",
+          "box": { "x": 15, "y": 53.5, "w": 70, "h": 6 },
+          "size": 2.0, "color": "#1B4978", "align": "center", "valign": "middle", "fit": "shrink"
+        }
+      ]
+    },
+    "end": {
+      "bg": "end",
+      "fields": [
+        {
+          "source": "brand",
+          "box": { "x": 6.12, "y": 8.89, "w": 26, "h": 5.5 },
+          "size": 2.25, "color": "#0B2855", "align": "left", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{title} 게임 끝!",
+          "box": { "x": 24, "y": 8.15, "w": 52, "h": 7.5 },
+          "size": 2.9, "color": "#FFFFFF", "align": "center", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{endTitle}",
+          "box": { "x": 17, "y": 17, "w": 66, "h": 45 },
+          "size": 9.6, "color": "#FFE24C", "align": "center", "valign": "middle", "lineHeight": 1.02, "fit": "shrink"
+        },
+        {
+          "value": "over",
+          "box": { "x": 43.5, "y": 67.95, "w": 14.05, "h": 7.58 },
+          "size": 3.0, "color": "#FFFFFF", "align": "center", "valign": "middle"
+        }
+      ]
+    }
+  }
+}

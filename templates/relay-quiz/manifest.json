@@ -1,0 +1,148 @@
+{
+  "id": "relay-quiz",
+  "name": "릴레이 맞히기",
+  "description": "앞말을 보고 뒤에 이어질 말을 맞히는 픽셀 레트로 퀴즈. 정답 공개 토글과 함께 사용해요.",
+  "aspect": "16:9",
+  "defaultFont": "galmuri-bold",
+  "promptVariants": ["prompt"],
+  "backgrounds": {
+    "cover": "cover.png",
+    "content": "content.png",
+    "end": "end.png"
+  },
+  "layouts": {
+    "cover": {
+      "bg": "cover",
+      "fields": [
+        {
+          "source": "brand",
+          "box": { "x": 64, "y": 3.5, "w": 32, "h": 6 },
+          "size": 1.7, "color": "#211E1B", "align": "right", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{title}",
+          "box": { "x": 10, "y": 24, "w": 80, "h": 25 },
+          "size": 5.6, "color": "#FFF975", "stroke": 0.9, "strokeColor": "#000000", "shadow": 0.55,
+          "align": "center", "valign": "middle", "lineHeight": 1.05, "fit": "shrink"
+        },
+        {
+          "value": "{subtitle}",
+          "box": { "x": 10, "y": 49.5, "w": 80, "h": 8 },
+          "size": 3.1, "color": "#FFFFFF", "stroke": 0.6, "strokeColor": "#000000", "shadow": 0.35,
+          "letterSpacing": 0.5, "align": "center", "valign": "middle", "fit": "shrink"
+        }
+      ]
+    },
+    "info": {
+      "bg": "content",
+      "fields": [
+        {
+          "source": "brand",
+          "box": { "x": 69, "y": 3, "w": 27, "h": 5.6 },
+          "size": 1.55, "color": "#211E1B", "align": "center", "valign": "middle", "fit": "shrink",
+          "card": { "bg": "#FFFFFF", "border": "#211E1B", "borderWidth": 0.35, "radius": 0.8, "shadow": true }
+        },
+        {
+          "value": "{prompt}",
+          "box": { "x": 10, "y": 11.5, "w": 80, "h": 9 },
+          "size": 3.9, "color": "#211E1B", "align": "center", "valign": "middle", "fit": "shrink"
+        },
+        {
+          "value": "{body}",
+          "box": { "x": 17, "y": 21.5, "w": 66, "h": 39 },
+          "size": 2.25, "color": "#211E1B", "align": "center", "valign": "middle", "lineHeight": 1.8, "fit": "shrink",
+          "card": { "bg": "#FFFFFF", "border": "#211E1B", "borderWidth": 0.5, "radius": 1.2, "shadow": true }
+        }
+      ]
+    },
+    "prompt": {
+      "bg": "content",
+      "fields": [
+        {
+          "source": "brand",
+          "box": { "x": 69, "y": 3, "w": 27, "h": 5.6 },
+          "size": 1.55, "color": "#211E1B", "align": "center", "valign": "middle", "fit": "shrink",
+          "card": { "bg": "#FFFFFF", "border": "#211E1B", "borderWidth": 0.35, "radius": 0.8, "shadow": true }
+        },
+        {
+          "source": "category",
+          "box": { "x": 31, "y": 13, "w": 18, "h": 7 },
+          "size": 1.9, "color": "#211E1B", "align": "center", "valign": "middle", "fit": "shrink",
+          "card": { "bg": "#FFCF56", "border": "#211E1B", "borderWidth": 0.4, "radius": 2.0, "shadow": true }
+        },
+        {
+          "value": "{index} / {total}",
+          "box": { "x": 51, "y": 13, "w": 18, "h": 7 },
+          "size": 2.1, "color": "#211E1B", "align": "center", "valign": "middle",
+          "card": { "bg": "#FFFFFF", "border": "#211E1B", "borderWidth": 0.4, "radius": 1.2, "shadow": true }
+        },
+        {
+          "value": "{prompt}",
+          "box": { "x": 8.5, "y": 27, "w": 36.8, "h": 24 },
+          "size": 4.8, "color": "#FFFFFF", "stroke": 0.65, "strokeColor": "#000000", "shadow": 0.4,
+          "align": "center", "valign": "middle", "lineHeight": 1.15, "fit": "shrink",
+          "card": { "bg": "#FFCF56", "border": "#211E1B", "borderWidth": 0.5, "radius": 1.4, "shadow": true }
+        },
+        {
+          "value": "앞말",
+          "box": { "x": 9.8, "y": 28.2, "w": 6.5, "h": 3.8 },
+          "size": 1.35, "color": "#211E1B", "align": "center", "valign": "middle",
+          "card": { "bg": "#FFFFFF", "border": "#211E1B", "borderWidth": 0.3, "radius": 0.7, "shadow": false }
+        },
+        {
+          "value": "→",
+          "box": { "x": 45.4, "y": 32, "w": 7.2, "h": 14 },
+          "size": 5.2, "color": "#FFCF56", "stroke": 0.55, "strokeColor": "#000000", "shadow": 0.3,
+          "align": "center", "valign": "middle"
+        },
+        {
+          "value": "?",
+          "box": { "x": 53.5, "y": 27, "w": 36.8, "h": 24 },
+          "size": 7.4, "color": "#FFD84D", "stroke": 0.7, "strokeColor": "#000000", "shadow": 0.4,
+          "align": "center", "valign": "middle", "showOn": "question",
+          "card": { "bg": "#FFFFFF", "border": "#211E1B", "borderWidth": 0.5, "radius": 1.4, "shadow": true }
+        },
+        {
+          "value": "{answer}",
+          "box": { "x": 53.5, "y": 27, "w": 36.8, "h": 24 },
+          "size": 4.0, "color": "#FFFFFF", "stroke": 0.6, "strokeColor": "#000000", "shadow": 0.35,
+          "align": "center", "valign": "middle", "lineHeight": 1.15, "fit": "shrink", "showOn": "answer",
+          "card": { "bg": "#FF8373", "border": "#211E1B", "borderWidth": 0.5, "radius": 1.4, "shadow": true }
+        },
+        {
+          "value": "정답",
+          "box": { "x": 54.8, "y": 28.2, "w": 6.5, "h": 3.8 },
+          "size": 1.35, "color": "#211E1B", "align": "center", "valign": "middle", "showOn": "answer",
+          "card": { "bg": "#FFFFFF", "border": "#211E1B", "borderWidth": 0.3, "radius": 0.7, "shadow": false }
+        },
+        {
+          "source": "hint", "prefix": "힌트: ",
+          "box": { "x": 10, "y": 53.5, "w": 80, "h": 5.5 },
+          "size": 1.75, "color": "#4A3F35", "align": "center", "valign": "middle", "fit": "shrink"
+        }
+      ]
+    },
+    "end": {
+      "bg": "end",
+      "fields": [
+        {
+          "source": "brand",
+          "box": { "x": 69, "y": 3, "w": 27, "h": 5.6 },
+          "size": 1.55, "color": "#211E1B", "align": "center", "valign": "middle", "fit": "shrink",
+          "card": { "bg": "#FFFFFF", "border": "#211E1B", "borderWidth": 0.35, "radius": 0.8, "shadow": true }
+        },
+        {
+          "value": "{title}",
+          "box": { "x": 34.5, "y": 48.5, "w": 31, "h": 9 },
+          "size": 2.6, "color": "#211E1B", "align": "center", "valign": "middle", "fit": "shrink", "lineHeight": 1.1
+        },
+        {
+          "value": "{subtitle}",
+          "box": { "x": 25, "y": 67, "w": 50, "h": 6 },
+          "size": 2.1, "color": "#FFFFFF", "stroke": 0.45, "strokeColor": "#000000", "shadow": 0.25,
+          "align": "center", "valign": "middle", "fit": "shrink"
+        }
+      ]
+    }
+  }
+}

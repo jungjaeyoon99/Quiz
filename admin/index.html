@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#F9F6F0" />
+<meta name="robots" content="noindex" />
+<title>Quiz Console · 퀴즈 관리 콘솔</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext x='32' y='48' font-size='44' text-anchor='middle'%3E🎯%3C/text%3E%3C/svg%3E" />
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard-dynamic-subset.css" />
+<link rel="stylesheet" href="../css/base.css" />
+<link rel="stylesheet" href="../css/overlay.css" />
+<link rel="stylesheet" href="../css/admin.css" />
+</head>
+<body class="admin-page">
+
+<!-- 로딩 -->
+<div id="stateLoading" class="state-wrap">
+  <div class="state-card glass">
+    <span class="spinner" aria-hidden="true"></span>
+    <p class="muted">콘솔을 준비하는 중…</p>
+  </div>
+</div>
+
+<!-- 로그인 필요 -->
+<div id="stateGuest" class="state-wrap" hidden>
+  <div class="state-card glass">
+    <div class="state-emoji" aria-hidden="true">🔐</div>
+    <h1>로그인이 필요해요</h1>
+    <p class="muted" id="guestDesc">이메일과 비밀번호로 로그인하면 콘솔을 사용할 수 있어요.</p>
+    <a class="btn btn-primary" href="../">로그인 화면으로</a>
+    <button class="theme-toggle" type="button" aria-label="다크 모드로" style="margin-top:4px;">🌙</button>
+  </div>
+</div>
+
+<!-- 승인 대기/거부/비활성 -->
+<div id="stateDenied" class="state-wrap" hidden>
+  <div class="state-card glass">
+    <div class="state-emoji" id="deniedEmoji" aria-hidden="true">⏳</div>
+    <h1 id="deniedTitle">승인 대기 중이에요</h1>
+    <p class="muted" id="deniedDesc">관리자가 승인하면 자동으로 콘솔이 열려요.</p>
+    <div class="status-meta" style="width:100%;">
+      <span>이메일 · <code id="deniedEmail"></code></span>
+      <span>내 UID · <code id="deniedUid"></code></span>
+    </div>
+    <div class="row-wrap" style="justify-content:center;">
+      <button class="btn btn-sm" id="deniedRefresh" type="button">상태 새로고침</button>
+      <button class="btn btn-sm btn-ghost" id="deniedLogout" type="button">로그아웃</button>
+      <a class="btn btn-sm btn-ghost" href="../">홈으로</a>
+    </div>
+  </div>
+</div>
+
+<!-- 승인됐지만 권한 없음 -->
+<div id="stateNoPerms" class="state-wrap" hidden>
+  <div class="state-card glass">
+    <div class="state-emoji" aria-hidden="true">🙈</div>
+    <h1>아직 부여된 권한이 없어요</h1>
+    <p class="muted">승인은 됐지만 관리자가 아직 권한을 켜지 않았어요.<br />관리자에게 <strong>권한 관리</strong>에서 권한을 켜 달라고 요청하세요.</p>
+    <div class="status-meta" style="width:100%;">
+      <span>이메일 · <code id="nopermEmail"></code></span>
+      <span>내 UID · <code id="nopermUid"></code></span>
+    </div>
+    <div class="row-wrap" style="justify-content:center;">
+      <button class="btn btn-sm" id="nopermRefresh" type="button">상태 새로고침</button>
+      <button class="btn btn-sm btn-ghost" id="nopermLogout" type="button">로그아웃</button>
+    </div>
+  </div>
+</div>
+
+<!-- 콘솔 -->
+<div id="console" hidden>
+  <div class="admin-sticky">
+    <header class="admin-head">
+      <div class="wrap admin-head-in">
+        <a class="brand" href="../" aria-label="Quiz 홈">
+          <span class="brand-mark" aria-hidden="true">🎯</span>
+          <span>Quiz Console</span>
+        </a>
+        <div class="admin-head-right">
+          <span class="user-chip" id="userChip">
+            <span class="avatar role-user" id="userAvatar">U</span>
+            <span class="who" id="userWho">—</span>
+            <span class="badge" id="userRoleBadge">일반 사용자</span>
+          </span>
+          <button class="theme-toggle" type="button" aria-label="다크 모드로">🌙</button>
+          <button class="btn btn-sm btn-ghost" id="logoutBtn" type="button">로그아웃</button>
+        </div>
+      </div>
+    </header>
+    <nav class="admin-tabs-wrap" aria-label="콘솔 탭">
+      <div class="wrap admin-tabs" id="adminTabs" role="tablist">
+        <button class="tab active" data-tab="quizzes" type="button" role="tab">🎯 퀴즈 관리</button>
+        <button class="tab" data-tab="permissions" type="button" role="tab">🛡️ 권한 관리</button>
+        <button class="tab" data-tab="users" type="button" role="tab">✅ 회원가입 승인</button>
+        <button class="tab" data-tab="ip" type="button" role="tab">🌐 IP 접근 제어</button>
+        <button class="tab" data-tab="logs" type="button" role="tab">📜 접속 · 운영 로그</button>
+        <button class="tab" data-tab="templates" type="button" role="tab">🧩 템플릿</button>
+      </div>
+    </nav>
+  </div>
+
+  <main class="wrap admin-main">
+    <!-- 퀴즈 관리 -->
+    <section id="tab-quizzes" class="tab-panel" role="tabpanel">
+      <div id="quizListView">
+        <div class="panel-head">
+          <div>
+            <h1 id="quizListTitle">퀴즈 관리</h1>
+            <p class="muted small" id="quizListSub">내가 만들 수 있는 퀴즈를 관리해요. 삭제는 모두 휴지통(soft delete)으로 이동해요.</p>
+          </div>
+          <div class="row-wrap">
+            <div id="quizScopeSwitch" class="seg" hidden>
+              <button class="seg-btn active" data-scope="mine" type="button">내 퀴즈</button>
+              <button class="seg-btn" data-scope="all" type="button">전체 퀴즈</button>
+            </div>
+            <button class="btn btn-primary" id="newQuizBtn" type="button">+ 새 퀴즈 만들기</button>
+          </div>
+        </div>
+        <div class="quiz-grid" id="quizList"></div>
+        <div class="empty-note" id="quizEmpty" hidden>아직 퀴즈가 없어요. <strong>+ 새 퀴즈 만들기</strong>로 첫 퀴즈를 만들어 보세요.</div>
+      </div>
+
+      <!-- 편집기 -->
+      <div id="quizEditorView" hidden>
+        <div class="editor-top">
+          <button class="btn btn-sm btn-ghost" id="editorBackBtn" type="button">← 목록으로</button>
+          <div class="grow"></div>
+          <div class="row-wrap" id="editorTopActions">
+            <button class="btn btn-sm" id="editorPublishBtn" type="button">게시하기</button>
+            <button class="btn btn-primary btn-sm" id="editorSaveBtn" type="button">저장</button>
+          </div>
+        </div>
+        <div class="editor-grid">
+          <div class="editor-left">
+            <div class="card pad">
+              <h2 class="sec-title">기본 정보</h2>
+              <div class="form-grid">
+                <label class="field"><span>퀴즈 제목</span><input type="text" id="edTitle" maxlength="80" placeholder="예) 릴레이 맞히기" /></label>
+                <label class="field"><span>부제목</span><input type="text" id="edSubtitle" maxlength="120" placeholder="예) QUIZ / 말 없이 몸으로 설명해요!" /></label>
+                <label class="field"><span>브랜드 문구</span><input type="text" id="edBrand" maxlength="40" placeholder="예) 중계중 1-2" /></label>
+                <label class="field"><span>템플릿</span><select id="edTemplate"></select></label>
+                <label class="field"><span>폰트 (표지 · 제목 · 제시어 · 정답에 바로 적용)</span><select id="edFont"></select><span class="hint" id="edFontHint"></span></label>
+                <div class="field-row">
+                  <label class="field"><span>타이머 (초 · 0 = 없음)</span><input type="number" id="edTimer" min="0" max="3600" step="1" value="0" /></label>
+                  <label class="field"><span>정답 공개 버튼</span>
+                    <select id="edRevealMode">
+                      <option value="toggle">사용 (정답 공개 토글)</option>
+                      <option value="none">사용 안 함</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="field-row">
+                  <label class="check-row"><input type="checkbox" id="edShowProgress" checked /> 진행 바 표시</label>
+                  <label class="check-row"><input type="checkbox" id="edRandomize" /> 제시어 순서 섞기 (송출 시)</label>
+                </div>
+                <label class="field"><span>IP 규칙 모드 (이 퀴즈 전용)</span>
+                  <select id="edIpMode">
+                    <option value="global">전역 설정 따름</option>
+                    <option value="allow">이 퀴즈는 허용 목록 IP만</option>
+                    <option value="block">이 퀴즈는 차단 목록 IP 차단</option>
+                  </select>
+                  <span class="hint" id="edIpModeHint"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="card pad">
+              <h2 class="sec-title">🔒 퀴즈 비밀번호 <span class="badge" id="edPwBadge">꺼짐</span></h2>
+              <p class="small muted" style="margin-bottom:10px;">비밀번호를 걸면 문제/정답이 <code>quizContent/{quizId}/SHA-256해시</code> 경로에만 저장돼요. 비밀번호 원문은 어디에도 저장하지 않고, 모르는 사람은 문제를 아예 읽을 수 없어요.</p>
+              <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="edPwEnabled" /> 비밀번호 사용</label>
+              <div class="field-row" id="edPwFields">
+                <label class="field"><span id="edPwInputLabel">새 비밀번호</span><input type="password" id="edPwInput" autocomplete="new-password" placeholder="새 비밀번호 (비우면 그대로 유지)" /></label>
+              </div>
+              <div class="notice warn small" id="edPwNotice" hidden>비밀번호 설정 권한이 없어요. 관리자가 <strong>권한 관리 → 퀴즈 비밀번호 설정</strong>을 켜야 바꿀 수 있어요.</div>
+            </div>
+
+            <div class="card pad">
+              <div class="sec-head">
+                <h2 class="sec-title">슬라이드 <span class="badge" id="edSlideCount">0장</span></h2>
+                <div class="row-wrap">
+                  <select id="edAddKind" class="input input-sm" aria-label="추가할 슬라이드 종류">
+                    <option value="prompt">제시어 (질문/정답)</option>
+                    <option value="info">안내 (제목 + 문구)</option>
+                    <option value="rules">규칙 (3줄)</option>
+                    <option value="cover">표지</option>
+                    <option value="end">엔딩</option>
+                  </select>
+                  <button class="btn btn-sm" id="edAddSlideBtn" type="button">+ 슬라이드 추가</button>
+                </div>
+              </div>
+              <div class="slide-list" id="edSlideList"></div>
+            </div>
+
+            <div class="card pad" id="edPresetCard">
+              <h2 class="sec-title">샘플 불러오기</h2>
+              <p class="small muted" style="margin-bottom:10px;">새 퀴즈에 바로 쓸 수 있는 시작 덱을 채워 넣어요. (저장 버튼을 눌러야 DB에 기록돼요)</p>
+              <div class="row-wrap">
+                <button class="btn btn-sm" id="edPresetRelay" type="button">릴레이 맞히기 29문제 불러오기</button>
+                <button class="btn btn-sm" id="edPresetCharades" type="button">몸으로 말해요 30문제 불러오기</button>
+              </div>
+            </div>
+
+            <div class="card pad" id="edExportCard">
+              <h2 class="sec-title">내보내기</h2>
+              <div id="edExportAdmin" hidden>
+                <p class="small muted" style="margin-bottom:10px;">내보내기는 <strong>관리자 전용</strong>이에요. (부관리자·사용자에게는 위임되지 않아요)</p>
+                <div class="row-wrap">
+                  <button class="btn btn-sm" id="edExportJson" type="button">JSON 내보내기</button>
+                  <button class="btn btn-sm" id="edExportPdf" type="button">인쇄 / PDF로 저장</button>
+                  <button class="btn btn-sm" id="edExportPptx" type="button">PPTX 내보내기</button>
+                </div>
+              </div>
+              <p class="small muted" id="edExportLocked">🔒 내보내기(.pptx · PDF · JSON)는 <strong>관리자만</strong> 사용할 수 있어요.</p>
+            </div>
+          </div>
+
+          <div class="editor-right">
+            <div class="preview-sticky">
+              <div class="preview-card card pad">
+                <div class="row-between" style="margin-bottom:8px;">
+                  <span class="badge accent" id="edPreviewLayout">미리보기</span>
+                  <span class="small muted" id="edPreviewPos">—</span>
+                </div>
+                <div class="stage-wrap">
+                  <div class="stage" id="previewStage" aria-label="슬라이드 미리보기"></div>
+                </div>
+                <div class="preview-controls">
+                  <button class="btn btn-sm btn-ghost" id="edPrevBtn" type="button" aria-label="이전 슬라이드">←</button>
+                  <button class="btn btn-sm btn-ghost" id="edNextBtn" type="button" aria-label="다음 슬라이드">→</button>
+                  <button class="btn btn-sm" id="edRevealBtn" type="button" hidden>👁 정답 공개</button>
+                  <div class="grow"></div>
+                  <button class="btn btn-sm" id="edShareBtn" type="button" hidden>🔗 링크 복사</button>
+                  <button class="btn btn-sm" id="edQrBtn" type="button" hidden>📱 QR</button>
+                </div>
+                <div class="notice accent small" id="edShareNotice" hidden style="margin-top:8px;"></div>
+                <div class="notice warn small" id="edSaveNotice" hidden style="margin-top:8px;"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 권한 관리 -->
+    <section id="tab-permissions" class="tab-panel" role="tabpanel" hidden></section>
+    <!-- 회원가입 승인 / 사용자 관리 -->
+    <section id="tab-users" class="tab-panel" role="tabpanel" hidden></section>
+    <!-- IP 접근 제어 -->
+    <section id="tab-ip" class="tab-panel" role="tabpanel" hidden></section>
+    <!-- 로그 -->
+    <section id="tab-logs" class="tab-panel" role="tabpanel" hidden></section>
+    <!-- 템플릿 -->
+    <section id="tab-templates" class="tab-panel" role="tabpanel" hidden></section>
+  </main>
+</div>
+
+<div id="printArea" aria-hidden="true"></div>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="../js/firebase-config.js"></script>
+<script src="../js/qrcode-generator.js"></script>
+<script src="../js/common.js"></script>
+<script src="../js/presets.js"></script>
+<script src="../js/overlay.js"></script>
+<script src="../js/pptx.js"></script>
+<script src="../js/admin.js"></script>
+</body>
+</html>

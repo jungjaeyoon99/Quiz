@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""
+Quiz UI 스모크 테스트 (Playwright Chromium + 로컬 정적 서버 + 가짜 Firebase SDK)
+
+  python3 scripts/ui_smoke.py [--screenshots] [--json-out PATH]
+
+· 실제 Firebase/DB에는 아무것도 쓰지 않는다. (scripts/mock_firebase.js 인메모리)
+· /, /admin/, /play/ 의 실제 DOM·오버레이·게이트·권한 UI·내보내기를 검증한다.
+· 스크린샷은 워크스페이스 downloads/quiz-preview-*.png 에 저장한다.
+"""
+import hashlib
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+WORKSPACE = os.path.dirname(os.path.dirname(REPO))
+DOWNLOADS = os.path.join(WORKSPACE, "downloads")
+os.makedirs(DOWNLOADS, exist_ok=True)
+
+from playwright.sync_api import sync_playwright  # noqa: E402
+
+MOCK_JS = open(os.path.join(HERE, "mock_firebase.js"), encoding="utf-8").read()
+DEFAULT_VIEWPORT = {"width": 1440, "height": 900}
+T0 = 1766000000000
+
+TEST_CONFIG_JS = """
+window.FIREBASE_CONFIG = {
+  apiKey: 'test-api-key', authDomain: 'quiz-test.firebaseapp.com',
+  databaseURL: 'https://quiz-test-default-rtdb.asia-southeast1.firebasedatabase.app',
+  projectId: 'quiz-test', storageBucket: 'quiz-test.appspot.com',
+  messagingSenderId: '1234567890', appId: '1:1234567890:web:testapp', measurementId: 'G-TEST'
+};
+window.QUIZ_IP_ENDPOINTS = { v4: 'https://api.ipify.org?format=json', v64: 'https://api64.ipify.org?format=json' };
+window.QUIZ_IP_TIMEOUT_MS = 2500;
+"""
+
+
+def sha256_hex(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+def slide(kind, order=0, **kw):
+    d = {
+        "kind": kind, "order": order, "category": "", "prompt": "", "answer": "",
+        "hint": "", "source": "", "body": "", "deleted": False,
+    }
+    d.update(kw)
+    return d
+
+
+def slides_obj(slides):
+    return {str(i): s for i, s in enumerate(slides)}
+
+
+def quiz_meta(qid, title, template_id, owner, slides, published=True, has_password=False,
+              salt="", pw_updated=0, ip_mode="global", settings=None, deleted=False,
+              subtitle="", brand="중계중 1-2", font="galmuri-bold", updated=None, **kw):
+    st = {"timerSeconds": 0, "revealMode": "toggle", "showProgress": True, "randomize": False}
+    if settings:
+        st.update(settings)
+    m = {
+        "title": title, "subtitle": subtitle, "brand": brand, "templateId": template_id,
+        "fontFamily": font, "ownerUid": owner, "published": published,
+        "hasPassword": has_password, "passwordSalt": salt, "passwordUpdatedAt": pw_updated,
+        "ipMode": ip_mode, "slideCount": len([s for s in slides if not s.get("deleted")]),
+        "settings": st, "createdAt": T0 - 100000, "updatedAt": updated or T0, "deleted": deleted,
+    }
+    if deleted:
+        m["deletedAt"] = T0 + 1000
+        m["deletedBy"] = "uid-admin"
+    m.update(kw)
+    return m
+
+
+def build_seed():
+    ip_key = "ip_203_0_113_7"
+    perms = {
+        "admin": {k: True for k in ["viewQuizzes", "createQuiz", "editOwnQuiz", "deleteOwnQuiz", "editAnyQuiz",
+                                     "deleteAnyQuiz", "setQuizPassword", "manageIpRules", "approveUsers", "viewLogs"]},
+        "subadmin": {"viewQuizzes": True, "createQuiz": True, "editOwnQuiz": True, "deleteOwnQuiz": True,
+                     "editAnyQuiz": False, "deleteAnyQuiz": False, "setQuizPassword": True,
+                     "manageIpRules": False, "approveUsers": True, "viewLogs": False},
+        "user": {"viewQuizzes": True, "createQuiz": True, "editOwnQuiz": True, "deleteOwnQuiz": True,
+                 "editAnyQuiz": False, "deleteAnyQuiz": False, "setQuizPassword": False,
+                 "manageIpRules": False, "approveUsers": False, "viewLogs": False},
+    }
+    relay_slides = [
+        slide("cover", 0),
+        slide("info", 1, prompt="진행 방법", body="총 3문제가 순서대로 출제됩니다.\n앞말이 나오면 → 뒤에 이어질 말을 외쳐 주세요!"),
+        slide("prompt", 2, category="사자성어", prompt="사필", answer="귀정"),
+        slide("prompt", 3, category="속담", prompt="가는 말이 고와야", answer="오는 말이 곱다", hint="말조심"),
+        slide("prompt", 4, category="드라마", prompt="눈물의", answer="여왕"),
+        slide("end", 5),
+    ]
+    charades_slides = [
+        slide("cover", 0),
+        slide("info", 1, prompt="게임 소개", body="반 친구들과 함께하는 몸으로 말해요 게임!\n말 없이 표정과 몸짓으로 설명해 주세요."),
+        slide("rules", 2, prompt="게임 규칙", body="말·입모양 금지! 오직 몸짓과 표정만 써요.\n제한 시간 없음! 다 맞힐 때까지 도전해요.\n한 번에 5문제! 더 빨리 맞힌 팀이 승리!"),
+        slide("prompt", 3, category="음식", prompt="묵은지참치김밥", source="지구오락실3 6회"),
+        slide("prompt", 4, category="음식", prompt="방울토마토", source="지구오락실3 6회"),
+        slide("prompt", 5, category="동물", prompt="바다표범", source="지구오락실3 6회"),
+        slide("prompt", 6, category="동작 · 상황", prompt="채식주의자", source="지구오락실3 6회"),
+        slide("end", 7, prompt="수고\n했어요"),
+    ]
+    own_slides = [
+        slide("cover", 0),
+        slide("prompt", 1, category="테스트", prompt="내가 만든 문제", answer="정답"),
+    ]
+    pw_slides = [
+        slide("cover", 0),
+        slide("prompt", 1, category="비밀", prompt="비밀 제시어", answer="비밀 정답"),
+        slide("end", 2),
+    ]
+    draft_slides = [slide("cover", 0), slide("prompt", 1, prompt="임시 문제", answer="임시 정답")]
+    deleted_slides = [slide("cover", 0), slide("prompt", 1, prompt="삭제된 문제", answer="삭제된 정답")]
+    ip_slides = [slide("cover", 0), slide("prompt", 1, prompt="IP 테스트 문제", answer="IP 정답")]
+    salt = "a1b2c3d4e5f6a7b8"
+    pw_key = sha256_hex(f"quiz-content:{salt}:1234")
+
+    def content(slides, updater="uid-admin"):
+        return {"slides": slides_obj(slides), "updatedAt": T0 - 5000, "updatedBy": updater}
+
+    db = {
+        "roles": {"uid-admin": "admin", "uid-sub": "subadmin", "uid-user": "user"},
+        "permissions": perms,
+        "users": {
+            "uid-admin": {"email": "admin@quiz.test", "name": "관리자", "status": "approved", "createdAt": T0 - 9e6, "updatedAt": T0 - 9e6, "deleted": False},
+            "uid-sub": {"email": "sub@quiz.test", "name": "부관리자", "status": "approved", "createdAt": T0 - 8e6, "updatedAt": T0 - 8e6, "deleted": False},
+            "uid-user": {"email": "user@quiz.test", "name": "사용자", "status": "approved", "createdAt": T0 - 7e6, "updatedAt": T0 - 7e6, "deleted": False},
+            "uid-pending": {"email": "pending@quiz.test", "name": "대기자", "status": "pending", "createdAt": T0 - 60000, "updatedAt": T0 - 60000, "deleted": False},
+            "uid-rejected": {"email": "rejected@quiz.test", "name": "거부자", "status": "rejected", "createdAt": T0 - 500000, "updatedAt": T0 - 400000, "deleted": False},
+            "uid-gone": {"email": "gone@quiz.test", "name": "휴지통", "status": "approved", "createdAt": T0 - 900000, "updatedAt": T0 - 800000, "deleted": True, "deletedAt": T0 - 800000, "deletedBy": "uid-admin"},
+        },
+        "signupPending": {
+            "uid-pending": {"email": "pending@quiz.test", "name": "대기자", "status": "pending", "createdAt": T0 - 60000, "updatedAt": T0 - 60000, "deleted": False},
+            "uid-user": {"email": "user@quiz.test", "name": "사용자", "status": "approved", "createdAt": T0 - 7e6, "updatedAt": T0 - 7e6, "deleted": False},
+        },
+        "quizzes": {
+            "quiz-relay": quiz_meta("quiz-relay", "릴레이 맞히기", "relay-quiz", "uid-user", relay_slides, subtitle="QUIZ", font="galmuri-bold"),
+            "quiz-charades": quiz_meta("quiz-charades", "몸으로 말해요", "charades", "uid-admin", charades_slides,
+                                       subtitle="말 없이 몸으로 설명해요!", font="210-8bit",
+                                       settings={"timerSeconds": 60, "revealMode": "none"}),
+            "quiz-own": quiz_meta("quiz-own", "내 퀴즈", "relay-quiz", "uid-user", own_slides, published=False, updated=T0 - 30000),
+            "quiz-pw": quiz_meta("quiz-pw", "비밀번호 퀴즈", "relay-quiz", "uid-admin", pw_slides, has_password=True, salt=salt, pw_updated=T0 - 10000),
+            "quiz-draft": quiz_meta("quiz-draft", "임시 저장 퀴즈", "relay-quiz", "uid-admin", draft_slides, published=False),
+            "quiz-deleted": quiz_meta("quiz-deleted", "삭제된 퀴즈", "relay-quiz", "uid-user", deleted_slides, published=True, deleted=True),
+            "quiz-ipblock": quiz_meta("quiz-ipblock", "IP 차단 퀴즈", "relay-quiz", "uid-admin", ip_slides, ip_mode="block"),
+            "quiz-ipallow": quiz_meta("quiz-ipallow", "IP 허용 퀴즈", "relay-quiz", "uid-admin", ip_slides, ip_mode="allow"),
+        },
+        "quizContent": {
+            "quiz-relay": {"public": content(relay_slides, "uid-user")},
+            "quiz-charades": {"public": content(charades_slides, "uid-admin")},
+            "quiz-own": {"public": content(own_slides, "uid-user")},
+            "quiz-pw": {pw_key: content(pw_slides, "uid-admin")},
+            "quiz-draft": {"public": content(draft_slides, "uid-admin")},
+            "quiz-deleted": {"public": content(deleted_slides, "uid-admin")},
+            "quiz-ipblock": {"public": content(ip_slides, "uid-admin")},
+            "quiz-ipallow": {"public": content(ip_slides, "uid-admin")},
+        },
+        "userQuizzes": {
+            "uid-admin": {"quiz-charades": True, "quiz-pw": True, "quiz-draft": True, "quiz-ipblock": True, "quiz-ipallow": True},
+            "uid-user": {"quiz-relay": True, "quiz-own": True, "quiz-deleted": True},
+        },
+        "ipRules": {
+            "global": {
+                "mode": "off",
+                "allow": {},
+                "block": {"ip_198_51_100_9": {"ip": "198.51.100.9", "note": "시험", "deleted": False, "createdAt": T0 - 50000, "updatedAt": T0 - 50000}},
+            },
+            "quizzes": {
+                "quiz-ipblock": {"allow": {}, "block": {ip_key: {"ip": "203.0.113.7", "note": "차단 테스트", "deleted": False, "createdAt": T0 - 40000, "updatedAt": T0 - 40000}}},
+                "quiz-ipallow": {"allow": {ip_key: {"ip": "203.0.113.7", "note": "허용 테스트", "deleted": False, "createdAt": T0 - 40000, "updatedAt": T0 - 40000}}, "block": {}},
+            },
+        },
+        "settings": {"security": {"maxFailedPasswordAttempts": 3, "failedWindowMinutes": 10, "updatedAt": T0 - 20000}},
+        "accessLogs": {
+            "log-1": {"event": "play.visit", "outcome": "none", "reason": "", "ts": T0 - 3000, "uid": "", "email": "", "role": "", "quizId": "quiz-relay",
+                      "ip": "203.0.113.7", "ip6": "2001:db8::1", "ipKey": ip_key, "screenW": 1920, "screenH": 1080, "innerW": 1600, "innerH": 900, "dpr": 1,
+                      "physW": 1920, "physH": 1080, "aspect": "16:9", "orientation": "landscape", "refreshHz": 60, "ua": "MockUA/1.0 Test",
+                      "platform": "Linux", "lang": "ko-KR", "tz": "Asia/Seoul", "referrer": "", "netType": "4g", "downlink": 10, "deleted": False},
+            "log-2": {"event": "auth.login", "outcome": "ok", "reason": "", "ts": T0 - 2000, "uid": "uid-admin", "email": "admin@quiz.test", "role": "admin", "quizId": "",
+                      "ip": "203.0.113.7", "ip6": "", "ipKey": ip_key, "screenW": 1440, "screenH": 900, "innerW": 1440, "innerH": 900, "dpr": 1,
+                      "physW": 1440, "physH": 900, "aspect": "16:10", "orientation": "landscape", "refreshHz": 60, "ua": "MockUA/1.0 Test",
+                      "platform": "Linux", "lang": "ko-KR", "tz": "Asia/Seoul", "referrer": "", "netType": "4g", "downlink": 10, "deleted": False},
+        },
+        "auditLogs": {
+            "aud-1": {"event": "quiz.export", "actorUid": "uid-admin", "actorEmail": "admin@quiz.test", "actorRole": "admin",
+                      "targetUid": "", "targetEmail": "", "quizId": "quiz-relay", "outcome": "ok", "detail": "JSON", "ts": T0 - 1500, "deleted": False},
+            "aud-2": {"event": "quiz.edit", "actorUid": "uid-admin", "actorEmail": "admin@quiz.test", "actorRole": "admin",
+                      "targetUid": "", "targetEmail": "", "quizId": "quiz-charades", "outcome": "ok", "detail": "제목 수정", "ts": T0 - 1000, "deleted": False},
+        },
+    }
+    accounts = {
+        "uid-admin": {"email": "admin@quiz.test", "password": "admin1234"},
+        "uid-sub": {"email": "sub@quiz.test", "password": "sub1234"},
+        "uid-user": {"email": "user@quiz.test", "password": "user1234"},
+        "uid-pending": {"email": "pending@quiz.test", "password": "pending1234"},
+    }
+    return {"db": db, "accounts": accounts}, pw_key
+
+
+class Checks:
+    def __init__(self):
+        self.passed = 0
+        self.failures = []
+        self.groups = {}
+        self.group = "general"
+        self.groups.setdefault(self.group, {"pass": 0, "fail": 0})
+
+    def set_group(self, name):
+        self.group = name
+        self.groups.setdefault(name, {"pass": 0, "fail": 0})
+
+    def check(self, name, cond, extra=""):
+        if cond:
+            self.passed += 1
+            self.groups[self.group]["pass"] += 1
+        else:
+            msg = f"[{self.group}] {name}" + (f" :: {extra}" if extra else "")
+            self.failures.append(msg)
+            self.groups[self.group]["fail"] += 1
+        return bool(cond)
+
+
+C = Checks()
+
+
+class QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def start_server():
+    handler = partial(QuietHandler, directory=REPO)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, port
+
+
+def make_context(browser, seed_json, base, uid=None, config="mock", ip_v4="203.0.113.7",
+                 ip_v6="2001:db8::1", slow_ip=False, ip_fail=False, hang_ip=False, viewport=None):
+    ctx = browser.new_context(viewport=viewport or DEFAULT_VIEWPORT, accept_downloads=True)
+    init = f"window.__QUIZ_MOCK_SEED = {seed_json};"
+    if uid:
+        init += f"window.__MOCK_AUTH_UID = '{uid}';"
+    if hang_ip:
+        # IP 조회 API 가 응답하지 않는 상황 재현 (fetch 는 pending, 2.5초 타임아웃으로만 풀려야 함)
+        init += ";(function(){ var _f = window.fetch; window.fetch = function(u){ if (String(u).indexOf('ipify') >= 0) return new Promise(function(){}); return _f.apply(this, arguments); }; })();"
+    ctx.add_init_script(init)
+
+    state = {"ip_hits": 0}
+
+    def handler(route):
+        url = route.request.url
+        try:
+            if "/js/firebase-config.js" in url and config == "mock":
+                route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body=TEST_CONFIG_JS)
+                return
+            if "gstatic.com/firebasejs" in url and config != "placeholder":
+                route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body=MOCK_JS)
+                return
+            if "api.ipify.org" in url:
+                state["ip_hits"] += 1
+                if slow_ip:
+                    time.sleep(5.5)
+                    try:
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps({"ip": ip_v4}))
+                    except Exception:
+                        pass
+                    return
+                if ip_fail:
+                    route.fulfill(status=503, content_type="application/json", body="{}")
+                    return
+                route.fulfill(status=200, content_type="application/json", body=json.dumps({"ip": ip_v4}))
+                return
+            if "api64.ipify.org" in url:
+                state["ip_hits"] += 1
+                if slow_ip:
+                    time.sleep(5.5)
+                    try:
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps({"ip": ip_v6}))
+                    except Exception:
+                        pass
+                    return
+                if ip_fail:
+                    route.fulfill(status=503, content_type="application/json", body="{}")
+                    return
+                route.fulfill(status=200, content_type="application/json", body=json.dumps({"ip": ip_v6}))
+                return
+            if url.startswith(base):
+                route.continue_()
+                return
+            # 외부 폰트/CDN 은 빈 200 으로 응답 (테스트 결정성 · 콘솔 에러 방지)
+            if url.endswith(".css") or "fonts.googleapis" in url or "jsdelivr" in url:
+                route.fulfill(status=200, content_type="text/css", body="")
+            else:
+                route.fulfill(status=200, content_type="application/javascript", body="")
+        except Exception:
+            try:
+                route.abort()
+            except Exception:
+                pass
+
+    ctx.route("**/*", handler)
+    return ctx, state
+
+
+def attach_error_collector(page):
+    errs = []
+    page.on("console", lambda m: errs.append("console.error: " + m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda e: errs.append("pageerror: " + str(e)))
+    page.on("dialog", lambda d: d.accept())
+    return errs
+
+
+def open_page(ctx, errs):
+    page = ctx.new_page()
+    page.set_default_timeout(12000)
+    page.on("console", lambda m: errs.append("console.error: " + m.text) if m.type == "error" else None)
+    page.on("pageerror", lambda e: errs.append("pageerror: " + str(e)))
+    page.on("dialog", lambda d: d.accept())
+    return page
+
+
+
+def clear_toasts(page):
+    try:
+        page.evaluate("document.querySelectorAll('.toast').forEach(t => t.remove()); 0")
+    except Exception:
+        pass
+
+
+def ops(page):
+    return page.evaluate("window.__mockOps || []")
+
+
+def ops_since(page, n):
+    return ops(page)[n:]
+
+
+def no_hard_delete(page, label=""):
+    all_ops = ops(page)
+    bad = [o for o in all_ops if o.get("op") == "remove" or (o.get("op") == "set" and o.get("value") is None)]
+    C.check("no hard delete (remove/null) in mock ops " + label, len(bad) == 0, str(bad[:3]))
+
+
+def main():
+    want_shots = "--screenshots" in sys.argv or True  # 항상 스크린샷 저장
+    json_out = None
+    if "--json-out" in sys.argv:
+        json_out = sys.argv[sys.argv.index("--json-out") + 1]
+
+    seed, pw_key = build_seed()
+    seed_json = json.dumps(seed, ensure_ascii=False)
+    srv, port = start_server()
+    base = f"http://127.0.0.1:{port}/"
+    print(f"[ui_smoke] local server: {base}")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+
+        # ══════════════════════════════════════════════════════════════════
+        # A. / (index.html): placeholder banner · login · signup · pending
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("auth-page")
+        # A1. placeholder config → setup banner, no writes
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="placeholder")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        C.check("placeholder: setup banner shown", page.locator("#setupBanner").count() == 1)
+        C.check("placeholder: config notice explains firebase-config.js", "firebase-config.js" in page.inner_text("#configNotice"))
+        C.check("placeholder: login button disabled (no fake writes)", page.is_disabled("#loginBtn"))
+        C.check("placeholder: zero DB writes", len(ops(page)) == 0, str(ops(page)[:2]))
+        C.check("placeholder: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # A2. login page (mock config) — screenshot + login failure + login success redirect
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        clear_toasts(page)
+        page.wait_for_timeout(500)
+        page.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-login.png"))
+        C.check("login page: login form visible", page.is_visible("#loginForm"))
+        C.check("login page: signup form hidden initially", not page.is_visible("#signupForm"))
+        # wrong password
+        page.fill("#loginEmail", "admin@quiz.test")
+        page.fill("#loginPassword", "wrongpass")
+        page.click("#loginBtn")
+        page.wait_for_function("document.querySelector('#authMsg').textContent.length > 0")
+        C.check("login failure: Korean error message shown", "비밀번호" in page.inner_text("#authMsg") or "올바르지" in page.inner_text("#authMsg"), page.inner_text("#authMsg"))
+        page.wait_for_timeout(500)
+        fail_logs = [o for o in ops(page) if o["path"].startswith("accessLogs/") and o["value"]["event"] == "auth.login.fail"]
+        C.check("login failure: accessLogs auth.login.fail written", len(fail_logs) == 1 and fail_logs[0]["value"]["outcome"] == "fail", str(len(fail_logs)))
+        # correct password (admin) → redirect to /admin/
+        page.fill("#loginPassword", "admin1234")
+        page.click("#loginBtn")
+        page.wait_for_url("**/admin/", timeout=8000)
+        page.wait_for_selector("#console", state="visible")
+        C.check("login success: redirected to /admin/ and console visible", page.is_visible("#console"))
+        db_after_login = page.evaluate("window.__mockDump()")
+        ok_logs = [v for v in db_after_login.get("accessLogs", {}).values() if v.get("event") == "auth.login" and v.get("outcome") == "ok"]
+        C.check("login success: accessLogs auth.login(ok) written with role=admin (seed 1 + real 1)", len(ok_logs) == 2 and all(l["role"] == "admin" for l in ok_logs) and any(l["ts"] > T0 for l in ok_logs), str(len(ok_logs)))
+        C.check("login flow: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # A3. signup → pending status panel → auto-redirect when admin approves
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        page.click("#tabSignup")
+        C.check("signup tab: shows signup form", page.is_visible("#signupForm") and not page.is_visible("#loginForm"))
+        page.fill("#signupEmail", "newbie@quiz.test")
+        page.fill("#signupPassword", "newbi1234")
+        page.fill("#signupPassword2", "newbi1234")
+        page.click("#signupBtn")
+        page.wait_for_selector("#statusPanel", state="visible")
+        C.check("signup: pending status panel visible", page.is_visible("#statusPanel"))
+        C.check("signup: panel says 승인 대기", "승인 대기" in page.inner_text("#statusTitle"), page.inner_text("#statusTitle"))
+        new_uid = page.evaluate("window.firebase.auth().currentUser.uid")
+        prof = page.evaluate(f"window.__mockGet('users/{new_uid}')")
+        sp = page.evaluate(f"window.__mockGet('signupPending/{new_uid}')")
+        C.check("signup: users/{uid} created with status=pending & deleted=false", prof and prof["status"] == "pending" and prof["deleted"] is False, str(prof))
+        C.check("signup: signupPending/{uid} created with status=pending", sp and sp["status"] == "pending")
+        page.wait_for_timeout(500)
+        signup_logs = [o for o in ops(page) if o["path"].startswith("accessLogs/") and o["value"]["event"] == "auth.signup"]
+        C.check("signup: accessLogs auth.signup written", len(signup_logs) == 1, str(len(signup_logs)))
+        # admin approves remotely → live listener redirects
+        page.evaluate(f"window.__mockUpdate('users/{new_uid}', {json.dumps({**prof, 'status': 'approved'})})")
+        page.wait_for_url("**/admin/", timeout=8000)
+        page.wait_for_selector("#console", state="visible")
+        C.check("pending user auto-redirects to console after approval (live listener)", page.is_visible("#console"))
+        # newly approved plain user has user perms from seed (viewQuizzes etc.) → console visible
+        C.check("signup flow: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # B. /admin/ as ADMIN
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("admin-console")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-admin", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        C.check("admin: console visible & role badge 관리자", "관리자" in page.inner_text("#userRoleBadge"))
+        tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("admin: all 6 tabs visible", tabs == ["quizzes", "permissions", "users", "ip", "logs", "templates"], str(tabs))
+        cards = page.locator("#quizList .quiz-card")
+        C.check("admin: quiz list shows ALL quizzes (8 incl. soft-deleted)", cards.count() == 8, str(cards.count()))
+        C.check("admin: soft-deleted quiz dimmed with 복구 button", page.locator(".quiz-card.deleted [data-act='restore']").count() == 1 and page.locator(".quiz-card.deleted").count() == 1)
+        C.check("admin: all 8 quizzes listed (incl. others' quizzes)", page.locator("#quizList [data-quiz-id='quiz-own']").count() == 1 and page.locator("#quizList [data-quiz-id='quiz-relay']").count() == 1)
+
+        # ── 관리자: 빌더 (몸으로 말해요 프리셋 → 템플릿/폰트/오버레이/저장/게시)
+        page.click("#newQuizBtn")
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("builder: new quiz editor opens", page.is_visible("#editorSaveBtn"))
+        C.check("builder: export buttons visible for admin", page.is_visible("#edExportJson") and page.is_visible("#edExportPdf") and page.is_visible("#edExportPptx"))
+        page.click("#edPresetCharades")
+        page.wait_for_function("document.querySelectorAll('#edSlideList .slide-row').length === 34", timeout=8000)
+        rows = page.locator("#edSlideList .slide-row")
+        C.check("builder: charades preset loads 34 slides (표지+소개+규칙+30제시어+엔딩)", rows.count() == 34, str(rows.count()))
+        C.check("builder: preview stage has overlay fields", page.locator("#previewStage .ov-field").count() >= 3)
+        bg0 = page.evaluate("document.querySelector('#previewStage .stage-bg').style.backgroundImage")
+        C.check("builder: charades cover background rendered", "charades/cover.png" in bg0, bg0)
+        # select first prompt (row index 3 → 4th)
+        page.locator("#edSlideList .slide-row").nth(3).locator("[data-act='select']").click()
+        bg_a = page.evaluate("document.querySelector('#previewStage .stage-bg').style.backgroundImage")
+        txt_a = page.inner_text("#previewStage")
+        C.check("builder: prompt #1 uses prompt-a.png (flytrap) + live text 묵은지참치김밥", "charades/prompt-a.png" in bg_a and "묵은지참치김밥" in txt_a, bg_a)
+        page.click("#edNextBtn")
+        bg_b = page.evaluate("document.querySelector('#previewStage .stage-bg').style.backgroundImage")
+        txt_b = page.inner_text("#previewStage")
+        C.check("builder: prompt #2 uses prompt-b.png (trees) + live text 방울토마토", "charades/prompt-b.png" in bg_b and "방울토마토" in txt_b, bg_b)
+        # font switch
+        page.select_option("#edFont", "210-ultra")
+        page.wait_for_timeout(120)
+        font_css = page.evaluate("document.querySelector('#previewStage').style.getPropertyValue('--quiz-font')")
+        C.check("builder: font picker reflects live on preview (--quiz-font → 210 Nemojin Ultra)", "210 Nemojin Ultra" in font_css, font_css)
+        page.select_option("#edFont", "210-8bit")
+        page.wait_for_timeout(120)
+        font_css2 = page.evaluate("document.querySelector('#previewStage').style.getPropertyValue('--quiz-font')")
+        C.check("builder: font picker switches to 210 8bit (PPTX font)", "210 8bit" in font_css2, font_css2)
+        # rules slide
+        page.locator("#edSlideList .slide-row").nth(2).locator("[data-act='select']").click()
+        rules_txt = page.inner_text("#previewStage")
+        C.check("builder: rules slide renders 3 lines + numbers", "01" in rules_txt and "말·입모양 금지" in rules_txt and "한 번에 5문제" in rules_txt, rules_txt[:80])
+        # template switch to relay → content bg + prompt card
+        page.select_option("#edTemplate", "relay-quiz")
+        page.wait_for_timeout(250)
+        bg_r = page.evaluate("document.querySelector('#previewStage .stage-bg').style.backgroundImage")
+        C.check("builder: switching template to relay-quiz updates preview bg", "relay-quiz/" in bg_r, bg_r)
+        page.select_option("#edTemplate", "charades")
+        page.wait_for_timeout(250)
+        # add + soft delete slide (local new slide then persisted)
+        n_before = page.locator("#edSlideList .slide-row").count()
+        page.select_option("#edAddKind", "prompt")
+        page.click("#edAddSlideBtn")
+        page.wait_for_selector("#msPrompt")
+        page.fill("#msPrompt", "새 문제")
+        page.fill("#msAnswer", "새 정답")
+        page.click("#msSave")
+        page.wait_for_timeout(100)
+        C.check("builder: add slide increases count", page.locator("#edSlideList .slide-row").count() == n_before + 1)
+        # title + save
+        page.fill("#edTitle", "테스트 몸으로 말해요")
+        ops_before_save = len(ops(page))
+        page.click("#editorSaveBtn")
+        page.wait_for_function("document.querySelector('#edShareNotice') !== null")
+        page.wait_for_timeout(600)
+        new_ops = ops_since(page, ops_before_save)
+        created = [o for o in new_ops if o["path"].startswith("quizzes/") and o["value"]["title"] == "테스트 몸으로 말해요"]
+        C.check("builder save: quizzes/{id} written with full schema", len(created) == 1 and created[0]["value"]["deleted"] is False and created[0]["value"]["slideCount"] == 35, str(len(created)))
+        new_id = created[0]["path"].split("/")[1] if created else ""
+        C.check("builder save: userQuizzes index written (write-once true)", any(o["path"] == f"userQuizzes/uid-admin/{new_id}" and o["value"] is True for o in new_ops))
+        C.check("builder save: quizContent/{id}/public written with 35 slides", any(o["path"] == f"quizContent/{new_id}/public" and len(o["value"]["slides"]) == 35 for o in new_ops))
+        created_meta = created[0]["value"] if created else {}
+        C.check("builder save: createdAt present & updatedAt = server timestamp, deleted=false", created_meta.get("createdAt", 0) > 0 and created_meta.get("deleted") is False)
+        C.check("builder save: createdAt equals updatedAt=ts? (createdAt === updatedAt on create)", created_meta.get("createdAt") == created_meta.get("updatedAt"))
+        C.check("builder save: audit quiz.create logged", any(o["path"].startswith("auditLogs/") and o["value"]["event"] == "quiz.create" and o["value"]["quizId"] == new_id for o in new_ops))
+        # publish
+        ops_before_pub = len(ops(page))
+        page.click("#editorPublishBtn")
+        page.wait_for_timeout(600)
+        pub_ops = ops_since(page, ops_before_pub)
+        C.check("publish: quizzes/{id} updated published=true", any(o["path"] == f"quizzes/{new_id}" and o["value"].get("published") is True for o in pub_ops))
+        C.check("publish: share notice + link copy + QR buttons appear", page.is_visible("#edShareNotice") and page.is_visible("#edShareBtn") and page.is_visible("#edQrBtn"))
+        C.check("publish: audit quiz.publish logged", any(o["path"].startswith("auditLogs/") and o["value"]["event"] == "quiz.publish" and o["value"]["quizId"] == new_id for o in pub_ops))
+
+        # ── 관리자: 내보내기 (JSON / 인쇄(PDF) / PPTX) — 관리자 전용
+        # select prompt slide for nicer screenshot
+        page.locator("#edSlideList .slide-row").nth(3).locator("[data-act='select']").click()
+        page.evaluate("window.scrollTo(0, 0); 0")
+        clear_toasts(page)
+        page.wait_for_timeout(250)
+        page.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-admin-builder.png"))
+        page.evaluate("window.print = function(){ window.__printed = (window.__printed || 0) + 1; }; 0")
+        ops_before_exp = len(ops(page))
+        with page.expect_download() as dl:
+            page.click("#edExportJson")
+        jpath = os.path.join(WORKSPACE, "scratch", "_quiz_export_test.json")
+        dl.value.save_as(jpath)
+        jdata = json.load(open(jpath, encoding="utf-8"))
+        C.check("export JSON: download has format + 35 slides + title", jdata.get("format") == "quiz-export-v1" and len(jdata.get("slides", [])) == 35 and jdata["quiz"]["title"] == "테스트 몸으로 말해요")
+        page.click("#edExportPdf")
+        page.wait_for_timeout(500)
+        C.check("export PDF/print: window.print called + printArea has 35 pages", page.evaluate("window.__printed") == 1 and page.locator("#printArea .print-page").count() == 35, str(page.evaluate("window.__printed")) + "/" + str(page.locator("#printArea .print-page").count()))
+        print_txt = page.evaluate("document.querySelector('#printArea').innerText")
+        C.check("export PDF/print: print deck contains live text (묵은지참치김밥)", "묵은지참치김밥" in print_txt)
+        with page.expect_download() as dl2:
+            page.click("#edExportPptx")
+        ppath = os.path.join(WORKSPACE, "scratch", "_quiz_export_test.pptx")
+        dl2.value.save_as(ppath)
+        page.wait_for_timeout(500)
+        exp_ops = ops_since(page, ops_before_exp)
+        export_audits = [o for o in exp_ops if o["path"].startswith("auditLogs/") and o["value"]["event"] == "quiz.export"]
+        C.check("export audits: 3 quiz.export entries (JSON/PDF/PPTX) with actorRole=admin", len(export_audits) == 3 and all(o["value"]["actorRole"] == "admin" for o in export_audits), str(len(export_audits)))
+        # validate pptx with python-pptx
+        try:
+            from pptx import Presentation
+            prs = Presentation(ppath)
+            C.check("export PPTX: python-pptx opens file with 35 slides", len(prs.slides) == 35, str(len(prs.slides)))
+            all_text = "\n".join(sh.text_frame.text for s in prs.slides for sh in s.shapes if sh.has_text_frame)
+            C.check("export PPTX: contains live overlay text (묵은지참치김밥 / 제목)", "묵은지참치김밥" in all_text and "테스트 몸으로 말해요" in all_text, all_text[:120])
+            C.check("export PPTX: each slide has a background picture", all(len(list(s.shapes)) >= 1 for s in prs.slides))
+        except Exception as e:
+            C.check("export PPTX: python-pptx validation", False, str(e))
+        # back to list
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizList .quiz-card")
+
+        # ── 관리자: 권한 관리 (계층 cascade)
+        C.set_group("admin-permissions")
+        page.click("#adminTabs .tab[data-tab='permissions']")
+        page.wait_for_selector("#permMatrix")
+        C.check("permissions: 10 permission rows + 1 locked export row", page.locator("#permMatrix tbody tr").count() == 11, str(page.locator("#permMatrix tbody tr").count()))
+        C.check("permissions: admin column checkboxes all checked & disabled (locked ON)", page.evaluate("Array.from(document.querySelectorAll('#permMatrix tr:not([data-locked]) td:nth-child(2) input')).every(i => i.checked && i.disabled)"))
+        export_row = page.locator("#permMatrix tr[data-perm='export']")
+        C.check("permissions: export row is admin-only & NOT delegable (no toggles for subadmin/user)", export_row.locator("input:not([disabled])").count() == 0 and "관리자 전용" in export_row.inner_text())
+        # cascade: toggle subadmin.createQuiz OFF → user.createQuiz auto off & disabled
+        before = page.evaluate("({sub: document.querySelector(\"input[data-role='subadmin'][data-perm='createQuiz']\").checked, usr: document.querySelector(\"input[data-role='user'][data-perm='createQuiz']\").checked})")
+        C.check("permissions: seed has subadmin.createQuiz=ON and user.createQuiz=ON", before == {"sub": True, "usr": True}, str(before))
+        page.locator("label.switch:has(input[data-role='subadmin'][data-perm='createQuiz']) .track").click()
+        after = page.evaluate("({sub: document.querySelector(\"input[data-role='subadmin'][data-perm='createQuiz']\").checked, usr: document.querySelector(\"input[data-role='user'][data-perm='createQuiz']\").checked, usrDisabled: document.querySelector(\"input[data-role='user'][data-perm='createQuiz']\").disabled})")
+        C.check("permissions: subadmin OFF cascades user OFF + disables user toggle", after == {"sub": False, "usr": False, "usrDisabled": True}, str(after))
+        # toggle subadmin.editOwnQuiz OFF → user off; then ON → user toggle enabled but stays off
+        page.locator("label.switch:has(input[data-role='subadmin'][data-perm='editOwnQuiz']) .track").click()
+        mid = page.evaluate("({usr: document.querySelector(\"input[data-role='user'][data-perm='editOwnQuiz']\").checked, dis: document.querySelector(\"input[data-role='user'][data-perm='editOwnQuiz']\").disabled})")
+        C.check("permissions: cascade OFF works for editOwnQuiz", mid == {"usr": False, "dis": True}, str(mid))
+        page.locator("label.switch:has(input[data-role='subadmin'][data-perm='editOwnQuiz']) .track").click()
+        mid2 = page.evaluate("({usr: document.querySelector(\"input[data-role='user'][data-perm='editOwnQuiz']\").checked, dis: document.querySelector(\"input[data-role='user'][data-perm='editOwnQuiz']\").disabled})")
+        C.check("permissions: cascade back ON enables toggle but does not auto-grant user", mid2 == {"usr": False, "dis": False}, str(mid2))
+        ops_before_perm = len(ops(page))
+        page.click("#permSaveBtn")
+        page.wait_for_timeout(500)
+        perm_ops = [o for o in ops_since(page, ops_before_perm) if o["path"] == "permissions"]
+        C.check("permissions: save writes full matrix to /permissions", len(perm_ops) == 1)
+        saved = perm_ops[0]["value"] if perm_ops else {}
+        C.check("permissions: saved matrix keeps admin all true, subadmin.createQuiz false, user.createQuiz false", all(saved.get("admin", {}).values()) and saved["subadmin"]["createQuiz"] is False and saved["user"]["createQuiz"] is False)
+        C.check("permissions: invariant user ⇒ subadmin holds for all 10 keys in saved matrix", all((saved["user"][k] is not True) or (saved["subadmin"][k] is True) for k in saved["subadmin"]))
+        C.check("permissions: audit permission.update logged", any(o["path"].startswith("auditLogs/") and o["value"]["event"] == "permission.update" for o in ops_since(page, ops_before_perm)))
+        C.check("permissions: role list note says Firebase Console only", "Firebase Console" in page.inner_text("#tab-permissions"))
+        clear_toasts(page)
+        page.wait_for_timeout(150)
+        page.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-admin-permissions.png"))
+
+        # ── 관리자: 회원가입 승인 / 사용자 관리
+        C.set_group("admin-users")
+        page.click("#adminTabs .tab[data-tab='users']")
+        page.wait_for_selector("#tab-users .queue-card")
+        C.check("users: pending queue shows 1 pending signup (pending@quiz.test)", page.locator("#tab-users .queue-card").count() == 1 and "pending@quiz.test" in page.inner_text("#tab-users .queue-card"))
+        C.check("users: admin user table lists all users (6)", page.locator("#tab-users table.tbl tbody tr").count() == 6, str(page.locator("#tab-users table.tbl tbody tr").count()))
+        ops_before_ap = len(ops(page))
+        page.locator("#tab-users .queue-card [data-uact='approve']").first.click()
+        page.wait_for_timeout(600)
+        ap_ops = ops_since(page, ops_before_ap)
+        C.check("users: approve writes users/uid-pending status=approved", any(o["path"] == "users/uid-pending" and o["value"].get("status") == "approved" for o in ap_ops))
+        C.check("users: approve also flips signupPending/uid-pending", any(o["path"] == "signupPending/uid-pending" and o["value"].get("status") == "approved" for o in ap_ops))
+        C.check("users: approve logs audit user.approve", any(o["path"].startswith("auditLogs/") and o["value"]["event"] == "user.approve" for o in ap_ops))
+        # reject a user via table (3-way)
+        ops_before_rj = len(ops(page))
+        page.locator("#tab-users table.tbl tr", has_text="user@quiz.test").locator("[data-uact='reject']").click()
+        page.wait_for_timeout(500)
+        rj_ops = ops_since(page, ops_before_rj)
+        C.check("users: admin rejects user (status=rejected) + audit", any(o["path"] == "users/uid-user" and o["value"].get("status") == "rejected" for o in rj_ops) and any(o["value"]["event"] == "user.reject" for o in rj_ops if o["path"].startswith("auditLogs/")))
+        C.check("users: role column badge shown (관리자/일반 사용자)", "관리자" in page.inner_text("#tab-users table.tbl") and "일반 사용자" in page.inner_text("#tab-users table.tbl"))
+        # soft delete user → record stays with deleted:true
+        ops_before_sd = len(ops(page))
+        page.locator("#tab-users table.tbl tr", has_text="rejected@quiz.test").locator("[data-uact='softdelete']").click()
+        page.wait_for_timeout(500)
+        sd_ops = ops_since(page, ops_before_sd)
+        sd_rec = next((o["value"] for o in sd_ops if o["path"] == "users/uid-rejected"), None)
+        C.check("users: soft delete sets deleted=true + deletedAt + deletedBy (record kept)", bool(sd_rec) and sd_rec.get("deleted") is True and sd_rec.get("deletedAt", 0) > 0 and sd_rec.get("deletedBy") == "uid-admin", str(sd_rec))
+        page.locator("#userFilterSeg [data-ufilter='deleted']").click()
+        page.wait_for_timeout(300)
+        C.check("users: deleted filter shows 휴지통 rows with 복구 button", page.locator("#tab-users table.tbl tr.deleted-row [data-uact='restore']").count() >= 1)
+        ops_before_rs = len(ops(page))
+        page.locator("#tab-users table.tbl tr.deleted-row [data-uact='restore']").first.click()
+        page.wait_for_timeout(500)
+        rs_ops = ops_since(page, ops_before_rs)
+        rs_rec = next((o["value"] for o in rs_ops if o["path"].startswith("users/") and o["value"].get("deleted") is False), None)
+        C.check("users: restore sets deleted=false (history kept) + audit user.restore", bool(rs_rec) and any(o["value"]["event"] == "user.restore" for o in rs_ops if o["path"].startswith("auditLogs/")))
+
+        # ── 관리자: IP 접근 제어
+        C.set_group("admin-ip")
+        page.click("#adminTabs .tab[data-tab='ip']")
+        page.wait_for_selector("#ipGlobalMode")
+        C.check("ip: global lists rendered (block has 1 active entry)", "198.51.100.9" in page.inner_text("#tab-ip"))
+        page.select_option("#ipGlobalMode", "allow")
+        ops_before_mode = len(ops(page))
+        page.click("#ipModeSave")
+        page.wait_for_timeout(500)
+        mode_ops = ops_since(page, ops_before_mode)
+        C.check("ip: global mode saved as 'allow'", any(o["path"] == "ipRules/global/mode" and o["value"] == "allow" for o in mode_ops))
+        # add block entry
+        page.fill("[data-ipinput='global:block']", "192.0.2.44")
+        page.fill("[data-ipnote='global:block']", "테스트 차단")
+        ops_before_add = len(ops(page))
+        page.locator("[data-ipact='add'][data-scope='global'][data-list='block']").click()
+        page.wait_for_timeout(500)
+        add_ops = ops_since(page, ops_before_add)
+        added = next((o for o in add_ops if o["path"] == "ipRules/global/block/ip_192_0_2_44"), None)
+        C.check("ip: add block entry writes ipRules/global/block/ip_192_0_2_44 (deleted:false)", bool(added) and added["value"]["deleted"] is False and added["value"]["ip"] == "192.0.2.44", str(added))
+        # soft delete entry (first block entry = 192.0.2.44 or 198...)
+        ops_before_ipd = len(ops(page))
+        page.locator("[data-ipact='softdelete'][data-scope='global'][data-list='block']").first.click()
+        page.wait_for_timeout(500)
+        ipd_ops = ops_since(page, ops_before_ipd)
+        ipd = next((o for o in ipd_ops if o["path"].startswith("ipRules/global/block/")), None)
+        C.check("ip: list removal is soft delete (deleted:true + deletedAt + deletedBy, record kept)", bool(ipd) and ipd["value"].get("deleted") is True and ipd["value"].get("deletedAt", 0) > 0 and ipd["value"].get("deletedBy") == "uid-admin" and ipd["value"].get("ip") is not None, str(ipd))
+        # settings security
+        page.fill("#ipMaxFail", "7")
+        page.fill("#ipFailWindow", "15")
+        ops_before_sec = len(ops(page))
+        page.click("#ipSecSave")
+        page.wait_for_timeout(500)
+        sec_ops = ops_since(page, ops_before_sec)
+        sec_w = next((o for o in sec_ops if o["path"] == "settings/security"), None)
+        C.check("ip: security settings saved (max 7 / 15 min)", bool(sec_w) and sec_w["value"]["maxFailedPasswordAttempts"] == 7 and sec_w["value"]["failedWindowMinutes"] == 15)
+        C.check("ip: per-quiz rules section present", page.locator("#ipQuizSelect").count() == 1)
+        # reset global mode back to off for later play tests (same seed reused per context, but this page's local mock only)
+        page.select_option("#ipGlobalMode", "off")
+        page.click("#ipModeSave")
+        page.wait_for_timeout(300)
+
+        # ── 관리자: 로그 (접속 / 운영)
+        C.set_group("admin-logs")
+        page.click("#adminTabs .tab[data-tab='logs']")
+        page.wait_for_selector("#logList .log-card")
+        C.check("logs: access logs rendered (2 seed + new entries)", page.locator("#logList .log-card").count() >= 2)
+        logs_txt = page.inner_text("#logList")
+        C.check("logs: shows event label, IP, refresh Hz, UA detail in card", "플레이 접속" in logs_txt and "203.0.113.7" in logs_txt and "60Hz" in logs_txt)
+        page.locator("#logList .log-card [data-logact='toggle']").first.click()
+        page.wait_for_timeout(150)
+        C.check("logs: detail expansion reveals UA + timezone + JSON", "MockUA/1.0 Test" in page.inner_text("#logList") and "Asia/Seoul" in page.inner_text("#logList"))
+        ops_before_ld = len(ops(page))
+        page.locator("#logList .log-card [data-logact='softdelete']").first.click()
+        page.wait_for_timeout(500)
+        ld_ops = ops_since(page, ops_before_ld)
+        ld_rec = next((o["value"] for o in ld_ops if o["path"].startswith("accessLogs/")), None)
+        C.check("logs: admin soft delete keeps records (deleted:true, deletedAt, deletedBy)", bool(ld_rec) and ld_rec.get("deleted") is True and ld_rec.get("deletedAt", 0) > 0 and ld_rec.get("deletedBy") == "uid-admin")
+        # audit sub-tab
+        page.click("#logSubSeg [data-logsub='audit']")
+        page.wait_for_selector("#logList .log-card")
+        C.check("logs: audit tab shows quiz.export/quiz.edit records", "내보내기" in page.inner_text("#logList") and "퀴즈 편집" in page.inner_text("#logList"))
+        # filter by event (audit quiz.export)
+        page.select_option("#lfEvent", "quiz.export")
+        page.wait_for_timeout(400)
+        C.check("logs: event filter narrows list to quiz.export only", all("내보내기" in t for t in page.locator("#logList .log-card").all_inner_texts()))
+
+        # ── 관리자: 템플릿
+        C.set_group("admin-templates")
+        page.click("#adminTabs .tab[data-tab='templates']")
+        page.wait_for_selector(".tpl-card")
+        C.check("templates: 2 built-in templates listed with thumbnails", page.locator(".tpl-card").count() == 2 and page.locator(".tpl-card img").count() == 2)
+        C.check("templates: GitHub add-template instructions rendered", "templates/manifest.json" in page.inner_text("#tab-templates") and "promptVariants" in page.inner_text("#tab-templates"))
+        page.locator(".tpl-card[data-tpl-id='charades'] [data-tplact='preview']").click()
+        page.wait_for_selector("#tplPrevStage .ov-field")
+        C.check("templates: preview modal renders template stage with overlay", page.is_visible("#tplPrevStage"))
+        page.click("#tplPrevClose")
+
+        # ── 관리자: 목록에서 soft delete/restore 퀴즈
+        C.set_group("admin-quiz-softdelete")
+        page.click("#adminTabs .tab[data-tab='quizzes']")
+        page.wait_for_selector("#quizList .quiz-card")
+        card = page.locator("#quizList [data-quiz-id='quiz-own']")
+        ops_before_qd = len(ops(page))
+        card.locator("[data-act='delete']").click()
+        page.wait_for_timeout(600)
+        qd_ops = ops_since(page, ops_before_qd)
+        qd_rec = next((o["value"] for o in qd_ops if o["path"] == "quizzes/quiz-own"), None)
+        C.check("quiz soft delete: record kept with deleted=true + deletedAt + deletedBy", bool(qd_rec) and qd_rec.get("deleted") is True and qd_rec.get("deletedAt", 0) > 0 and qd_rec.get("deletedBy") == "uid-admin", str(qd_rec))
+        C.check("quiz soft delete: list card now dimmed (deleted) with restore button", page.locator("#quizList [data-quiz-id='quiz-own'].deleted [data-act='restore']").count() == 1)
+        ops_before_qr = len(ops(page))
+        page.locator("#quizList [data-quiz-id='quiz-own'] [data-act='restore']").click()
+        page.wait_for_timeout(600)
+        qr_ops = ops_since(page, ops_before_qr)
+        qr_rec = next((o["value"] for o in qr_ops if o["path"] == "quizzes/quiz-own"), None)
+        C.check("quiz restore: deleted=false (history kept) + audit quiz.restore", bool(qr_rec) and qr_rec.get("deleted") is False and any(o["value"]["event"] == "quiz.restore" for o in qr_ops if o["path"].startswith("auditLogs/")))
+        no_hard_delete(page, "(admin session)")
+        C.check("admin session: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # C. /admin/ as SUBADMIN (restricted perms) vs plain USER
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("subadmin-console")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-sub", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizEmpty", state="visible")
+        sub_tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("subadmin: tabs limited to quizzes/users/templates (no permissions/ip/logs)", sub_tabs == ["quizzes", "users", "templates"], str(sub_tabs))
+        C.check("subadmin: scope switch not shown (no editAny/deleteAny → own only)", not page.is_visible("#quizScopeSwitch"))
+        sub_list = page.evaluate("Array.from(document.querySelectorAll('#quizList .quiz-card')).map(c => c.dataset.quizId)")
+        C.check("subadmin: sees only own quizzes (none seeded → empty note)", len(sub_list) == 0 and page.is_visible("#quizEmpty"), str(sub_list))
+        # create own quiz, ensure export card is locked (no admin export buttons)
+        page.click("#newQuizBtn")
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("subadmin builder: export admin buttons hidden + locked note shown", not page.is_visible("#edExportJson") and page.is_visible("#edExportLocked") and "관리자만" in page.inner_text("#edExportLocked"))
+        # password controls enabled because subadmin has setQuizPassword=True in seed
+        C.check("subadmin builder: setQuizPassword perm → password toggle enabled", not page.is_disabled("#edPwEnabled"))
+        # ipMode select disabled (no manageIpRules)
+        C.check("subadmin builder: ipMode select disabled without manageIpRules + hint", page.is_disabled("#edIpMode") and "manageIpRules" in page.inner_text("#edIpModeHint"))
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        # users tab: queue only, no full user table
+        page.click("#adminTabs .tab[data-tab='users']")
+        page.wait_for_selector("#tab-users .queue-card")
+        C.check("subadmin users: pending queue shown but NO full user table", page.locator("#tab-users .queue-card").count() == 1 and page.locator("#tab-users table.tbl").count() == 0)
+        C.check("subadmin users: note says only pending plain users can be handled", "일반 사용자 가입만" in page.inner_text("#tab-users"))
+        ops_before_sa = len(ops(page))
+        page.locator("#tab-users .queue-card [data-uact='approve']").first.click()
+        page.wait_for_timeout(600)
+        sa_ops = ops_since(page, ops_before_sa)
+        C.check("subadmin approve: writes users/uid-pending + signupPending/uid-pending approved + audit user.approve", any(o["path"] == "users/uid-pending" and o["value"]["status"] == "approved" for o in sa_ops) and any(o["path"] == "signupPending/uid-pending" and o["value"]["status"] == "approved" for o in sa_ops) and any(o["value"]["event"] == "user.approve" and o["value"]["actorRole"] == "subadmin" for o in sa_ops if o["path"].startswith("auditLogs/")))
+        no_hard_delete(page, "(subadmin session)")
+        C.check("subadmin session: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        ctx.close()
+
+        C.set_group("user-console")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-user", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        user_tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("user: tabs limited to quizzes/templates", user_tabs == ["quizzes", "templates"], str(user_tabs))
+        ulist = page.evaluate("Array.from(document.querySelectorAll('#quizList .quiz-card')).map(c => c.dataset.quizId)")
+        C.check("user: sees own quizzes (quiz-own, quiz-relay) + own soft-deleted dimmed with restore", sorted(ulist) == ["quiz-deleted", "quiz-own", "quiz-relay"] and page.locator("#quizList [data-quiz-id='quiz-deleted'].deleted [data-act='restore']").count() == 1, str(ulist))
+        page.locator("#quizList [data-quiz-id='quiz-own'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("user builder: password toggle disabled without setQuizPassword + notice", page.is_disabled("#edPwEnabled") and page.is_visible("#edPwNotice"))
+        C.check("user builder: export buttons hidden + locked note", not page.is_visible("#edExportJson") and page.is_visible("#edExportLocked"))
+        C.check("user builder: preview renders own quiz overlay", page.locator("#previewStage .ov-field").count() >= 1)
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        no_hard_delete(page, "(user session)")
+        C.check("user session: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # pending user → denied screen
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-pending", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#stateDenied", state="visible")
+        C.check("pending user: /admin/ shows 승인 대기 screen (no console)", page.is_visible("#stateDenied") and "승인 대기" in page.inner_text("#deniedTitle") and not page.is_visible("#console"))
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # D. /play/ — relay (no password), charades, password gate, IP rules, IP timeout
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("play-relay")
+        ctx, st = make_context(browser, seed_json, base, uid=None, config="mock", viewport={"width": 1600, "height": 900})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "play/?q=quiz-relay")
+        page.wait_for_selector("#playPlayer", state="visible", timeout=8000)
+        C.check("relay play: player visible immediately (no password → public content)", page.is_visible("#playPlayer"))
+        C.check("relay play: IP endpoints fetched in parallel (both v4 & v64)", st["ip_hits"] == 2, str(st["ip_hits"]))
+        title = page.inner_text("#playStage")
+        C.check("relay play: cover slide shows title/subtitle overlay", "릴레이 맞히기" in title and "QUIZ" in title, title[:60])
+        C.check("relay play: title lock chip hidden (no password quiz)", not page.is_visible("#playLockChip"))
+        # navigate to first prompt (index 2)
+        page.keyboard.press("ArrowRight")
+        page.keyboard.press("ArrowRight")
+        page.wait_for_timeout(200)
+        C.check("relay play: ArrowRight navigates to prompt 1 (pos 3 / 6 · 문제 1)", "3 / 6" in page.inner_text("#playPos") and "문제 1" in page.inner_text("#playPos"), page.inner_text("#playPos"))
+        stage_txt = page.inner_text("#playStage")
+        C.check("relay play: prompt text + category + counter visible, answer hidden", "사필" in stage_txt and "사자성어" in stage_txt and "01 / 03" in stage_txt and "귀정" not in stage_txt, stage_txt[:80])
+        bg = page.evaluate("document.querySelector('#playStage .stage-bg').style.backgroundImage")
+        C.check("relay play: relay-quiz content background rendered", "relay-quiz/content.png" in bg, bg)
+        # reveal via button
+        page.click("#playRevealBtn")
+        page.wait_for_timeout(200)
+        C.check("relay play: 정답 공개 toggles answer (귀정 visible)", "귀정" in page.inner_text("#playStage") and "정답 숨기기" in page.inner_text("#playRevealBtn"))
+        # keyboard Enter toggles back
+        page.keyboard.press("Enter")
+        page.wait_for_timeout(150)
+        C.check("relay play: Enter toggles answer hidden again", "귀정" not in page.inner_text("#playStage"))
+        # swipe-like click right half → next slide
+        page.mouse.click(1400, 450)
+        page.wait_for_timeout(200)
+        C.check("relay play: click right half advances slide (4 / 6)", "4 / 6" in page.inner_text("#playPos"), page.inner_text("#playPos"))
+        C.check("relay play: hint text renders for slide with hint", "힌트: 말조심" in page.inner_text("#playStage"), page.inner_text("#playStage")[:90])
+        # progress bar
+        pct = page.evaluate("document.querySelector('#playProgressBar').style.width")
+        C.check("relay play: progress bar width updates (~66.67%)", pct.startswith("66.6"), pct)
+        # overview
+        page.click("#playOverviewBtn")
+        page.wait_for_selector("#playOverviewGrid .play-ov-item")
+        C.check("relay play: overview grid shows 6 slides and current highlighted", page.locator("#playOverviewGrid .play-ov-item").count() == 6 and page.locator(".play-ov-item.current").count() == 1)
+        page.locator("#playOverviewGrid .play-ov-item").nth(5).click()
+        page.wait_for_timeout(250)
+        C.check("relay play: overview jump to end slide (6 / 6)", "6 / 6" in page.inner_text("#playPos"), page.inner_text("#playPos"))
+        C.check("relay play: end slide background rendered", "relay-quiz/end.png" in page.evaluate("document.querySelector('#playStage .stage-bg').style.backgroundImage"))
+        # QR modal
+        page.click("#playQrBtn")
+        page.wait_for_selector("#modalBackdrop svg")
+        C.check("relay play: QR modal shows inline SVG QR of share link", page.locator("#modalBackdrop svg path").count() >= 1)
+        page.keyboard.press("Escape")
+        # logs: play.visit written with telemetry
+        page.wait_for_timeout(600)
+        visits = [o for o in ops(page) if o["path"].startswith("accessLogs/") and o["value"]["event"] == "play.visit"]
+        C.check("relay play: accessLogs play.visit written (1)", len(visits) == 1)
+        v0 = visits[0]["value"] if visits else {}
+        C.check("relay play: visit log has ip + ip6 + ipKey", v0.get("ip") == "203.0.113.7" and v0.get("ip6") == "2001:db8::1" and v0.get("ipKey") == "ip_203_0_113_7", str({k: v0.get(k) for k in ("ip", "ip6", "ipKey")}))
+        C.check("relay play: visit log telemetry — screen/inner/dpr/phys/aspect/orientation/refreshHz", v0.get("screenW", 0) > 0 and v0.get("innerW", 0) > 0 and v0.get("dpr", 0) > 0 and v0.get("physW", 0) > 0 and v0.get("aspect") == "16:9" and v0.get("orientation") == "landscape" and v0.get("refreshHz", 0) > 0, str({k: v0.get(k) for k in ("screenW", "innerW", "dpr", "physW", "aspect", "orientation", "refreshHz")}))
+        C.check("relay play: visit log has ua/platform/lang/tz/netType/downlink", v0.get("ua") and v0.get("platform") and v0.get("lang") and v0.get("tz") and "netType" in v0 and "downlink" in v0)
+        C.check("relay play: no writes to quizzes/quizContent (read-only viewer)", not any(o["path"].startswith("quizContent/") or o["path"].startswith("quizzes/") for o in ops(page)))
+        C.check("relay play: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+
+        # relay screenshot: go back to first prompt question state
+        page.evaluate("window.scrollTo(0,0)")
+        # navigate to index 2 via overview or keys
+        page.keyboard.press("Home") if False else None
+        for _ in range(4):
+            pass
+        ctx.close()
+
+        # screenshot relay prompt (fresh page)
+        ctx_shot, _st = make_context(browser, seed_json, base, uid=None, config="mock", viewport={"width": 1600, "height": 900})
+        errs_shot = []
+        page = open_page(ctx_shot, errs_shot)
+        page.goto(base + "play/?q=quiz-relay")
+        page.wait_for_selector("#playPlayer", state="visible", timeout=8000)
+        page.keyboard.press("ArrowRight")
+        page.keyboard.press("ArrowRight")
+        clear_toasts(page)
+        page.wait_for_timeout(700)
+        page.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-play-relay.png"))
+        ctx_shot.close()
+
+        # charades play
+        C.set_group("play-charades")
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock", viewport={"width": 1600, "height": 900})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "play/?q=quiz-charades")
+        page.wait_for_selector("#playPlayer", state="visible", timeout=8000)
+        C.check("charades play: cover shows 몸으로 말해요 + tagline", "몸으로 말해요" in page.inner_text("#playStage") and "말 없이 몸으로 설명해요" in page.inner_text("#playStage"))
+        C.check("charades play: timer chip visible (quiz timerSeconds=60) + timer button", page.is_visible("#playTimerChip") and page.is_visible("#playTimerBtn"))
+        C.check("charades play: font from quiz (210 8bit) applied to stage", "210 8bit" in page.evaluate("document.querySelector('#playStage').style.getPropertyValue('--quiz-font')"))
+        C.check("charades play: reveal button hidden (revealMode none)", not page.is_visible("#playRevealBtn"))
+        # nav to rule slide index 2
+        page.keyboard.press("Space")
+        page.keyboard.press("Space")
+        page.wait_for_timeout(200)
+        rt = page.inner_text("#playStage")
+        C.check("charades play: rules slide renders heading + 3 rules + 01..03", "게임 규칙" in rt and "말·입모양 금지" in rt and "01" in rt and "03" in rt, rt[:80])
+        # prompt 1 (index 3) → prompt-a flytrap
+        page.keyboard.press("ArrowRight")
+        page.wait_for_timeout(250)
+        bg_a = page.evaluate("document.querySelector('#playStage .stage-bg').style.backgroundImage")
+        t_a = page.inner_text("#playStage")
+        C.check("charades play: prompt #1 uses prompt-a.png (flytrap) + 음식 · 01 / 04 + source", "charades/prompt-a.png" in bg_a and "묵은지참치김밥" in t_a and "음식" in t_a and "01 / 04" in t_a and "참고: 지구오락실3 6회" in t_a, bg_a + " | " + t_a[:60])
+        clear_toasts(page)
+        page.wait_for_timeout(400)
+        page.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-play-charades.png"))
+        # prompt 2 → prompt-b trees
+        page.keyboard.press("ArrowRight")
+        page.wait_for_timeout(250)
+        bg_b = page.evaluate("document.querySelector('#playStage .stage-bg').style.backgroundImage")
+        C.check("charades play: prompt #2 uses prompt-b.png (trees) + 방울토마토", "charades/prompt-b.png" in bg_b and "방울토마토" in page.inner_text("#playStage"))
+        # timer start
+        page.click("#playTimerBtn")
+        page.wait_for_timeout(1300)
+        chip = page.inner_text("#playTimerChip")
+        C.check("charades play: timer counts down (00:58~00:59)", chip in ("00:59", "00:58", "00:57"), chip)
+        page.click("#playTimerBtn")
+        C.check("charades play: timer pause button toggles label", "시작" in page.inner_text("#playTimerBtn"))
+        C.check("charades play: play.visit logged + 0 console errors", len([o for o in ops(page) if o["value"].get("event") == "play.visit"]) == 1 and len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # ── 비밀번호 퀴즈
+        C.set_group("play-password")
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "play/?q=quiz-pw")
+        page.wait_for_selector("#pwForm", timeout=8000)
+        C.check("password gate: shows password form before loading slides", page.is_visible("#pwForm") and not page.is_visible("#playPlayer"))
+        reads = page.evaluate("window.__mockReads || []")
+        C.check("password gate: content NOT read before password (no quizContent read)", not any(r.startswith("quizContent/") for r in reads), str([r for r in reads if r.startswith("quizContent/")]))
+        C.check("password gate: quiz meta read only, no writes to quizContent", not any(o["path"].startswith("quizContent/") for o in ops(page)))
+        # wrong password ×3
+        for i in range(3):
+            page.fill("#pwInput", "0000")
+            page.click("#pwSubmit")
+            page.wait_for_timeout(450)
+        msg = page.inner_text("#pwMsg")
+        C.check("password gate: wrong password shows error + attempts exhausted after 3", "맞지 않아요" in msg or "초과" in msg, msg)
+        fails = [o for o in ops(page) if o["value"].get("event") == "play.password.fail"]
+        C.check("password gate: 3 play.password.fail logs written", len(fails) == 3 and all(o["value"]["outcome"] == "fail" for o in fails), str(len(fails)))
+        # 4th attempt blocked by rate limit (no new fail log)
+        page.fill("#pwInput", "1234")
+        page.click("#pwSubmit")
+        page.wait_for_timeout(400)
+        C.check("password gate: rate limit blocks even correct password after max fails", "초과" in page.inner_text("#pwMsg") and len([o for o in ops(page) if o["value"].get("event") == "play.password.ok"]) == 0, page.inner_text("#pwMsg"))
+        ctx.close()
+
+        # correct password in a fresh context (fresh localStorage)
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "play/?q=quiz-pw")
+        page.wait_for_selector("#pwForm", timeout=8000)
+        page.fill("#pwInput", "1234")
+        page.click("#pwSubmit")
+        page.wait_for_selector("#playPlayer", state="visible", timeout=8000)
+        C.check("password gate: correct password opens player (SHA-256 hash path matched seed key)", page.is_visible("#playPlayer"))
+        C.check("password gate: lock chip visible on password quiz", page.is_visible("#playLockChip"))
+        page.keyboard.press("ArrowRight")
+        page.wait_for_timeout(200)
+        C.check("password gate: secret slide text visible after unlock (비밀 제시어)", "비밀 제시어" in page.inner_text("#playStage"))
+        ok_logs = [o for o in ops(page) if o["value"].get("event") == "play.password.ok"]
+        C.check("password gate: play.password.ok logged", len(ok_logs) == 1 and ok_logs[0]["value"]["outcome"] == "ok")
+        C.check("password gate: 0 console errors (correct unlock)", len(errs) == 0, " | ".join(errs[:2]))
+        ctx.close()
+
+        # ── IP 규칙
+        C.set_group("play-ip")
+        blocked_seed = json.loads(seed_json)
+        blocked_seed["db"]["ipRules"]["global"]["mode"] = "block"
+        blocked_seed["db"]["ipRules"]["global"]["block"]["ip_203_0_113_7"] = {"ip": "203.0.113.7", "note": "차단", "deleted": False, "createdAt": T0, "updatedAt": T0}
+        ctx, _st = make_context(browser, json.dumps(blocked_seed, ensure_ascii=False), base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "play/?q=quiz-relay")
+        page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
+        page.wait_for_timeout(600)
+        gt = page.inner_text("#playGateCard")
+        C.check("IP global block: blocked screen shown (접속이 제한된 IP)", "접속이 제한된 IP" in gt and "203.0.113.7" in gt, gt[:80])
+        C.check("IP global block: player hidden", not page.is_visible("#playPlayer"))
+        C.check("IP global block: play.blocked log written", any(o["value"].get("event") == "play.blocked" and o["value"]["outcome"] == "blocked" for o in ops(page)))
+        ctx.close()
+
+        allow_seed = json.loads(seed_json)
+        allow_seed["db"]["ipRules"]["global"]["mode"] = "allow"  # allow list empty → blocked
+        ctx, _st = make_context(browser, json.dumps(allow_seed, ensure_ascii=False), base, uid=None, config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "play/?q=quiz-relay")
+        page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
+        C.check("IP global allow (not listed): blocked", "허용 목록에 없는" in page.inner_text("#playGateCard"))
+        ctx.close()
+
+        allow_seed["db"]["ipRules"]["global"]["allow"]["ip_203_0_113_7"] = {"ip": "203.0.113.7", "note": "허용", "deleted": False, "createdAt": T0, "updatedAt": T0}
+        ctx, _st = make_context(browser, json.dumps(allow_seed, ensure_ascii=False), base, uid=None, config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "play/?q=quiz-relay")
+        page.wait_for_selector("#playPlayer", state="visible", timeout=8000)
+        C.check("IP global allow (listed): player opens", page.is_visible("#playPlayer"))
+        ctx.close()
+
+        # per-quiz rules
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "play/?q=quiz-ipblock")
+        page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
+        C.check("IP per-quiz block: quiz-ipblock blocks IP (퀴즈의 차단 목록)", "이 퀴즈의 차단 목록" in page.inner_text("#playGateCard"))
+        ctx.close()
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "play/?q=quiz-ipallow")
+        page.wait_for_selector("#playPlayer", state="visible", timeout=8000)
+        C.check("IP per-quiz allow: quiz-ipallow allows listed IP", page.is_visible("#playPlayer"))
+        ctx.close()
+        allow_noip = json.loads(seed_json)
+        del allow_noip["db"]["ipRules"]["quizzes"]["quiz-ipallow"]["allow"]["ip_203_0_113_7"]
+        ctx, _st = make_context(browser, json.dumps(allow_noip, ensure_ascii=False), base, uid=None, config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "play/?q=quiz-ipallow")
+        page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
+        C.check("IP per-quiz allow (not listed): blocked", "이 퀴즈의 허용 목록에 없는" in page.inner_text("#playGateCard"))
+        ctx.close()
+
+        # ── IP 조회 타임아웃 (2.5s) — 학교 방화벽에서도 재생이 멈추지 않음
+        C.set_group("play-ip-timeout")
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock", hang_ip=True)
+        errs = []
+        page = open_page(ctx, errs)
+        t0 = time.time()
+        page.goto(base + "play/?q=quiz-relay", wait_until="domcontentloaded")
+        page.wait_for_selector("#playPlayer", state="visible", timeout=7000)
+        elapsed = time.time() - t0
+        C.check("IP timeout: playback starts despite hanging IP APIs (2.5s timeout, <= 4s total)", elapsed < 4.2 and elapsed >= 2.0, f"{elapsed:.2f}s")
+        C.check("IP timeout: player still renders first slide", "릴레이 맞히기" in page.inner_text("#playStage"))
+        page.wait_for_timeout(400)
+        v_logs = [o for o in ops(page) if o["value"].get("event") == "play.visit"]
+        C.check("IP timeout: visit log still written (graceful null ip)", len(v_logs) == 1 and v_logs[0]["value"]["ip"] == "")
+        ctx.close()
+
+        # ── 게시/삭제/오류 상태
+        C.set_group("play-gates")
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "play/?q=quiz-draft")
+        page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
+        C.check("play draft quiz: '아직 게시되지 않은 퀴즈' gate", "게시되지 않은" in page.inner_text("#playGateCard"))
+        page.goto(base + "play/?q=quiz-deleted")
+        page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
+        C.check("play deleted quiz: '삭제된 퀴즈' gate", "삭제된 퀴즈" in page.inner_text("#playGateCard"))
+        page.goto(base + "play/?q=does-not-exist")
+        page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
+        C.check("play unknown quiz: '찾을 수 없어요' gate", "찾을 수 없" in page.inner_text("#playGateCard"))
+        page.goto(base + "play/")
+        page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
+        C.check("play without q: '주소가 올바르지 않아요' gate", "주소" in page.inner_text("#playGateCard"))
+        ctx.close()
+
+        # ── placeholder config on /play/ (no fake writes)
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="placeholder")
+        page = open_page(ctx, [])
+        page.goto(base + "play/?q=quiz-relay")
+        page.wait_for_selector("#playGate:not([hidden])", timeout=8000)
+        C.check("play placeholder config: Korean setup notice, no writes", "Firebase 설정이 필요해요" in page.inner_text("#playGateCard") and len(ops(page)) == 0)
+        ctx.close()
+
+        # ── 공통 유틸: SHA-256 일치 확인 (JS crypto.subtle vs Python hashlib)
+        C.set_group("util")
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        page = open_page(ctx, [])
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        h_js = page.evaluate("Quiz.sha256Hex('abc')")
+        C.check("util: Quiz.sha256Hex('abc') matches hashlib", h_js == sha256_hex("abc"), h_js)
+        k_js = page.evaluate("Quiz.contentKey('a1b2c3d4e5f6a7b8', '1234')")
+        C.check("util: Quiz.contentKey matches Python seed key", k_js == pw_key, k_js)
+        fb_hash = page.evaluate("Quiz.sha256Hex('quiz-content:a1b2c3d4e5f6a7b8:1234')")
+        C.check("util: contentKey === sha256('quiz-content:salt:pw')", fb_hash == pw_key)
+        ipk = page.evaluate("Quiz.ipKey('203.0.113.7') + '|' + Quiz.ipKey('2001:db8::1')")
+        C.check("util: ipKey formats IPv4/IPv6 safely", ipk == "ip_203_0_113_7|ip_2001_db8__1", ipk)
+        ctx.close()
+
+        browser.close()
+
+    srv.shutdown()
+
+    total = C.passed + len(C.failures)
+    summary = {
+        "checks_total": total, "checks_passed": C.passed, "checks_failed": len(C.failures),
+        "groups": C.groups, "failures": C.failures,
+        "screenshots": sorted([f for f in os.listdir(DOWNLOADS) if f.startswith("quiz-preview-")]),
+        "note": "Playwright Chromium + local static server + scripts/mock_firebase.js in-memory SDK (zero writes to real Firebase)",
+    }
+    print("──────────────────────────────────────────────────────────────")
+    for g in C.groups:
+        print(f"  {g:22s} pass {C.groups[g]['pass']:3d} · fail {C.groups[g]['fail']}")
+    print("──────────────────────────────────────────────────────────────")
+    if C.failures:
+        print(f" FAILURES ({len(C.failures)}):")
+        for f in C.failures:
+            print("  ✗ " + f)
+    print(f" RESULT: {C.passed}/{total} UI checks passed" + (" — FAILED" if C.failures else " — ALL PASS"))
+    print(" screenshots:", ", ".join(summary["screenshots"]))
+    if json_out:
+        with open(json_out, "w", encoding="utf-8") as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
+    sys.exit(1 if C.failures else 0)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.exit(2)

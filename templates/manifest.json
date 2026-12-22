@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-22",
+  "aspect": "16:9",
+  "notes": "새 템플릿을 추가하려면 templates/<id>/ 폴더에 16:9 배경 PNG와 manifest.json을 올리고, 이 파일의 templates 배열에 항목 하나를 추가해 GitHub에 푸시하세요.",
+  "templates": [
+    {
+      "id": "relay-quiz",
+      "name": "릴레이 맞히기",
+      "description": "앞말을 보고 뒤에 이어질 말을 맞히는 픽셀 레트로 퀴즈. 정답 공개 토글과 함께 사용해요.",
+      "manifest": "relay-quiz/manifest.json",
+      "thumbnail": "relay-quiz/cover.png",
+      "accent": "#FFCF56",
+      "defaultFont": "galmuri-bold"
+    },
+    {
+      "id": "charades",
+      "name": "몸으로 말해요",
+      "description": "말 없이 몸으로 제시어를 설명하는 레트로 픽셀 게임. 제시어 배경이 A/B 두 종류로 번갈아 나와요.",
+      "manifest": "charades/manifest.json",
+      "thumbnail": "charades/cover.png",
+      "accent": "#58BBFF",
+      "defaultFont": "210-8bit"
+    }
+  ]
+}

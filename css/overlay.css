@@ -1,0 +1,44 @@
+/* ==========================================================================
+   Quiz — css/overlay.css
+   16:9 고정 무대(stage)와 그 위에 절대좌표(%)로 얹히는 라이브 텍스트 필드
+   ========================================================================== */
+.stage-wrap { display: flex; align-items: center; justify-content: center; width: 100%; }
+.stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 14px;
+  background: #111;
+  --uw: 12.8px;   /* 무대 폭의 1% (JS ResizeObserver 가 px 로 설정) */
+  --uh: 7.2px;    /* 무대 높이의 1% */
+  --quiz-font: "Galmuri11", "DungGeunMo", "Noto Sans KR", sans-serif;
+  --quiz-weight: 800;
+  font-family: var(--quiz-font);
+  font-weight: var(--quiz-weight);
+  user-select: none;
+  isolation: isolate;
+}
+.stage-bg { position: absolute; inset: 0; background-size: 100% 100%; background-position: center; background-repeat: no-repeat; }
+.stage-inner { position: absolute; inset: 0; overflow: hidden; }
+.stage-empty { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; font-size: 16px; }
+
+.ov-field {
+  position: absolute;
+  display: flex;
+  margin: 0;
+  padding: 0;
+  line-height: 1.15;
+  text-align: inherit;
+  box-sizing: border-box;
+}
+.ov-field .ov-text {
+  display: block;
+  width: 100%;
+  white-space: pre-line;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.ov-field[data-ov*="right"] .ov-text,
+.ov-field .ov-text[style*="right"] { text-align: right; }

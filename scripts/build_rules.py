@@ -1,0 +1,739 @@
+#!/usr/bin/env python3
+"""
+Quiz 플랫폼 Firebase RTDB 규칙 생성 스크립트.
+
+  python3 scripts/build_rules.py   →  database.rules.json (pretty, 2-space)
+
+원칙
+  · roles/{uid} 는 오직 Firebase 콘솔에서만 편집(.write: false 무조건).
+  · 계층 불변식: admin > subadmin > user.
+      - admin 권한은 항상 ON(검증으로 강제), 끌 수 없음.
+      - subadmin === true 가 아니면 user 는 절대 true 불가(부모 OFF → 자식 OFF).
+      - export 는 권한 매트릭스에 아예 없음(관리자 전용).
+  · permissions/subadmin · user 기본값 OFF: 명시적 true 만 허용.
+  · 승인된 사용자만(users/{uid}.status === 'approved' && deleted !== true) 활동.
+  · 모든 삭제는 soft delete: 모든 쓰기에는 newData.exists() 가 필요하고
+    하드 삭제(null)는 admin 을 포함해 누구도 불가.
+  · accessLogs / auditLogs 는 생성 후 불변, admin 만 soft delete/restore.
+  · 비밀번호 퀴즈 내용은 SHA-256 해시 경로에만 존재하며, 부모 목록 읽기는 금지.
+"""
+import json
+import os
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(os.path.dirname(HERE), "database.rules.json")
+
+EMAIL_RE = r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
+
+PERMS = [
+    "viewQuizzes",
+    "createQuiz",
+    "editOwnQuiz",
+    "deleteOwnQuiz",
+    "editAnyQuiz",
+    "deleteAnyQuiz",
+    "setQuizPassword",
+    "manageIpRules",
+    "approveUsers",
+    "viewLogs",
+]
+
+ADMIN = "auth != null && root.child('roles').child(auth.uid).val() === 'admin'"
+ROLE_SUB = "(root.child('roles').child(auth.uid).val() === 'subadmin')"
+ROLE_USER = "(root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin')"
+APPROVED = (
+    "auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' "
+    "&& root.child('users').child(auth.uid).child('deleted').val() !== true"
+)
+SELF_APPROVED = (
+    "root.child('users').child(auth.uid).child('status').val() === 'approved' "
+    "&& root.child('users').child(auth.uid).child('deleted').val() !== true"
+)
+
+
+def perm(p):
+    """subadmin/user 권한(둘 중 하나라도 true). admin 은 별도."""
+    return (
+        f"(({ROLE_SUB} && root.child('permissions').child('subadmin').child('{p}').val() === true) "
+        f"|| ({ROLE_USER} && root.child('permissions').child('user').child('{p}').val() === true))"
+    )
+
+
+def can(p):
+    """승인된 subadmin/user 가 권한 p 를 가진 경우(관리자 제외)."""
+    return f"({APPROVED} && {perm(p)})"
+
+
+def can_admin(p):
+    return f"({ADMIN} || {can(p)})"
+
+
+# ── 반복되는 검증 조각 ─────────────────────────────────────────────────────
+def js_arr(items):
+    return "[" + ",".join("'" + i + "'" for i in items) + "]"
+
+
+def lit(fields):
+    """허용 필드의 리터럴 규칙(빈 객체 = 통과). 부모 .validate 가 형식을 검증한다."""
+    return {f: {} for f in fields}
+
+
+def is_str_le(max_len, min_len=0):
+    if min_len > 0:
+        return f"(newData.isString() && newData.val().length >= {min_len} && newData.val().length <= {max_len})"
+    return f"(newData.isString() && newData.val().length <= {max_len})"
+
+
+def is_int(lo, hi):
+    return f"(newData.isNumber() && newData.val() >= {lo} && newData.val() <= {hi} && newData.val() % 1 === 0)"
+
+
+def is_timestamp():
+    return "(newData.isNumber() && newData.val() > 0)"
+
+
+def child_int(field, lo, hi):
+    return f"(newData.child('{field}').isNumber() && newData.child('{field}').val() >= {lo} && newData.child('{field}').val() <= {hi} && newData.child('{field}').val() % 1 === 0)"
+
+
+# ── roles ──────────────────────────────────────────────────────────────────
+roles = {
+    ".read": ADMIN,
+    ".write": False,
+    "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || " + ADMIN + ")",
+        ".write": False,
+        ".validate": "newData.isString() && (newData.val() === 'admin' || newData.val() === 'subadmin' || newData.val() === 'user')",
+    },
+}
+
+# ── permissions ────────────────────────────────────────────────────────────
+perm_flags = "[" + ",".join(f"'{p}'" for p in PERMS) + "]"
+
+admin_perms_node = {}
+for p in PERMS:
+    admin_perms_node[p] = {".validate": "newData.isBoolean() && newData.val() === true"}
+admin_perms_node["$other"] = {".validate": False}
+
+sub_cascade = " && ".join(
+    f"(newData.child('subadmin').child('{p}').val() !== true || newData.child('admin').child('{p}').val() === true)" for p in PERMS
+)
+user_cascade_new = " && ".join(
+    f"(newData.child('user').child('{p}').val() !== true || newData.child('subadmin').child('{p}').val() === true)" for p in PERMS
+)
+user_cascade_root = " && ".join(
+    f"(newData.child('{p}').val() !== true || root.child('permissions').child('subadmin').child('{p}').val() === true)"
+    for p in PERMS
+)
+sub_cascade_root = " && ".join(
+    f"(newData.child('{p}').val() !== true || root.child('permissions').child('admin').child('{p}').val() === true)"
+    for p in PERMS
+)
+sub_children = "newData.hasChildren(" + "[" + ",".join(f"'{p}'" for p in PERMS) + "])"
+sub_bool = " && ".join(f"newData.child('{p}').isBoolean()" for p in PERMS)
+admin_all_true = " && ".join(f"newData.child('admin').child('{p}').val() === true" for p in PERMS)
+
+perm_state_rules = (
+    "newData.exists() "
+    f"&& newData.hasChildren(['admin','subadmin','user']) "
+    f"&& newData.child('admin').hasChildren({perm_flags}) "
+    f"&& {admin_all_true} "
+    f"&& newData.child('subadmin').hasChildren({perm_flags}) "
+    f"&& newData.child('user').hasChildren({perm_flags}) "
+    f"&& ({sub_cascade}) "
+    f"&& ({user_cascade_new})"
+)
+# .write 노드가 '쓰기 후 전체 상태(merged newData)'를 검사한다.
+# → /permissions 통째 쓰기든 /permissions/user 부분 쓰기든 계층 불변식이 항상 강제된다.
+permissions = {
+    ".read": "auth != null",
+    ".write": "auth != null && root.child('roles').child(auth.uid).val() === 'admin' && " + perm_state_rules,
+    ".validate": perm_state_rules,
+    "admin": admin_perms_node,
+    "subadmin": {
+        ".validate": f"{sub_children} && {sub_bool}",
+        **{p: {".validate": "newData.isBoolean()"} for p in PERMS},
+        "$other": {".validate": False},
+    },
+    "user": {
+        ".validate": f"{sub_children} && {sub_bool}",
+        **{p: {".validate": "newData.isBoolean()"} for p in PERMS},
+        "$other": {".validate": False},
+    },
+    "$other": {".validate": False},
+}
+
+# ── users ──────────────────────────────────────────────────────────────────
+USER_FIELDS = ["email", "name", "status", "createdAt", "updatedAt", "deleted"]
+USER_STATUS_ENUM = "['pending','approved','rejected']"
+
+users_uid_write = (
+    "newData.exists() && auth != null && ("
+    # 1) 본인 가입(최초 생성, status=pending)
+    "(auth.uid === $uid && data.exists() === false && newData.child('status').val() === 'pending' && newData.child('deleted').val() === false) "
+    # 2) 관리자: 승인/거부/대기/soft delete/restore 포함 전체 관리
+    "|| " + ADMIN + " "
+    # 3) 승인 권한을 받은 subadmin: 승인 대기 중 일반 사용자만 status 변경 가능
+    "|| (auth != null && " + ROLE_SUB + f" && root.child('permissions').child('subadmin').child('approveUsers').val() === true && {SELF_APPROVED} "
+    "&& data.exists() === true && data.child('status').val() === 'pending' && root.child('roles').child($uid).val() !== 'admin' && root.child('roles').child($uid).val() !== 'subadmin')"
+    ")"
+)
+
+users_uid_validate = (
+    "$uid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+    f"&& newData.hasChildren(" + js_arr(USER_FIELDS) + ") "
+    "&& (newData.child('email').isString() && newData.child('email').val().length <= 160 && newData.child('email').val().matches(/" + EMAIL_RE + "/)) "
+    "&& (newData.child('name').isString() && newData.child('name').val().length <= 60) "
+    "&& newData.child('status').isString() && (newData.child('status').val() === 'pending' || newData.child('status').val() === 'approved' || newData.child('status').val() === 'rejected') "
+    "&& newData.child('deleted').isBoolean() "
+    "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now "
+    # 공통 필드 형식
+    "&& newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 "
+    "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
+    "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
+    "&& (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) "
+    # 생성 vs 수정
+    "&& (data.exists() === false ? ("
+    "newData.child('status').val() === 'pending' && newData.child('createdAt').val() === now && newData.child('deleted').val() === false "
+    "&& !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() "
+    "&& newData.child('email').val() === auth.token.email"
+    ") : ("
+    "newData.child('createdAt').val() === data.child('createdAt').val() "
+    "&& newData.child('email').val() === data.child('email').val() "
+    "&& newData.child('name').val() === data.child('name').val() "
+    # soft delete 메타: 새로 삭제할 때만 now / auth.uid, 이미 삭제된 항목은 값 유지 또는 restore
+    "&& (newData.child('deleted').val() !== true || data.child('deleted').val() === true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)) "
+    # subadmin 은 status 만 변경 가능(삭제 상태/메타 불변)
+    f"&& ({ROLE_SUB} !== true || (newData.child('deleted').val() === data.child('deleted').val() && newData.child('deletedAt').val() === data.child('deletedAt').val() && newData.child('deletedBy').val() === data.child('deletedBy').val() && newData.child('status').val() !== data.child('status').val())) "
+    "))"
+)
+
+users = {
+    ".read": ADMIN,
+    "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || " + ADMIN + ")",
+        ".write": users_uid_write,
+        ".validate": users_uid_validate,
+        **lit(USER_FIELDS + ["deletedAt", "deletedBy"]),
+        "$other": {".validate": False},
+    },
+}
+
+# ── signupPending ──────────────────────────────────────────────────────────
+SP_FIELDS = "['email','name','status','createdAt','updatedAt','deleted']"
+sp_read = (
+    "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' "
+    "|| (root.child('roles').child(auth.uid).val() === 'subadmin' "
+    "&& root.child('permissions').child('subadmin').child('approveUsers').val() === true "
+    f"&& {SELF_APPROVED}))"
+)
+sp_uid_write = (
+    "newData.exists() && auth != null && ("
+    "(auth.uid === $uid && data.exists() === false && newData.child('status').val() === 'pending' && newData.child('deleted').val() === false) "
+    "|| " + ADMIN + " "
+    "|| (auth != null && " + ROLE_SUB + f" && root.child('permissions').child('subadmin').child('approveUsers').val() === true && {SELF_APPROVED} "
+    "&& data.exists() === true && data.child('status').val() === 'pending' && root.child('roles').child($uid).val() !== 'admin' && root.child('roles').child($uid).val() !== 'subadmin')"
+    ")"
+)
+sp_uid_validate = (
+    "$uid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+    f"&& newData.hasChildren({SP_FIELDS}) "
+    "&& (newData.child('email').isString() && newData.child('email').val().length <= 160 && newData.child('email').val().matches(/" + EMAIL_RE + "/)) "
+    "&& (newData.child('name').isString() && newData.child('name').val().length <= 60) "
+    "&& newData.child('status').isString() && (newData.child('status').val() === 'pending' || newData.child('status').val() === 'approved' || newData.child('status').val() === 'rejected') "
+    "&& newData.child('deleted').isBoolean() "
+    "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now "
+    "&& newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 "
+    "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
+    "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
+    "&& (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) "
+    "&& (data.exists() === false ? ("
+    "newData.child('status').val() === 'pending' && newData.child('createdAt').val() === now && newData.child('deleted').val() === false "
+    "&& !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() "
+    "&& newData.child('email').val() === auth.token.email"
+    ") : ("
+    "newData.child('createdAt').val() === data.child('createdAt').val() "
+    "&& newData.child('email').val() === data.child('email').val() "
+    "&& newData.child('name').val() === data.child('name').val() "
+    "&& (newData.child('deleted').val() !== true || data.child('deleted').val() === true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)) "
+    f"&& ({ROLE_SUB} !== true || (newData.child('deleted').val() === data.child('deleted').val() && newData.child('deletedAt').val() === data.child('deletedAt').val() && newData.child('deletedBy').val() === data.child('deletedBy').val() && newData.child('status').val() !== data.child('status').val())) "
+    "))"
+)
+signupPending = {
+    ".read": sp_read,
+    "$uid": {
+        ".write": sp_uid_write,
+        ".validate": sp_uid_validate,
+        **lit(["email", "name", "status", "createdAt", "updatedAt", "deleted", "deletedAt", "deletedBy"]),
+        "$other": {".validate": False},
+    },
+}
+
+# ── quizzes ────────────────────────────────────────────────────────────────
+QUIZ_FIELDS = [
+    "title", "subtitle", "brand", "templateId", "fontFamily", "ownerUid",
+    "published", "hasPassword", "passwordSalt", "passwordUpdatedAt", "ipMode",
+    "slideCount", "settings", "createdAt", "updatedAt", "deleted",
+]
+
+
+def _quiz_read():
+    own = (
+        "((" + ROLE_SUB + " && (root.child('permissions').child('subadmin').child('viewQuizzes').val() === true "
+        "|| root.child('permissions').child('subadmin').child('createQuiz').val() === true "
+        "|| root.child('permissions').child('subadmin').child('editOwnQuiz').val() === true "
+        "|| root.child('permissions').child('subadmin').child('deleteOwnQuiz').val() === true)) "
+        "|| (" + ROLE_USER + " && (root.child('permissions').child('user').child('viewQuizzes').val() === true "
+        "|| root.child('permissions').child('user').child('createQuiz').val() === true "
+        "|| root.child('permissions').child('user').child('editOwnQuiz').val() === true "
+        "|| root.child('permissions').child('user').child('deleteOwnQuiz').val() === true)))"
+    )
+    anyq = f"({perm('editAnyQuiz')} || {perm('deleteAnyQuiz')})"
+    return (
+        "(data.child('published').val() === true && data.child('deleted').val() !== true) "
+        "|| (auth != null && root.child('roles').child(auth.uid).val() === 'admin') "
+        f"|| (auth != null && {APPROVED} && ((data.child('ownerUid').val() === auth.uid && {own}) || {anyq}))"
+    )
+
+
+quiz_write = (
+    "auth != null && newData.exists() && ("
+    # 생성: admin 또는 createQuiz 권한자, ownerUid 는 본인
+    f"(data.exists() === false && root.child('roles').child(auth.uid).val() === 'admin' && newData.child('ownerUid').val() === auth.uid) "
+    f"|| (data.exists() === false && {can('createQuiz')} && newData.child('ownerUid').val() === auth.uid) "
+    # 수정: admin 전권 (모든 퀴즈 편집/soft delete/restore)
+    f"|| (data.exists() === true && root.child('roles').child(auth.uid).val() === 'admin') "
+    # 수정: 승인된 subadmin/user — 계층/권한 가드
+    f"|| (data.exists() === true && auth != null && {APPROVED} && ("
+    f"(data.child('deleted').val() !== true && ({perm('editAnyQuiz')} || (data.child('ownerUid').val() === auth.uid && {perm('editOwnQuiz')})) && newData.child('deleted').val() === false) "
+    f"|| (data.child('deleted').val() !== true && newData.child('deleted').val() === true && ({perm('deleteAnyQuiz')} || (data.child('ownerUid').val() === auth.uid && {perm('deleteOwnQuiz')})) && newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid) "
+    f"|| (data.child('deleted').val() === true && newData.child('deleted').val() === false && ({perm('deleteAnyQuiz')} || (data.child('ownerUid').val() === auth.uid && {perm('deleteOwnQuiz')}))) "
+    ") "
+    # 비밀번호/ IP모드 변경 가드 (admin 은 위 지점에서 이미 허용)
+    f"&& ((newData.child('hasPassword').val() === data.child('hasPassword').val() && newData.child('passwordSalt').val() === data.child('passwordSalt').val() && newData.child('passwordUpdatedAt').val() === data.child('passwordUpdatedAt').val()) || {perm('setQuizPassword')}) "
+    f"&& (newData.child('ipMode').val() === data.child('ipMode').val() || {perm('manageIpRules')}) "
+    "))"
+)
+
+quiz_validate = (
+    "$quizId.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+    f"&& newData.hasChildren({js_arr(QUIZ_FIELDS)}) "
+    "&& (newData.child('title').isString() && newData.child('title').val().length >= 1 && newData.child('title').val().length <= 80) "
+    "&& " + "(newData.child('subtitle').isString() && newData.child('subtitle').val().length <= 120) "
+    "&& (newData.child('brand').isString() && newData.child('brand').val().length <= 40) "
+    "&& (newData.child('templateId').isString() && newData.child('templateId').val().matches(/^[a-z0-9-]{1,32}$/)) "
+    "&& (newData.child('fontFamily').isString() && newData.child('fontFamily').val().length >= 1 && newData.child('fontFamily').val().length <= 64) "
+    "&& (newData.child('ownerUid').isString() && newData.child('ownerUid').val().length >= 1 && newData.child('ownerUid').val().length <= 128) "
+    "&& newData.child('published').isBoolean() "
+    "&& newData.child('hasPassword').isBoolean() "
+    "&& (newData.child('passwordSalt').isString() && newData.child('passwordSalt').val().length <= 64) "
+    "&& (newData.child('passwordUpdatedAt').isNumber() && newData.child('passwordUpdatedAt').val() >= 0) "
+    "&& newData.child('ipMode').isString() && (newData.child('ipMode').val() === 'global' || newData.child('ipMode').val() === 'allow' || newData.child('ipMode').val() === 'block') "
+    "&& (newData.child('slideCount').isNumber() && newData.child('slideCount').val() >= 0 && newData.child('slideCount').val() <= 500 && newData.child('slideCount').val() % 1 === 0) "
+    "&& newData.child('settings').hasChildren(['timerSeconds','revealMode','showProgress','randomize']) "
+    "&& (newData.child('settings').child('timerSeconds').isNumber() && newData.child('settings').child('timerSeconds').val() >= 0 && newData.child('settings').child('timerSeconds').val() <= 3600 && newData.child('settings').child('timerSeconds').val() % 1 === 0) "
+    "&& newData.child('settings').child('revealMode').isString() && (newData.child('settings').child('revealMode').val() === 'toggle' || newData.child('settings').child('revealMode').val() === 'none') "
+    "&& newData.child('settings').child('showProgress').isBoolean() "
+    "&& newData.child('settings').child('randomize').isBoolean() "
+    "&& newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 "
+    "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now "
+    "&& newData.child('deleted').isBoolean() "
+    "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0 && newData.child('deletedAt').val() <= now)) "
+    "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
+    # 비밀번호 상태 불변식
+    "&& (newData.child('hasPassword').val() === true ? (newData.child('passwordSalt').val().matches(/^[A-Za-z0-9_-]{8,64}$/) && newData.child('passwordUpdatedAt').val() > 0) : (newData.child('passwordSalt').val() === '' && newData.child('passwordUpdatedAt').val() === 0)) "
+    # 삭제 상태 불변식
+    "&& (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) "
+    # 생성 vs 수정
+    "&& (data.exists() === false ? ("
+    "newData.child('createdAt').val() === now && newData.child('ownerUid').val() === auth.uid && newData.child('deleted').val() === false "
+    "&& newData.child('hasPassword').val() === false "
+    "&& !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() "
+    ") : ("
+    "newData.child('createdAt').val() === data.child('createdAt').val() "
+    "&& newData.child('ownerUid').val() === data.child('ownerUid').val() "
+    "))"
+)
+
+quizzes_read_parent = (
+    "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' "
+    f"|| (auth != null && {APPROVED} && ({perm('manageIpRules')} || {perm('editAnyQuiz')} || {perm('deleteAnyQuiz')})))"
+)
+
+quizzes = {
+    ".read": quizzes_read_parent,
+    "$quizId": {
+        ".read": _quiz_read(),
+        ".write": quiz_write,
+        ".validate": quiz_validate,
+        **lit(QUIZ_FIELDS + ["deletedAt", "deletedBy"]),
+        "settings": {**lit(["timerSeconds", "revealMode", "showProgress", "randomize"]), "$other": {".validate": False}},
+        "$other": {".validate": False},
+    },
+}
+
+# ── quizContent ────────────────────────────────────────────────────────────
+qc_has_pw = "root.child('quizzes').child($quizId).child('hasPassword').val() === true"
+qc_pub_ok = (
+    "root.child('quizzes').child($quizId).child('published').val() === true "
+    "&& root.child('quizzes').child($quizId).child('deleted').val() !== true"
+)
+qc_editor = (
+    f"({APPROVED} && (({ROLE_SUB} && (root.child('permissions').child('subadmin').child('editAnyQuiz').val() === true "
+    "|| (root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid && root.child('permissions').child('subadmin').child('editOwnQuiz').val() === true))) "
+    "|| (" + ROLE_USER + " && (root.child('permissions').child('user').child('editAnyQuiz').val() === true "
+    "|| (root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid && root.child('permissions').child('user').child('editOwnQuiz').val() === true)))))"
+)
+qc_key_shape = (
+    f"((!({qc_has_pw}) && $contentKey === 'public') "
+    f"|| ({qc_has_pw} && $contentKey !== 'public' && $contentKey.matches(/^[a-f0-9]{{64}}$/)))"
+)
+qc_key_shape_read = (
+    f"((!({qc_has_pw}) && $contentKey === 'public') "
+    f"|| ({qc_has_pw} && $contentKey !== 'public' && $contentKey.matches(/^[a-f0-9]{{64}}$/) && data.exists()))"
+)
+qc_read_key = (
+    f"({qc_pub_ok} && {qc_key_shape_read}) "
+    "|| (auth != null && root.child('roles').child(auth.uid).val() === 'admin') "
+    f"|| (auth != null && {qc_editor})"
+)
+qc_write_key = (
+    "newData.exists() && auth != null && "
+    f"(root.child('roles').child(auth.uid).val() === 'admin' || {qc_editor}) "
+    f"&& {qc_key_shape}"
+)
+slide_validate = (
+    "$slideId.matches(/^(0|[1-9][0-9]{0,2})$/) && newData.exists() "
+    "&& newData.hasChildren(['kind','order','category','prompt','answer','hint','source','body','deleted']) "
+    "&& newData.child('kind').isString() && (newData.child('kind').val() === 'cover' || newData.child('kind').val() === 'info' || newData.child('kind').val() === 'rules' || newData.child('kind').val() === 'prompt' || newData.child('kind').val() === 'end') "
+    "&& (newData.child('order').isNumber() && newData.child('order').val() >= 0 && newData.child('order').val() <= 999 && newData.child('order').val() % 1 === 0) "
+    "&& (newData.child('category').isString() && newData.child('category').val().length <= 40) "
+    "&& (newData.child('prompt').isString() && newData.child('prompt').val().length <= 300) "
+    "&& (newData.child('answer').isString() && newData.child('answer').val().length <= 200) "
+    "&& (newData.child('hint').isString() && newData.child('hint').val().length <= 120) "
+    "&& (newData.child('source').isString() && newData.child('source').val().length <= 80) "
+    "&& (newData.child('body').isString() && newData.child('body').val().length <= 600) "
+    "&& newData.child('deleted').isBoolean() "
+    "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
+    "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
+    "&& (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) "
+    "&& (data.exists() === false ? (newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists()) "
+    ": (newData.child('deleted').val() !== true || data.child('deleted').val() === true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))"
+)
+content_validate = (
+    "($contentKey === 'public' || $contentKey.matches(/^[a-f0-9]{64}$/)) "
+    "&& newData.exists() && newData.hasChildren(['slides','updatedAt','updatedBy']) "
+    "&& newData.child('slides').hasChildren(['0']) "
+    "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now "
+    "&& newData.child('updatedBy').isString() && newData.child('updatedBy').val() === auth.uid"
+)
+slides_validate = "newData.exists() && newData.hasChildren(['0'])"
+quizContent = {
+    ".read": False,
+    ".write": False,
+    "$quizId": {
+        ".read": "auth != null && root.child('roles').child(auth.uid).val() === 'admin'",
+        ".write": False,
+        "$contentKey": {
+            ".read": qc_read_key,
+            ".write": qc_write_key,
+            ".validate": content_validate,
+            "slides": {
+                ".validate": slides_validate,
+                "$slideId": {
+                    ".validate": slide_validate,
+                    **lit(["kind", "order", "category", "prompt", "answer", "hint", "source", "body", "deleted", "deletedAt", "deletedBy"]),
+                    "$other": {".validate": False},
+                },
+            },
+            "updatedAt": {".validate": "newData.isNumber() && newData.val() === now"},
+            "updatedBy": {".validate": "newData.isString() && newData.val() === auth.uid"},
+            "$other": {".validate": False},
+        },
+    },
+}
+
+# ── userQuizzes (소유 인덱스, write-once) ──────────────────────────────────
+uq_write = (
+    "auth != null && newData.exists() && data.exists() === false && auth.uid === $uid "
+    "&& newData.isBoolean() && newData.val() === true "
+    "&& root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid "
+    "&& root.child('quizzes').child($quizId).child('deleted').val() === false "
+    f"&& (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && {can('createQuiz')}))"
+)
+userQuizzes = {
+    "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || root.child('roles').child(auth.uid).val() === 'admin')",
+        "$quizId": {
+            ".write": uq_write,
+            ".validate": "newData.isBoolean() && newData.val() === true",
+        },
+    },
+}
+
+# ── 공통 로그 스키마 헬퍼 ──────────────────────────────────────────────────
+ACCESS_FIELDS = [
+    "event", "outcome", "reason", "ts", "uid", "email", "role", "quizId",
+    "ip", "ip6", "ipKey", "screenW", "screenH", "innerW", "innerH", "dpr",
+    "physW", "physH", "aspect", "orientation", "refreshHz", "ua", "platform",
+    "lang", "tz", "referrer", "netType", "downlink", "deleted",
+]
+AUDIT_FIELDS = [
+    "event", "actorUid", "actorEmail", "actorRole", "targetUid", "targetEmail",
+    "quizId", "outcome", "detail", "ts", "deleted",
+]
+ACCESS_EVENTS = [
+    "play.visit", "play.password.ok", "play.password.fail", "play.blocked",
+    "auth.login", "auth.login.fail", "auth.signup",
+]
+AUDIT_EVENTS = [
+    "quiz.create", "quiz.edit", "quiz.delete", "quiz.restore", "quiz.export",
+    "quiz.password", "quiz.publish", "quiz.unpublish", "user.approve",
+    "user.reject", "user.pending", "user.softdelete", "user.restore",
+    "permission.update", "ip.update", "settings.update", "auth.login", "auth.signup",
+]
+
+
+def enum_expr(field, values):
+    return f"newData.child('{field}').isString() && (" + " || ".join(f"newData.child('{field}').val() === '{v}'" for v in values) + ")"
+
+
+accessLogs_validate = (
+    "$logId.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+    f"&& newData.hasChildren({js_arr(ACCESS_FIELDS)}) "
+    "&& " + enum_expr("event", ACCESS_EVENTS) + " "
+    "&& newData.child('outcome').isString() && (newData.child('outcome').val() === 'ok' || newData.child('outcome').val() === 'fail' || newData.child('outcome').val() === 'blocked' || newData.child('outcome').val() === 'none') "
+    "&& " + is_str_le(80).replace("newData", "newData.child('reason')") + " "
+    "&& " + is_str_le(128).replace("newData", "newData.child('uid')") + " "
+    "&& " + is_str_le(160).replace("newData", "newData.child('email')") + " "
+    "&& newData.child('role').isString() && (newData.child('role').val() === 'admin' || newData.child('role').val() === 'subadmin' || newData.child('role').val() === 'user' || newData.child('role').val() === '') "
+    "&& " + is_str_le(64).replace("newData", "newData.child('quizId')") + " "
+    "&& " + is_str_le(64).replace("newData", "newData.child('ip')") + " "
+    "&& " + is_str_le(64).replace("newData", "newData.child('ip6')") + " "
+    "&& " + is_str_le(80).replace("newData", "newData.child('ipKey')") + " "
+    "&& " + child_int("screenW", 0, 20000) + " "
+    "&& " + child_int("screenH", 0, 20000) + " "
+    "&& " + child_int("innerW", 0, 20000) + " "
+    "&& " + child_int("innerH", 0, 20000) + " "
+    "&& (newData.child('dpr').isNumber() && newData.child('dpr').val() >= 0 && newData.child('dpr').val() <= 10) "
+    "&& " + child_int("physW", 0, 40000) + " "
+    "&& " + child_int("physH", 0, 40000) + " "
+    "&& " + is_str_le(16).replace("newData", "newData.child('aspect')") + " "
+    "&& newData.child('orientation').isString() && (newData.child('orientation').val() === 'landscape' || newData.child('orientation').val() === 'portrait' || newData.child('orientation').val() === 'square' || newData.child('orientation').val() === '') "
+    "&& (newData.child('refreshHz').isNumber() && newData.child('refreshHz').val() >= 0 && newData.child('refreshHz').val() <= 360) "
+    "&& " + is_str_le(400).replace("newData", "newData.child('ua')") + " "
+    "&& " + is_str_le(80).replace("newData", "newData.child('platform')") + " "
+    "&& " + is_str_le(32).replace("newData", "newData.child('lang')") + " "
+    "&& " + is_str_le(64).replace("newData", "newData.child('tz')") + " "
+    "&& " + is_str_le(400).replace("newData", "newData.child('referrer')") + " "
+    "&& " + is_str_le(32).replace("newData", "newData.child('netType')") + " "
+    "&& (newData.child('downlink').isNumber() && newData.child('downlink').val() >= 0 && newData.child('downlink').val() <= 10000) "
+    "&& newData.child('deleted').isBoolean() "
+    "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
+    "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
+    # 이벤트 ↔ outcome 결합
+    "&& (newData.child('event').val() !== 'play.password.ok' || newData.child('outcome').val() === 'ok') "
+    "&& (newData.child('event').val() !== 'play.password.fail' || newData.child('outcome').val() === 'fail') "
+    "&& (newData.child('event').val() !== 'play.blocked' || newData.child('outcome').val() === 'blocked') "
+    "&& (newData.child('event').val() !== 'auth.login.fail' || newData.child('outcome').val() === 'fail') "
+    "&& (newData.child('event').val() !== 'auth.login' || newData.child('outcome').val() === 'ok') "
+    "&& (newData.child('event').val() !== 'auth.signup' || newData.child('outcome').val() === 'ok') "
+    # 생성 vs 수정(관리자 soft delete / restore)
+    "&& (data.exists() === false ? ("
+    "newData.child('ts').isNumber() && newData.child('ts').val() === now "
+    "&& newData.child('deleted').val() === false "
+    "&& !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() "
+    ") : ("
+    "newData.child('ts').val() === data.child('ts').val() "
+    "&& newData.child('event').val() === data.child('event').val() "
+    "&& newData.child('ipKey').val() === data.child('ipKey').val() "
+    "&& newData.child('uid').val() === data.child('uid').val() "
+    "&& newData.child('quizId').val() === data.child('quizId').val() "
+    "&& newData.child('outcome').val() === data.child('outcome').val() "
+    "&& (newData.child('deleted').val() !== true || data.child('deleted').val() === true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)) "
+    "))"
+)
+accessLogs = {
+    ".read": f"auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || ({APPROVED} && ({perm('viewLogs')})))",
+    ".write": False,
+    "$logId": {
+        ".write": (
+            "newData.exists() && ("
+            "(data.exists() === false && newData.child('deleted').val() === false && newData.child('ts').val() === now) "
+            "|| (data.exists() === true && " + ADMIN + ")"
+            ")"
+        ),
+        ".validate": accessLogs_validate,
+        **lit(ACCESS_FIELDS + ["deletedAt", "deletedBy"]),
+        "$other": {".validate": False},
+    },
+}
+
+auditLogs_validate = (
+    "$logId.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+    f"&& newData.hasChildren({js_arr(AUDIT_FIELDS)}) "
+    "&& " + enum_expr("event", AUDIT_EVENTS) + " "
+    "&& " + is_str_le(128).replace("newData", "newData.child('actorUid')") + " "
+    "&& " + is_str_le(160).replace("newData", "newData.child('actorEmail')") + " "
+    "&& newData.child('actorRole').isString() && (newData.child('actorRole').val() === 'admin' || newData.child('actorRole').val() === 'subadmin' || newData.child('actorRole').val() === 'user') "
+    "&& " + is_str_le(128).replace("newData", "newData.child('targetUid')") + " "
+    "&& " + is_str_le(160).replace("newData", "newData.child('targetEmail')") + " "
+    "&& " + is_str_le(64).replace("newData", "newData.child('quizId')") + " "
+    "&& newData.child('outcome').isString() && (newData.child('outcome').val() === 'ok' || newData.child('outcome').val() === 'fail') "
+    "&& " + is_str_le(500).replace("newData", "newData.child('detail')") + " "
+    "&& newData.child('deleted').isBoolean() "
+    "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
+    "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
+    "&& (data.exists() === false ? ("
+    "newData.child('ts').isNumber() && newData.child('ts').val() === now "
+    "&& newData.child('deleted').val() === false "
+    "&& !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() "
+    "&& newData.child('actorUid').val() === auth.uid "
+    ") : ("
+    "newData.child('ts').val() === data.child('ts').val() "
+    "&& newData.child('event').val() === data.child('event').val() "
+    "&& newData.child('actorUid').val() === data.child('actorUid').val() "
+    "&& newData.child('targetUid').val() === data.child('targetUid').val() "
+    "&& newData.child('quizId').val() === data.child('quizId').val() "
+    "&& (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && data.child('deleted').val() !== true && newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)) "
+    "))"
+)
+audit_event = "newData.child('event').val()"
+OTHER_ADMIN_TARGET = (
+    "root.child('roles').child(newData.child('targetUid').val()).val() !== 'admin' "
+    "&& root.child('roles').child(newData.child('targetUid').val()).val() !== 'subadmin'"
+)
+audit_non_admin = (
+    f"({APPROVED} && ("
+    f"(newData.child('event').val() !== 'quiz.export' && newData.child('event').val() !== 'permission.update' && newData.child('event').val() !== 'user.softdelete' && newData.child('event').val() !== 'user.restore') "
+    f"&& (newData.child('event').val().beginsWith('user.') !== true || ({perm('approveUsers')} && {OTHER_ADMIN_TARGET})) "
+    f"&& (newData.child('event').val() !== 'ip.update' || {perm('manageIpRules')}) "
+    f"&& (newData.child('event').val() !== 'settings.update' || {perm('manageIpRules')})"
+    "))"
+)
+auditLogs_write = (
+    "newData.exists() && ("
+    f"(data.exists() === true && {ADMIN}) "
+    "|| (data.exists() === false && auth != null && newData.child('deleted').val() === false && newData.child('ts').val() === now && newData.child('actorUid').val() === auth.uid && ("
+    f"{ADMIN} || {audit_non_admin}"
+    "))"
+    ")"
+)
+auditLogs = {
+    ".read": f"auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || ({APPROVED} && ({perm('viewLogs')})))",
+    ".write": False,
+    "$logId": {
+        ".write": auditLogs_write,
+        ".validate": auditLogs_validate,
+        **lit(AUDIT_FIELDS + ["deletedAt", "deletedBy"]),
+        "$other": {".validate": False},
+    },
+}
+
+# ── ipRules ────────────────────────────────────────────────────────────────
+IP_READ_ALL = f"auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || ({APPROVED} && ({perm('manageIpRules')} || {perm('viewLogs')})))"
+IP_WRITE_RULE = f"newData.exists() && auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || ({APPROVED} && {perm('manageIpRules')}))"
+
+ip_entry_write = (
+    IP_WRITE_RULE + " && ("
+    "data.exists() === false "
+    "? (newData.child('deleted').val() === false && newData.child('createdAt').val() === now && newData.child('updatedAt').val() === now) "
+    ": (newData.child('createdAt').val() === data.child('createdAt').val() && newData.child('updatedAt').val() === now "
+    "&& (data.child('deleted').val() === true || newData.child('deleted').val() !== true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid))) "
+    ")"
+)
+ip_entry_validate = (
+    "$ipKey.matches(/^ip_[A-Za-z0-9_]{2,70}$/) && newData.exists() "
+    "&& newData.hasChildren(['ip','deleted','createdAt','updatedAt']) "
+    "&& (newData.child('ip').isString() && newData.child('ip').val().length >= 3 && newData.child('ip').val().length <= 64) "
+    "&& (!newData.child('note').exists() || (newData.child('note').isString() && newData.child('note').val().length <= 80)) "
+    "&& newData.child('deleted').isBoolean() "
+    "&& newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 "
+    "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now "
+    "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
+    "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
+    "&& (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) "
+    "&& (data.exists() === false ? (newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists()) : true)"
+)
+
+
+def ip_list_node():
+    return {
+        ".read": IP_READ_ALL,
+        ".write": False,
+        "$ipKey": {
+            ".read": True,
+            ".write": ip_entry_write,
+            ".validate": ip_entry_validate,
+            **lit(["ip", "note", "deleted", "createdAt", "updatedAt", "deletedAt", "deletedBy"]),
+            "$other": {".validate": False},
+        },
+    }
+
+
+ipRules = {
+    ".read": IP_READ_ALL,
+    ".write": False,
+    "global": {
+        ".read": IP_READ_ALL,
+        ".write": False,
+        "mode": {
+            ".read": True,
+            ".write": IP_WRITE_RULE,
+            ".validate": "newData.isString() && (newData.val() === 'off' || newData.val() === 'allow' || newData.val() === 'block')",
+        },
+        "allow": ip_list_node(),
+        "block": ip_list_node(),
+        "$other": {".validate": False},
+    },
+    "quizzes": {
+        ".read": IP_READ_ALL,
+        ".write": False,
+        "$quizId": {
+            ".read": IP_READ_ALL,
+            ".write": False,
+            "allow": ip_list_node(),
+            "block": ip_list_node(),
+        },
+    },
+    "$other": {".validate": False},
+}
+
+# ── settings/security ──────────────────────────────────────────────────────
+settings = {
+    "security": {
+        ".read": True,
+        ".write": IP_WRITE_RULE,
+        ".validate": (
+            "newData.exists() && newData.hasChildren(['maxFailedPasswordAttempts','failedWindowMinutes','updatedAt']) "
+            "&& " + child_int("maxFailedPasswordAttempts", 1, 100) + " "
+            "&& " + child_int("failedWindowMinutes", 1, 1440) + " "
+            "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now"
+        ),
+        "maxFailedPasswordAttempts": {".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100 && newData.val() % 1 === 0"},
+        "failedWindowMinutes": {".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 1440 && newData.val() % 1 === 0"},
+        "updatedAt": {".validate": "newData.isNumber() && newData.val() === now"},
+        "$other": {".validate": False},
+    }
+}
+
+rules = {
+    ".read": False,
+    ".write": False,
+    "roles": roles,
+    "permissions": permissions,
+    "users": users,
+    "signupPending": signupPending,
+    "quizzes": quizzes,
+    "quizContent": quizContent,
+    "userQuizzes": userQuizzes,
+    "accessLogs": accessLogs,
+    "auditLogs": auditLogs,
+    "ipRules": ipRules,
+    "settings": settings,
+}
+
+with open(OUT, "w", encoding="utf-8") as f:
+    json.dump({"rules": rules}, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+print(f"wrote {OUT} ({os.path.getsize(OUT):,} bytes)")

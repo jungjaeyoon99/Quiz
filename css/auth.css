@@ -1,0 +1,65 @@
+/* ==========================================================================
+   Quiz — css/auth.css  (index.html 로그인 + 회원가입)
+   ========================================================================== */
+.auth-head {
+  position: relative; z-index: 2;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  max-width: 1180px; margin: 0 auto; padding: 18px 20px 0;
+}
+.auth-main {
+  position: relative; z-index: 1;
+  min-height: calc(100vh - 70px);
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 18px; padding: 26px 18px 60px;
+}
+.auth-card {
+  width: min(440px, 100%);
+  padding: 30px 26px 24px;
+  display: flex; flex-direction: column; gap: 14px;
+}
+.auth-hero { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.auth-emoji {
+  width: 58px; height: 58px; border-radius: 19px; display: grid; place-items: center; font-size: 30px;
+  background: linear-gradient(150deg, #FF8A5C, #FA612D 55%, #C8380E);
+  box-shadow: 0 16px 30px -14px rgba(250, 97, 45, .9), inset 0 1px 0 rgba(255,255,255,.5);
+}
+.auth-hero h1 { font-size: 23px; letter-spacing: -0.03em; }
+.auth-hero p { font-size: 13px; color: var(--muted); line-height: 1.55; }
+.auth-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); }
+.auth-tabs .tab { width: 100%; padding: 9px 10px; font-size: 13.5px; }
+.auth-tabs .tab.active { background: var(--surface); border-color: var(--line); }
+.auth-form { display: flex; flex-direction: column; gap: 12px; }
+.auth-form .btn { width: 100%; padding: 13px; font-size: 15px; margin-top: 2px; }
+.auth-msg { min-height: 18px; font-size: 12.5px; font-weight: 700; color: var(--danger); text-align: center; line-height: 1.45; }
+.auth-note { font-size: 12px; color: var(--muted); text-align: center; line-height: 1.55; }
+
+/* 승인 상태 패널 */
+.status-panel { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; padding: 6px 0 2px; }
+.status-emoji { font-size: 42px; line-height: 1; }
+.status-panel h2 { font-size: 19px; }
+.status-panel p { font-size: 13.5px; color: var(--muted); line-height: 1.6; }
+.status-meta {
+  width: 100%; font-size: 12px; color: var(--muted);
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 9px 12px;
+  display: flex; flex-direction: column; gap: 3px; text-align: left;
+}
+.status-meta code { font-family: var(--mono); font-size: 11.5px; word-break: break-all; color: var(--ink); }
+
+.auth-features {
+  width: min(440px, 100%);
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+}
+.auth-feature {
+  border-radius: 16px; padding: 12px 10px; text-align: center;
+  border: 1px solid var(--line); background: var(--surface);
+  display: flex; flex-direction: column; gap: 4px; align-items: center;
+}
+.auth-feature .ico { font-size: 19px; line-height: 1; }
+.auth-feature .t { font-size: 11.5px; font-weight: 800; color: var(--ink); }
+.auth-feature .d { font-size: 10.5px; color: var(--muted); line-height: 1.4; }
+.auth-foot { font-size: 11.5px; color: var(--muted); text-align: center; }
+
+@media (max-width: 520px) {
+  .auth-features { grid-template-columns: 1fr; }
+  .auth-feature { flex-direction: row; text-align: left; justify-content: flex-start; gap: 10px; }
+}

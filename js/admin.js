@@ -1,0 +1,1906 @@
+/* ==========================================================================
+   Quiz — js/admin.js
+   콘솔: 퀴즈 관리(빌더/미리보기/공유/내보내기) · 권한 관리 · 회원가입 승인 ·
+         IP 접근 제어 · 접속/운영 로그 · 템플릿 목록
+   원칙: 모든 삭제는 soft delete (deleted:true + deletedAt + deletedBy).
+         remove() / null 쓰기는 어디에도 없다.
+   ========================================================================== */
+(function () {
+  'use strict';
+  const Q = window.Quiz;
+  const OV = window.QuizOverlay;
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  const TPL_BASE = '../templates/';
+
+  const S = {
+    user: null, role: 'user', profile: null, perms: null, permissionsRaw: null, isAdmin: false,
+    tab: 'quizzes', manifest: null, templates: {}, ready: false,
+    quizScope: 'mine', quizAll: [], usersMap: {}, rolesMap: {},
+    permDirty: false, logSub: 'access', logFilter: { event: '', ip: '', quizId: '', includeDeleted: false },
+  };
+  let E = null; // 편집기 상태
+  let profileWatcherAttached = false;
+  let permWatchAttached = false;
+  let logRef = null, logHandler = null;
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     상태 화면 / 초기화
+     ═══════════════════════════════════════════════════════════════════════ */
+  function hideAllStates() {
+    ['stateLoading', 'stateGuest', 'stateDenied', 'stateNoPerms', 'console'].forEach((id) => { const n = document.getElementById(id); if (n) n.hidden = true; });
+  }
+  function showState(which) {
+    hideAllStates();
+    const id = which === 'guest' ? 'stateGuest' : which === 'denied' ? 'stateDenied' : which === 'noperms' ? 'stateNoPerms' : which === 'console' ? 'console' : 'stateLoading';
+    const node = document.getElementById(id);
+    if (node) node.hidden = false;
+    window.scrollTo(0, 0);
+  }
+  function showDenied(profile, user) {
+    const isDeleted = profile && profile.deleted === true;
+    const rejected = profile && profile.status === 'rejected';
+    $('#deniedEmoji').textContent = isDeleted ? '🚫' : rejected ? '❌' : '⏳';
+    $('#deniedTitle').textContent = isDeleted ? '비활성화된 계정이에요' : rejected ? '가입이 거부되었어요' : '승인 대기 중이에요';
+    $('#deniedDesc').textContent = isDeleted ? '관리자가 이 계정을 휴지통으로 보냈어요. 복구를 요청하세요.'
+      : rejected ? '가입 승인이 거부됐어요. 관리자에게 다시 승인을 요청하세요.'
+      : '관리자(또는 승인 권한을 받은 부관리자)가 승인하면 자동으로 콘솔이 열려요.';
+    $('#deniedEmail').textContent = (user && user.email) || '';
+    $('#deniedUid').textContent = (user && user.uid) || '';
+    showState('denied');
+  }
+
+  function siteBase() { return new URL('../', location.href).href; }
+  function playLink(quizId) { return siteBase() + 'play/?q=' + encodeURIComponent(quizId); }
+
+  async function autoApproveAdmin(user, profile) {
+    try {
+      const ts = Q.serverTs();
+      const email = user.email || '';
+      const rec = {
+        email, name: (profile && profile.name) || email.split('@')[0].slice(0, 60),
+        status: 'approved', createdAt: (profile && typeof profile.createdAt === 'number') ? profile.createdAt : ts,
+        updatedAt: ts, deleted: false,
+      };
+      await Q.fb.db.ref('users/' + user.uid).set(rec);
+      try {
+        const sp = (await Q.fb.db.ref('signupPending/' + user.uid).once('value')).val();
+        if (sp && sp.status !== 'approved') {
+          await Q.fb.db.ref('signupPending/' + user.uid).set({
+            email: sp.email || email, name: sp.name || rec.name, status: 'approved',
+            createdAt: sp.createdAt || rec.createdAt, updatedAt: ts, deleted: sp.deleted === true,
+          });
+        }
+      } catch (_) {}
+      return rec;
+    } catch (e) { console.warn('관리자 자동 승인 실패', e); return profile; }
+  }
+
+  async function loadContext(user) {
+    try {
+      const [profSnap, roleSnap, permSnap] = await Promise.all([
+        Q.fb.db.ref('users/' + user.uid).once('value'),
+        Q.fb.db.ref('roles/' + user.uid).once('value'),
+        Q.fb.db.ref('permissions').once('value'),
+      ]);
+      let profile = profSnap.val();
+      const role = Q.roleOf(roleSnap.val());
+      const permissions = permSnap.val() || Q.emptyMatrix(false);
+      if (role === 'admin' && (!profile || profile.status !== 'approved' || profile.deleted === true)) {
+        profile = await autoApproveAdmin(user, profile);
+      }
+      S.user = user; S.role = role; S.profile = profile; S.permissionsRaw = permissions;
+      S.isAdmin = role === 'admin';
+      S.perms = Q.computePerms(role, profile, permissions);
+
+      if (!profile || profile.status !== 'approved' || profile.deleted === true) { showDenied(profile, user); return; }
+      if (!Q.hasAnyAdminAccess(S.perms)) {
+        $('#nopermEmail').textContent = user.email || '';
+        $('#nopermUid').textContent = user.uid || '';
+        showState('noperms'); return;
+      }
+      S.ready = true;
+      showConsole();
+      attachWatchers(user);
+    } catch (e) {
+      console.error('[Quiz] 콘솔 초기화 실패', e);
+      showState('guest');
+    }
+  }
+
+  function attachWatchers(user) {
+    if (!profileWatcherAttached) {
+      profileWatcherAttached = true;
+      Q.fb.db.ref('users/' + user.uid).on('value', (snap) => {
+        const p = snap.val();
+        if (!p) return;
+        S.profile = p;
+        S.perms = Q.computePerms(S.role, p, S.permissionsRaw);
+        if (p.status !== 'approved' || p.deleted === true) { S.ready = false; showDenied(p, S.user); return; }
+        if (!Q.hasAnyAdminAccess(S.perms)) { showState('noperms'); return; }
+        applyTabVisibility();
+      });
+    }
+    if (!permWatchAttached) {
+      permWatchAttached = true;
+      Q.fb.db.ref('permissions').on('value', (snap) => {
+        S.permissionsRaw = snap.val() || Q.emptyMatrix(false);
+        if (!S.user) return;
+        S.perms = Q.computePerms(S.role, S.profile, S.permissionsRaw);
+        applyTabVisibility();
+        if (S.isAdmin && S.tab === 'permissions' && !S.permDirty) renderPermissions();
+      });
+    }
+  }
+
+  function tabAccess() {
+    const p = S.perms || {};
+    return {
+      quizzes: S.isAdmin || ['viewQuizzes', 'createQuiz', 'editOwnQuiz', 'deleteOwnQuiz', 'editAnyQuiz', 'deleteAnyQuiz'].some((k) => p[k] === true),
+      permissions: S.isAdmin,
+      users: S.isAdmin || p.approveUsers === true,
+      ip: S.isAdmin || p.manageIpRules === true,
+      logs: S.isAdmin || p.viewLogs === true,
+      templates: true,
+    };
+  }
+  function applyTabVisibility() {
+    const access = tabAccess();
+    $$('#adminTabs .tab').forEach((b) => { b.hidden = !access[b.dataset.tab]; });
+    if (!access[S.tab]) {
+      const first = Object.keys(access).find((k) => access[k]);
+      if (first) switchTab(first);
+    }
+  }
+  function showConsole() {
+    showState('console');
+    $('#userWho').textContent = (S.user && S.user.email) || '';
+    $('#userAvatar').textContent = ((S.user && S.user.email) || 'U').charAt(0).toUpperCase();
+    $('#userAvatar').className = 'avatar role-' + S.role;
+    $('#userRoleBadge').textContent = Q.ROLE_LABEL[S.role] || '사용자';
+    $('#userRoleBadge').className = 'badge ' + (S.isAdmin ? 'accent' : (S.role === 'subadmin' ? 'accent' : ''));
+    applyTabVisibility();
+    const access = tabAccess();
+    const startTab = access[S.tab] ? S.tab : (Object.keys(access).find((k) => access[k]) || 'quizzes');
+    switchTab(startTab);
+  }
+
+  function switchTab(name) {
+    const access = tabAccess();
+    if (!access[name]) return;
+    S.tab = name;
+    $$('#adminTabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
+    $$('.tab-panel').forEach((p) => { p.hidden = p.id !== 'tab-' + name; });
+    if (name === 'quizzes') { $('#quizEditorView').hidden = true; $('#quizListView').hidden = false; renderQuizList(); }
+    else if (name === 'permissions') renderPermissions();
+    else if (name === 'users') renderUsers();
+    else if (name === 'ip') renderIp();
+    else if (name === 'logs') renderLogs();
+    else if (name === 'templates') renderTemplates();
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     템플릿 매니페스트
+     ═══════════════════════════════════════════════════════════════════════ */
+  async function ensureManifest() {
+    if (S.manifest) return S.manifest;
+    const res = await fetch(TPL_BASE + 'manifest.json', { cache: 'no-store' });
+    if (!res.ok) throw new Error('templates/manifest.json 을 불러오지 못했어요');
+    S.manifest = await res.json();
+    return S.manifest;
+  }
+  async function loadTemplate(id) {
+    if (S.templates[id]) return S.templates[id];
+    await ensureManifest();
+    const entry = (S.manifest.templates || []).find((t) => t.id === id);
+    if (!entry) throw new Error('알 수 없는 템플릿: ' + id);
+    const res = await fetch(TPL_BASE + entry.manifest, { cache: 'no-store' });
+    if (!res.ok) throw new Error('템플릿 매니페스트를 불러오지 못했어요: ' + entry.manifest);
+    const tpl = await res.json();
+    tpl._entry = entry;
+    S.templates[id] = tpl;
+    return tpl;
+  }
+  function templateName(id) {
+    const t = S.manifest && (S.manifest.templates || []).find((x) => x.id === id);
+    return t ? t.name : id;
+  }
+  function templateThumb(id) {
+    const t = S.manifest && (S.manifest.templates || []).find((x) => x.id === id);
+    return t ? TPL_BASE + t.thumbnail : '';
+  }
+  function templateDefaultFont(id) {
+    const t = S.manifest && (S.manifest.templates || []).find((x) => x.id === id);
+    return (t && t.defaultFont) || 'galmuri-bold';
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     퀴즈 목록
+     ═══════════════════════════════════════════════════════════════════════ */
+  function isOwn(q) { return q && q.ownerUid === S.user.uid; }
+  function canCreateQuiz() { return S.isAdmin || S.perms.createQuiz === true; }
+  function canEditQuiz(q) {
+    if (S.isAdmin) return true;
+    if (!q || q.deleted === true) return false;
+    return S.perms.editAnyQuiz === true || (isOwn(q) && S.perms.editOwnQuiz === true);
+  }
+  function canDeleteQuiz(q) {
+    if (S.isAdmin) return true;
+    return S.perms.deleteAnyQuiz === true || (isOwn(q) && S.perms.deleteOwnQuiz === true);
+  }
+
+  async function fetchQuizzes() {
+    let list = [];
+    const canReadAll = S.isAdmin || S.perms.editAnyQuiz === true || S.perms.deleteAnyQuiz === true;
+    if (canReadAll) {
+      const snap = await Q.fb.db.ref('quizzes').once('value');
+      const val = snap.val() || {};
+      list = Object.entries(val).map(([id, q]) => Object.assign({ id }, q));
+    } else {
+      const idx = (await Q.fb.db.ref('userQuizzes/' + S.user.uid).once('value')).val() || {};
+      const ids = Object.keys(idx);
+      list = (await Promise.all(ids.map(async (id) => {
+        try {
+          const v = (await Q.fb.db.ref('quizzes/' + id).once('value')).val();
+          return v ? Object.assign({ id }, v) : null;
+        } catch (_) { return null; }
+      }))).filter(Boolean);
+    }
+    if (S.isAdmin) {
+      try {
+        const us = (await Q.fb.db.ref('users').once('value')).val() || {};
+        S.usersMap = us;
+      } catch (_) {}
+    }
+    S.quizAll = list;
+    S.hasAllRead = canReadAll;
+    if (!S.isAdmin && canReadAll && S.quizScope === 'mine') { /* default mine */ }
+    if (S.isAdmin) S.quizScope = 'all';
+  }
+
+  function ownerLabel(q) {
+    if (isOwn(q)) return '나';
+    const u = S.usersMap[q.ownerUid];
+    if (u && u.email) return u.email;
+    return 'UID ' + String(q.ownerUid || '').slice(0, 8) + '…';
+  }
+
+  async function renderQuizList() {
+    const view = $('#quizListView');
+    if (!view) return;
+    try { await ensureManifest(); } catch (_) {}
+    try { await fetchQuizzes(); } catch (e) {
+      S.quizAll = [];
+      Q.toast('퀴즈 목록을 불러오지 못했어요: ' + (e.message || ''), 'err');
+    }
+    const uid = S.user.uid;
+    const scopeSwitch = $('#quizScopeSwitch');
+    const showScope = !S.isAdmin && S.hasAllRead;
+    scopeSwitch.hidden = !showScope;
+    $$('.seg-btn', scopeSwitch).forEach((b) => b.classList.toggle('active', b.dataset.scope === S.quizScope));
+    $('#newQuizBtn').hidden = !canCreateQuiz();
+    $('#quizListTitle').textContent = S.isAdmin ? '퀴즈 관리 (전체)' : '퀴즈 관리';
+    $('#quizListSub').textContent = S.isAdmin
+      ? '모든 퀴즈를 편집·게시·휴지통 이동·복구할 수 있어요. 삭제는 모두 soft delete 로 보관돼요.'
+      : (S.perms.editAnyQuiz || S.perms.deleteAnyQuiz
+        ? '내 퀴즈와 (권한으로 허용된) 전체 퀴즈를 관리할 수 있어요. 삭제는 모두 soft delete 로 보관돼요.'
+        : '내 퀴즈를 관리할 수 있어요. 삭제는 모두 soft delete(휴지통)로 보관돼요.');
+
+    let list = S.quizAll.slice();
+    if (S.quizScope === 'mine' || !S.isAdmin) {
+      if (!S.hasAllRead || S.quizScope === 'mine') list = list.filter((q) => q.ownerUid === uid);
+    }
+    list = list.filter((q) => q.deleted !== true || canDeleteQuiz(q) || S.isAdmin);
+    list.sort((a, b) => {
+      if ((a.deleted === true) !== (b.deleted === true)) return a.deleted === true ? 1 : -1;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
+
+    const host = $('#quizList');
+    $('#quizEmpty').hidden = list.length > 0;
+    host.innerHTML = list.map((q) => {
+      const deleted = q.deleted === true;
+      const edit = canEditQuiz(q) || (deleted && S.isAdmin);
+      const del = !deleted && canDeleteQuiz(q);
+      const restore = deleted && canDeleteQuiz(q);
+      const dup = canCreateQuiz() && !deleted && (S.isAdmin || isOwn(q) || S.perms.editAnyQuiz === true);
+      const share = q.published === true && !deleted;
+      const thumb = templateThumb(q.templateId);
+      const badges = [];
+      badges.push('<span class="badge accent">' + Q.esc(templateName(q.templateId)) + '</span>');
+      badges.push(q.published === true ? '<span class="badge ok">게시됨</span>' : '<span class="badge">임시 저장</span>');
+      if (q.hasPassword === true) badges.push('<span class="badge warn">🔒 비밀번호</span>');
+      if (deleted) badges.push('<span class="badge danger">🗑️ 휴지통 (soft delete)</span>');
+      if (S.isAdmin && !isOwn(q)) badges.push('<span class="badge">소유자 · ' + Q.esc(ownerLabel(q)) + '</span>');
+      const font = Q.fontPreset(q.fontFamily);
+      return '<article class="quiz-card card' + (deleted ? ' deleted' : '') + '" data-quiz-id="' + Q.esc(q.id) + '">' +
+        (thumb ? '<img class="quiz-thumb" src="' + Q.esc(thumb) + '" alt="' + Q.esc(templateName(q.templateId)) + ' 배경" loading="lazy" />' : '') +
+        '<div class="quiz-card-top"><h3>' + Q.esc(q.title || '(제목 없음)') + '</h3></div>' +
+        '<div class="badges">' + badges.join('') + '</div>' +
+        '<div class="meta"><span>🖌 ' + Q.esc(font.name.split(' (')[0]) + '</span><span>📄 슬라이드 ' + (Number(q.slideCount) || 0) + '장</span><span>🕒 ' + Q.fmtTs(q.updatedAt) + '</span></div>' +
+        '<div class="actions">' +
+        (edit ? '<button class="btn btn-sm' + (deleted ? '' : ' btn-primary') + '" data-act="edit" type="button">' + (deleted ? '보기' : '편집') + '</button>' : '') +
+        (dup ? '<button class="btn btn-sm" data-act="duplicate" type="button">복제</button>' : '') +
+        (del ? '<button class="btn btn-sm btn-danger" data-act="delete" type="button">휴지통으로</button>' : '') +
+        (restore ? '<button class="btn btn-sm btn-ok" data-act="restore" type="button">복구</button>' : '') +
+        (share ? '<button class="btn btn-sm" data-act="share" type="button">🔗 링크</button><button class="btn btn-sm" data-act="qr" type="button">📱 QR</button>' : '') +
+        '</div></article>';
+    }).join('');
+  }
+
+  function findQuiz(id) { return S.quizAll.find((q) => q.id === id); }
+
+  async function softDeleteQuiz(q) {
+    if (!confirm('「' + (q.title || '') + '」 퀴즈를 휴지통으로 보낼까요?\n\nsoft delete 라서 삭제 표시만 남고, 관리자는 언제든 복구할 수 있어요.')) return;
+    try {
+      const ts = Q.serverTs();
+      const rec = metaForWrite(Object.assign({}, q, { deleted: true, deletedAt: ts, deletedBy: S.user.uid }), ts);
+      await Q.fb.db.ref('quizzes/' + q.id).set(rec);
+      await Q.logAudit('quiz.delete', { actorRole: S.role, quizId: q.id, detail: (q.title || '').slice(0, 120) });
+      Q.toast('휴지통으로 이동했어요 (soft delete · 복구 가능)');
+      await renderQuizList();
+    } catch (e) { toastErr('휴지통 이동 실패', e); }
+  }
+  async function restoreQuiz(q) {
+    if (!confirm('「' + (q.title || '') + '」 퀴즈를 복구할까요?')) return;
+    try {
+      const ts = Q.serverTs();
+      const rec = metaForWrite(Object.assign({}, q, { deleted: false }), ts);
+      await Q.fb.db.ref('quizzes/' + q.id).set(rec);
+      await Q.logAudit('quiz.restore', { actorRole: S.role, quizId: q.id, detail: (q.title || '').slice(0, 120) });
+      Q.toast('복구했어요');
+      await renderQuizList();
+    } catch (e) { toastErr('복구 실패', e); }
+  }
+  async function togglePublishFromList(q) {
+    try {
+      const ts = Q.serverTs();
+      const target = !(q.published === true);
+      const rec = metaForWrite(Object.assign({}, q, { published: target }), ts);
+      await Q.fb.db.ref('quizzes/' + q.id).set(rec);
+      await Q.logAudit(target ? 'quiz.publish' : 'quiz.unpublish', { actorRole: S.role, quizId: q.id, detail: (q.title || '').slice(0, 120) });
+      Q.toast(target ? '게시했어요' : '게시를 내렸어요');
+      await renderQuizList();
+    } catch (e) { toastErr('게시 상태 변경 실패', e); }
+  }
+  async function copyShareLink(q) {
+    const link = playLink(q.id);
+    try { await navigator.clipboard.writeText(link); Q.toast('공유 링크를 복사했어요'); }
+    catch (_) { window.prompt('공유 링크를 복사하세요:', link); }
+  }
+  function showQrModal(q) {
+    const link = playLink(q.id);
+    const svg = Q.qrSvg(link);
+    Q.openModal(
+      '<div class="modal-head"><h2>📱 송출 QR 코드</h2><button class="btn btn-sm btn-ghost" data-close-modal type="button">닫기</button></div>' +
+      '<p class="small muted">「' + Q.esc(q.title || '') + '」 — 휴대폰 카메라로 스캔하면 바로 열려요.</p>' +
+      '<div style="width:min(300px,80vw);margin:6px auto;background:#fff;padding:10px;border-radius:16px;">' + (svg || '<p class="small">QR 라이브러리를 불러오지 못했어요.</p>') + '</div>' +
+      '<div class="small mono wrap-text" style="text-align:center;">' + Q.esc(link) + '</div>' +
+      '<div class="modal-foot"><a class="btn btn-sm" href="' + Q.esc(link) + '" target="_blank" rel="noopener">새 탭에서 열기</a><button class="btn btn-sm btn-primary" id="qrCopyBtn" type="button">링크 복사</button></div>'
+    );
+    const btn = document.getElementById('qrCopyBtn');
+    if (btn) btn.addEventListener('click', async () => { try { await navigator.clipboard.writeText(link); Q.toast('복사했어요'); } catch (_) { window.prompt('복사하세요:', link); } });
+  }
+
+  async function duplicateQuiz(q) {
+    if (!canCreateQuiz()) { Q.toast('퀴즈 만들기 권한이 없어요', 'err'); return; }
+    try {
+      // 내용 읽기: 비밀번호 퀴즈는 관리자만(부모 읽기), 아니면 비밀번호를 알아야 함
+      let content = null;
+      if (!q.hasPassword) {
+        content = (await Q.fb.db.ref('quizContent/' + q.id + '/public').once('value')).val();
+      } else if (S.isAdmin) {
+        const all = (await Q.fb.db.ref('quizContent/' + q.id).once('value')).val() || {};
+        const key = Object.keys(all).find((k) => /^[a-f0-9]{64}$/.test(k));
+        content = key ? all[key] : null;
+      } else { Q.toast('비밀번호가 걸린 퀴즈는 복제할 수 없어요', 'err'); return; }
+      const srcSlides = content && content.slides ? Object.values(content.slides) : [];
+      const active = srcSlides.filter((s) => s && s.deleted !== true).sort((a, b) => (a.order || 0) - (b.order || 0));
+      const newId = makeId();
+      const ts = Q.serverTs();
+      const slidesObj = {};
+      active.forEach((s, i) => {
+        slidesObj[String(i)] = {
+          kind: s.kind, order: i, category: s.category || '', prompt: s.prompt || '', answer: s.answer || '',
+          hint: s.hint || '', source: s.source || '', body: s.body || '', deleted: false,
+        };
+      });
+      if (!Object.keys(slidesObj).length) {
+        slidesObj['0'] = { kind: 'cover', order: 0, category: '', prompt: '', answer: '', hint: '', source: '', body: '', deleted: false };
+      }
+      const meta = metaForWrite({
+        title: ((q.title || '제목 없음') + ' (복사)').slice(0, 80), subtitle: q.subtitle || '', brand: q.brand || '',
+        templateId: q.templateId, fontFamily: q.fontFamily || 'galmuri-bold', ownerUid: S.user.uid,
+        published: false, hasPassword: false, passwordSalt: '', passwordUpdatedAt: 0,
+        ipMode: (S.isAdmin || S.perms.manageIpRules) ? (q.ipMode || 'global') : 'global',
+        slideCount: active.length, settings: q.settings || { timerSeconds: 0, revealMode: 'toggle', showProgress: true, randomize: false },
+        createdAt: ts, deleted: false,
+      }, ts);
+      await Q.fb.db.ref('quizzes/' + newId).set(meta);
+      await Q.fb.db.ref('userQuizzes/' + S.user.uid + '/' + newId).set(true);
+      await Q.fb.db.ref('quizContent/' + newId + '/public').set({ slides: slidesObj, updatedAt: ts, updatedBy: S.user.uid });
+      await Q.logAudit('quiz.create', { actorRole: S.role, quizId: newId, detail: '복제: ' + (q.title || '') });
+      Q.toast('복제했어요 (임시 저장 상태)');
+      await renderQuizList();
+    } catch (e) { toastErr('복제 실패', e); }
+  }
+
+  function toastErr(prefix, e) {
+    console.error(prefix, e);
+    const msg = (e && (e.message || e.code)) ? String(e.message || e.code).slice(0, 120) : '';
+    Q.toast(prefix + (msg ? ' · ' + msg : ''), 'err');
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     편집기
+     ═══════════════════════════════════════════════════════════════════════ */
+  function makeId() {
+    const rnd = Math.floor(Math.random() * 46656).toString(36).padStart(3, '0');
+    return 'q' + Date.now().toString(36) + rnd;
+  }
+  const clampInt = (v, lo, hi) => { let n = Math.round(Number(v) || 0); if (n < lo) n = lo; if (n > hi) n = hi; return n; };
+
+  function metaForWrite(q, ts) {
+    const st = q.settings || {};
+    const rec = {
+      title: String(q.title || '').trim().slice(0, 80),
+      subtitle: String(q.subtitle || '').slice(0, 120),
+      brand: String(q.brand || '').slice(0, 40),
+      templateId: String(q.templateId || 'relay-quiz'),
+      fontFamily: String(q.fontFamily || 'galmuri-bold'),
+      ownerUid: String(q.ownerUid || S.user.uid),
+      published: q.published === true,
+      hasPassword: q.hasPassword === true,
+      passwordSalt: q.hasPassword === true ? String(q.passwordSalt || '') : '',
+      passwordUpdatedAt: q.hasPassword === true ? (Number(q.passwordUpdatedAt) || Number(ts) || 1) : 0,
+      ipMode: ['global', 'allow', 'block'].indexOf(q.ipMode) >= 0 ? q.ipMode : 'global',
+      slideCount: clampInt(q.slideCount, 0, 500),
+      settings: {
+        timerSeconds: clampInt(st.timerSeconds, 0, 3600),
+        revealMode: st.revealMode === 'none' ? 'none' : 'toggle',
+        showProgress: st.showProgress !== false,
+        randomize: st.randomize === true,
+      },
+      createdAt: q.createdAt || ts,
+      updatedAt: ts,
+      deleted: q.deleted === true,
+    };
+    if (q.deleted === true) { rec.deletedAt = q.deletedAt || ts; rec.deletedBy = q.deletedBy || S.user.uid; }
+    else if (q.deletedAt && q.deletedBy) { rec.deletedAt = q.deletedAt; rec.deletedBy = q.deletedBy; }
+    return rec;
+  }
+
+  function blankSlideObj(over) {
+    return Object.assign({ kind: 'prompt', order: 0, category: '', prompt: '', answer: '', hint: '', source: '', body: '', deleted: false }, over || {});
+  }
+
+  function newEditor(templateId, presetKey) {
+    const tplId = templateId || 'relay-quiz';
+    const preset = (presetKey && window.QuizPresets && window.QuizPresets[presetKey]) ? window.QuizPresets[presetKey]() : null;
+    const base = preset ? preset : {
+      templateId: tplId, fontFamily: templateDefaultFont(tplId), title: '', subtitle: '', brand: '',
+      settings: { timerSeconds: 0, revealMode: tplId === 'charades' ? 'none' : 'toggle', showProgress: true, randomize: false, ipMode: 'global' },
+      slides: [blankSlideObj({ kind: 'cover', order: 0 }), blankSlideObj({ kind: 'prompt', order: 1, prompt: '첫 번째 문제를 적어 보세요', answer: '' }), blankSlideObj({ kind: 'end', order: 2 })],
+    };
+    const meta = {
+      title: base.title || '', subtitle: base.subtitle || '', brand: base.brand || '',
+      templateId: base.templateId || tplId, fontFamily: base.fontFamily || templateDefaultFont(tplId),
+      ownerUid: S.user.uid, published: false, hasPassword: false, passwordSalt: '', passwordUpdatedAt: 0,
+      ipMode: base.settings && base.settings.ipMode ? base.settings.ipMode : 'global',
+      slideCount: base.slides.length,
+      settings: Object.assign({ timerSeconds: 0, revealMode: 'toggle', showProgress: true, randomize: false }, base.settings || {}),
+      createdAt: null, updatedAt: null, deleted: false,
+    };
+    const allSlides = base.slides.map((s, i) => Object.assign(blankSlideObj(s), { id: String(i), order: i, _persisted: false, _local: true }));
+    return {
+      isNew: true, id: makeId(), meta, allSlides,
+      contentKey: 'public', previousContentKey: null, previousHasPassword: false,
+      previewIdx: 0, reveal: false, template: null, dirty: true,
+    };
+  }
+
+  function slideFromDb(id, s) {
+    const base = blankSlideObj({
+      kind: s.kind || 'prompt', order: Number(s.order) || 0, category: s.category || '', prompt: s.prompt || '',
+      answer: s.answer || '', hint: s.hint || '', source: s.source || '', body: s.body || '',
+      deleted: s.deleted === true, id: String(id),
+    });
+    if (base.deleted) { base.deletedAt = s.deletedAt; base.deletedBy = s.deletedBy; }
+    base._persisted = true; base._local = false; base._persistedDeleted = base.deleted === true;
+    return base;
+  }
+
+  async function editExisting(quiz) {
+    let content = null;
+    let contentKey = 'public';
+    let tpl;
+    try { tpl = await loadTemplate(quiz.templateId); } catch (e) { toastErr('템플릿 로드 실패', e); return; }
+    try {
+      if (quiz.hasPassword !== true) {
+        contentKey = 'public';
+        content = (await Q.fb.db.ref('quizContent/' + quiz.id + '/public').once('value')).val();
+      } else if (S.isAdmin) {
+        const all = (await Q.fb.db.ref('quizContent/' + quiz.id).once('value')).val() || {};
+        contentKey = Object.keys(all).find((k) => /^[a-f0-9]{64}$/.test(k)) || '';
+        content = contentKey ? all[contentKey] : null;
+      } else {
+        // 비밀번호를 알아야 내용을 읽을 수 있음 (해시 경로)
+        const pw = await askPassword('비밀번호 보호된 퀴즈예요', '이 퀴즈의 내용을 불러오려면 기존 비밀번호를 입력해 주세요.');
+        if (pw === null) return;
+        const h = await Q.contentKey(quiz.passwordSalt, pw);
+        const snap = await Q.fb.db.ref('quizContent/' + quiz.id + '/' + h).once('value');
+        if (!snap.exists()) { Q.toast('비밀번호가 맞지 않아요', 'err'); return; }
+        contentKey = h;
+        content = snap.val();
+      }
+    } catch (e) {
+      toastErr('내용을 불러오지 못했어요', e);
+      return;
+    }
+    const allSlides = [];
+    if (content && content.slides) {
+      Object.entries(content.slides).forEach(([sid, s]) => { if (s && typeof s === 'object') allSlides.push(slideFromDb(sid, s)); });
+    }
+    allSlides.sort((a, b) => (a.order - b.order) || (Number(a.id) - Number(b.id)));
+    E = {
+      isNew: false, id: quiz.id, meta: JSON.parse(JSON.stringify(quiz)),
+      original: JSON.parse(JSON.stringify(quiz)),
+      allSlides, contentKey: contentKey || 'public',
+      previousContentKey: contentKey || 'public', previousHasPassword: quiz.hasPassword === true,
+      previewIdx: 0, reveal: false, template: tpl, dirty: false,
+    };
+    showEditor();
+  }
+
+  function askPassword(title, desc) {
+    return new Promise((resolve) => {
+      const m = Q.openModal(
+        '<div class="modal-head"><h2>🔒 ' + Q.esc(title) + '</h2></div>' +
+        '<p class="small muted">' + Q.esc(desc) + '</p>' +
+        '<label class="field"><span>비밀번호</span><input type="password" id="askPwInput" autocomplete="off" /></label>' +
+        '<div class="modal-foot"><button class="btn btn-sm btn-ghost" id="askPwCancel" type="button">취소</button><button class="btn btn-sm btn-primary" id="askPwOk" type="button">확인</button></div>',
+        { dismissible: false }
+      );
+      let done = false;
+      const finish = (v) => { if (done) return; done = true; Q.closeModal(); resolve(v); };
+      $('#askPwCancel', m).addEventListener('click', () => finish(null));
+      $('#askPwOk', m).addEventListener('click', () => finish($('#askPwInput', m).value));
+      $('#askPwInput', m).addEventListener('keydown', (e) => { if (e.key === 'Enter') finish($('#askPwInput', m).value); });
+      setTimeout(() => { const i = $('#askPwInput', m); if (i) i.focus(); }, 30);
+    });
+  }
+
+  function activeSlides() {
+    if (!E) return [];
+    return E.allSlides.filter((s) => s.deleted !== true).sort((a, b) => (a.order - b.order) || (Number(a.id) - Number(b.id)));
+  }
+  function deletedSlidesCount() { return E ? E.allSlides.filter((s) => s.deleted === true).length : 0; }
+  function promptStats() {
+    const act = activeSlides();
+    const total = act.filter((s) => s.kind === 'prompt').length;
+    return { act, total };
+  }
+  function ctxForSlide(slide, activeIndex) {
+    const { act, total } = promptStats();
+    let ord = 0, idx = 0, seen = 0;
+    for (let i = 0; i < act.length; i++) {
+      if (act[i].kind === 'prompt') { if (i <= activeIndex) { idx = seen + 1; ord = seen; } seen++; }
+    }
+    return {
+      data: { title: E.meta.title, subtitle: E.meta.subtitle, brand: E.meta.brand, fontFamily: E.meta.fontFamily },
+      slide: Object.assign({}, slide, { _ordinal: ord }),
+      index: idx, total: total, page: activeIndex + 1,
+      reveal: E.reveal && slide.kind === 'prompt',
+      fontPreset: Q.fontPreset(E.meta.fontFamily),
+      _ordinal: ord, _idx: idx, _total: total,
+    };
+  }
+
+  function showEditor() {
+    $('#quizListView').hidden = true;
+    $('#quizEditorView').hidden = false;
+    const pwAllowed = S.isAdmin || S.perms.setQuizPassword === true;
+    const ipAllowed = S.isAdmin || S.perms.manageIpRules === true;
+    // 폼 채우기
+    $('#edTitle').value = E.meta.title || '';
+    $('#edSubtitle').value = E.meta.subtitle || '';
+    $('#edBrand').value = E.meta.brand || '';
+    const tplSel = $('#edTemplate');
+    tplSel.innerHTML = ((S.manifest && S.manifest.templates) || []).map((t) => '<option value="' + Q.esc(t.id) + '">' + Q.esc(t.name) + '</option>').join('');
+    tplSel.value = E.meta.templateId;
+    const fontSel = $('#edFont');
+    fontSel.innerHTML = Q.FONT_PRESETS.map((f) => '<option value="' + Q.esc(f.id) + '">' + Q.esc(f.name) + '</option>').join('');
+    fontSel.value = E.meta.fontFamily;
+    $('#edTimer').value = clampInt(E.meta.settings.timerSeconds, 0, 3600);
+    $('#edRevealMode').value = E.meta.settings.revealMode === 'none' ? 'none' : 'toggle';
+    $('#edShowProgress').checked = E.meta.settings.showProgress !== false;
+    $('#edRandomize').checked = E.meta.settings.randomize === true;
+    const ipSel = $('#edIpMode');
+    ipSel.value = ['global', 'allow', 'block'].indexOf(E.meta.ipMode) >= 0 ? E.meta.ipMode : 'global';
+    ipSel.disabled = !ipAllowed;
+    $('#edIpModeHint').textContent = ipAllowed ? '퀴즈별 IP 목록은 [IP 접근 제어] 탭에서 관리해요.' : 'IP 규칙 변경에는 [manageIpRules] 권한이 필요해요 (현재 읽기 전용).';
+    // 비밀번호
+    $('#edPwEnabled').checked = E.meta.hasPassword === true;
+    $('#edPwEnabled').disabled = !pwAllowed;
+    $('#edPwInput').value = '';
+    $('#edPwNotice').hidden = pwAllowed;
+    $('#edPwBadge').textContent = E.meta.hasPassword === true ? '켜짐 · 해시 경로 저장' : '꺼짐';
+    $('#edPwBadge').className = 'badge ' + (E.meta.hasPassword === true ? 'ok' : '');
+    $('#edPwInputLabel').textContent = E.meta.hasPassword === true ? '비밀번호 변경 (비우면 그대로 유지)' : '새 비밀번호 (4자 이상)';
+    $('#edPwInput').disabled = !pwAllowed || !$('#edPwEnabled').checked;
+    $('#edPwFields').style.opacity = ($('#edPwEnabled').checked && pwAllowed) ? '1' : '.55';
+    // 내보내기 (관리자 전용)
+    $('#edExportAdmin').hidden = !S.isAdmin;
+    $('#edExportLocked').hidden = S.isAdmin;
+    // 상단 버튼
+    $('#editorBackBtn').hidden = false;
+    $('#editorSaveBtn').disabled = false;
+    $('#editorSaveBtn').textContent = E.isNew ? '저장' : '저장';
+    const pubBtn = $('#editorPublishBtn');
+    pubBtn.hidden = !(S.isAdmin || canCreateQuiz() || (E.meta && (S.perms.editOwnQuiz || S.perms.editAnyQuiz)));
+    pubBtn.textContent = E.meta.published === true ? '게시 내리기' : '게시하기';
+    pubBtn.className = 'btn btn-sm ' + (E.meta.published === true ? '' : 'btn-primary');
+    $('#edPresetCard').hidden = !E.isNew;
+    $('#edFontHint').textContent = Q.fontPreset(E.meta.fontFamily).note || '';
+    $('#edSaveNotice').hidden = true;
+    updateShareUi();
+    renderSlideList();
+    renderPreview();
+  }
+
+  function updateShareUi() {
+    const published = E && !E.isNew && E.meta.published === true;
+    const shareBtn = $('#edShareBtn'), qrBtn = $('#edQrBtn'), notice = $('#edShareNotice');
+    if (!shareBtn) return;
+    shareBtn.hidden = !published; qrBtn.hidden = !published;
+    notice.hidden = !published;
+    if (published) {
+      const link = playLink(E.id);
+      notice.innerHTML = '🔗 송출 링크: <a href="' + Q.esc(link) + '" target="_blank" rel="noopener">' + Q.esc(link) + '</a>';
+    }
+  }
+
+  function renderSlideList() {
+    const host = $('#edSlideList');
+    const act = activeSlides();
+    const { total } = promptStats();
+    $('#edSlideCount').textContent = act.length + '장' + (deletedSlidesCount() ? ' · 휴지통 ' + deletedSlidesCount() + '장 보관' : '');
+    let promptNo = 0;
+    host.innerHTML = act.map((s, i) => {
+      let kindBadge = '';
+      let title = '';
+      let sub = '';
+      if (s.kind === 'prompt') { promptNo++; kindBadge = '<span class="badge accent">제시어 ' + promptNo + '</span>'; title = (s.category ? '[' + s.category + '] ' : '') + (s.prompt || '(제시어 없음)'); sub = s.answer ? '정답: ' + s.answer : (s.hint ? '힌트: ' + s.hint : ''); }
+      else if (s.kind === 'info') { kindBadge = '<span class="badge">안내</span>'; title = s.prompt || '(제목 없음)'; sub = (s.body || '').split('\n')[0] || ''; }
+      else if (s.kind === 'rules') { kindBadge = '<span class="badge">규칙</span>'; title = s.prompt || '게임 규칙'; sub = (s.body || '').split('\n')[0] || ''; }
+      else if (s.kind === 'cover') { kindBadge = '<span class="badge ok">표지</span>'; title = '표지 — ' + (E.meta.title || '(제목 없음)'); sub = E.meta.subtitle || ''; }
+      else if (s.kind === 'end') { kindBadge = '<span class="badge ok">엔딩</span>'; title = s.prompt ? '엔딩 — ' + s.prompt.replace(/\n/g, ' ') : '엔딩'; sub = E.meta.title || ''; }
+      return '<div class="slide-row' + (i === E.previewIdx ? ' selected' : '') + '" data-sid="' + Q.esc(s.id) + '">' +
+        '<span class="idx">' + (i + 1) + '</span>' +
+        '<button class="grip" data-act="select" type="button">' + kindBadge +
+        '<span class="info"><span class="t">' + Q.esc(title) + '</span>' + (sub ? '<span class="s">' + Q.esc(sub) + '</span>' : '') + '</span></button>' +
+        '<span class="ops">' +
+        '<button class="btn btn-ghost" data-act="up" type="button" title="위로" ' + (i === 0 ? 'disabled' : '') + '>↑</button>' +
+        '<button class="btn btn-ghost" data-act="down" type="button" title="아래로" ' + (i === act.length - 1 ? 'disabled' : '') + '>↓</button>' +
+        '<button class="btn btn-ghost" data-act="edit" type="button" title="수정">✏️</button>' +
+        '<button class="btn btn-ghost" data-act="delete" type="button" title="휴지통으로 (soft delete)">🗑</button>' +
+        '</span></div>';
+    }).join('');
+    $('#edSlideCount').dataset.total = String(total || 0);
+  }
+
+  function selectSlide(idx) {
+    const act = activeSlides();
+    if (!act.length) { E.previewIdx = 0; renderPreview(); return; }
+    E.previewIdx = Math.max(0, Math.min(act.length - 1, idx));
+    E.reveal = false;
+    renderSlideList();
+    renderPreview();
+  }
+
+  function renderPreview() {
+    const stage = $('#previewStage');
+    if (!E || !E.template) { stage.innerHTML = '<div class="stage-empty">템플릿을 불러오는 중…</div>'; return; }
+    const act = activeSlides();
+    $('#edSlideCount').textContent = act.length + '장' + (deletedSlidesCount() ? ' · 휴지통 ' + deletedSlidesCount() + '장 보관' : '');
+    if (!act.length) {
+      stage.innerHTML = '<div class="stage-empty">슬라이드를 추가해 보세요</div>';
+      $('#edPreviewPos').textContent = '0 / 0';
+      $('#edPreviewLayout').textContent = '빈 덱';
+      $('#edRevealBtn').hidden = true;
+      return;
+    }
+    if (E.previewIdx >= act.length) E.previewIdx = act.length - 1;
+    const slide = act[E.previewIdx];
+    const ctx = ctxForSlide(slide, E.previewIdx);
+    const layoutId = OV.render(stage, E.template, TPL_BASE, ctx);
+    $('#edPreviewPos').textContent = (E.previewIdx + 1) + ' / ' + act.length + (slide.kind === 'prompt' && ctx._idx ? ' · 문제 ' + ctx._idx + ' / ' + ctx._total : '');
+    $('#edPreviewLayout').textContent = templateName(E.meta.templateId) + ' · ' + (layoutId || '');
+    const showReveal = slide.kind === 'prompt' && E.meta.settings.revealMode !== 'none' && String(slide.answer || '').trim() !== '';
+    const rb = $('#edRevealBtn');
+    rb.hidden = !showReveal;
+    rb.textContent = E.reveal ? '🙈 정답 숨기기' : '👁 정답 공개';
+    rb.className = 'btn btn-sm ' + (E.reveal ? 'btn-ghost' : '');
+  }
+
+  async function applyTemplateChange(tplId) {
+    try {
+      E.template = await loadTemplate(tplId);
+      E.meta.templateId = tplId;
+      if (E.isNew) {
+        // 새 퀴즈면 템플릿 기본 폰트로 맞춰줌
+        E.meta.fontFamily = templateDefaultFont(tplId);
+        $('#edFont').value = E.meta.fontFamily;
+        $('#edFontHint').textContent = Q.fontPreset(E.meta.fontFamily).note || '';
+        if (tplId === 'charades') { $('#edRevealMode').value = 'none'; E.meta.settings.revealMode = 'none'; }
+        else { $('#edRevealMode').value = 'toggle'; E.meta.settings.revealMode = 'toggle'; }
+      }
+      E.dirty = true;
+      renderPreview();
+    } catch (e) { toastErr('템플릿을 불러오지 못했어요', e); }
+  }
+
+  function bindEditorInputs() {
+    const bindText = (id, key, maxLen) => {
+      $(id).addEventListener('input', (e) => {
+        if (!E) return;
+        E.meta[key] = String(e.target.value || '').slice(0, maxLen);
+        E.dirty = true;
+        renderPreview();
+      });
+    };
+    bindText('#edTitle', 'title', 80);
+    bindText('#edSubtitle', 'subtitle', 120);
+    bindText('#edBrand', 'brand', 40);
+    $('#edTemplate').addEventListener('change', (e) => applyTemplateChange(e.target.value));
+    $('#edFont').addEventListener('change', (e) => {
+      if (!E) return;
+      E.meta.fontFamily = e.target.value;
+      $('#edFontHint').textContent = Q.fontPreset(E.meta.fontFamily).note || '';
+      E.dirty = true; renderPreview();
+    });
+    $('#edTimer').addEventListener('input', (e) => { if (E) { E.meta.settings.timerSeconds = clampInt(e.target.value, 0, 3600); E.dirty = true; } });
+    $('#edRevealMode').addEventListener('change', (e) => { if (E) { E.meta.settings.revealMode = e.target.value === 'none' ? 'none' : 'toggle'; E.dirty = true; renderPreview(); } });
+    $('#edShowProgress').addEventListener('change', (e) => { if (E) { E.meta.settings.showProgress = e.target.checked; E.dirty = true; } });
+    $('#edRandomize').addEventListener('change', (e) => { if (E) { E.meta.settings.randomize = e.target.checked; E.dirty = true; } });
+    $('#edIpMode').addEventListener('change', (e) => { if (E) { E.meta.ipMode = e.target.value; E.dirty = true; } });
+    $('#edPwEnabled').addEventListener('change', (e) => {
+      const on = e.target.checked;
+      $('#edPwInput').disabled = !on || !(S.isAdmin || S.perms.setQuizPassword === true);
+      $('#edPwFields').style.opacity = on ? '1' : '.55';
+      if (on && E && E.meta.hasPassword !== true) {
+        $('#edPwBadge').textContent = '켜짐 (저장 시 적용)';
+        $('#edPwBadge').className = 'badge ok';
+      } else if (E) {
+        $('#edPwBadge').textContent = E.meta.hasPassword === true ? '켜짐 · 해시 경로 저장' : '꺼짐';
+        $('#edPwBadge').className = 'badge ' + (E.meta.hasPassword === true && on ? 'ok' : '');
+      }
+    });
+    $('#edAddSlideBtn').addEventListener('click', () => addSlide($('#edAddKind').value));
+    $('#edSlideList').addEventListener('click', onSlideListClick);
+    $('#editorBackBtn').addEventListener('click', async () => {
+      if (E && E.dirty && !confirm('저장하지 않은 변경사항이 있어요. 목록으로 돌아갈까요?')) return;
+      E = null;
+      $('#quizEditorView').hidden = true;
+      $('#quizListView').hidden = false;
+      await renderQuizList();
+    });
+    $('#edPrevBtn').addEventListener('click', () => selectSlide(E.previewIdx - 1));
+    $('#edNextBtn').addEventListener('click', () => selectSlide(E.previewIdx + 1));
+    $('#edRevealBtn').addEventListener('click', () => { if (!E) return; E.reveal = !E.reveal; renderPreview(); });
+    $('#edShareBtn').addEventListener('click', async () => {
+      if (!E) return;
+      const link = playLink(E.id);
+      try { await navigator.clipboard.writeText(link); Q.toast('공유 링크를 복사했어요'); } catch (_) { window.prompt('복사하세요:', link); }
+    });
+    $('#edQrBtn').addEventListener('click', () => { if (E) showQrModal({ id: E.id, title: E.meta.title }); });
+    $('#editorSaveBtn').addEventListener('click', () => saveQuiz({}));
+    $('#editorPublishBtn').addEventListener('click', async () => {
+      if (!E) return;
+      await saveQuiz({ publishTo: !(E.meta.published === true) });
+    });
+    $('#edPresetRelay').addEventListener('click', () => loadPresetIntoEditor('relay-quiz'));
+    $('#edPresetCharades').addEventListener('click', () => loadPresetIntoEditor('charades'));
+    $('#edExportJson').addEventListener('click', exportJson);
+    $('#edExportPdf').addEventListener('click', exportPrint);
+    $('#edExportPptx').addEventListener('click', exportPptx);
+  }
+
+  async function loadPresetIntoEditor(key) {
+    if (!E || !E.isNew) return;
+    if (E.allSlides.some((s) => !s._local && s.deleted !== true) || E.dirty && E.allSlides.some((s) => String(s.prompt || '').trim() && !E.isNew)) {}
+    if (!confirm('샘플 덱을 불러오면 지금 편집 중인 슬라이드가 샘플로 바뀌어요. 계속할까요?')) return;
+    try {
+      const p = window.QuizPresets[key]();
+      E.meta.title = p.title; E.meta.subtitle = p.subtitle; E.meta.brand = p.brand;
+      E.meta.templateId = p.templateId; E.meta.fontFamily = p.fontFamily;
+      E.meta.settings = Object.assign({}, E.meta.settings, p.settings);
+      delete E.meta.settings.ipMode;
+      E.allSlides = p.slides.map((s, i) => Object.assign(blankSlideObj(s), { id: String(i), order: i, _persisted: false, _local: true }));
+      E.previewIdx = 0; E.reveal = false; E.dirty = true;
+      E.template = await loadTemplate(E.meta.templateId);
+      showEditor();
+      Q.toast('샘플 덱을 불러왔어요. 저장을 눌러 DB에 기록하세요');
+    } catch (e) { toastErr('샘플을 불러오지 못했어요', e); }
+  }
+
+  function nextSlideId() {
+    let max = -1;
+    E.allSlides.forEach((s) => { const n = Number(s.id); if (Number.isInteger(n) && n > max) max = n; });
+    return String(Math.min(999, max + 1));
+  }
+  function addSlide(kind) {
+    if (!E) return;
+    kind = ['prompt', 'info', 'rules', 'cover', 'end'].indexOf(kind) >= 0 ? kind : 'prompt';
+    const act = activeSlides();
+    const sid = nextSlideId();
+    const newSlide = blankSlideObj({ kind, order: act.length, id: sid, _local: true });
+    if (kind === 'info') { newSlide.prompt = '안내'; newSlide.body = '안내 문구를 적어 주세요'; }
+    if (kind === 'rules') { newSlide.prompt = '게임 규칙'; newSlide.body = '첫 번째 규칙\n두 번째 규칙\n세 번째 규칙'; }
+    if (kind === 'end') { newSlide.prompt = '수고\n했어요'; }
+    E.allSlides.push(newSlide);
+    E.dirty = true;
+    const newActive = activeSlides();
+    E.previewIdx = newActive.findIndex((s) => s.id === sid);
+    E.reveal = false;
+    renderSlideList();
+    renderPreview();
+    editSlide(sid);
+  }
+
+  function onSlideListClick(e) {
+    const btn = e.target.closest('[data-act]');
+    const row = e.target.closest('.slide-row');
+    if (!row) return;
+    const sid = row.dataset.sid;
+    if (!btn || !btn.dataset.act) { selectSlide(activeSlides().findIndex((s) => s.id === sid)); return; }
+    const act = activeSlides();
+    const idx = act.findIndex((s) => s.id === sid);
+    const actType = btn.dataset.act;
+    if (actType === 'select') { selectSlide(idx); return; }
+    if (actType === 'up' && idx > 0) { swapOrder(idx, idx - 1); return; }
+    if (actType === 'down' && idx < act.length - 1) { swapOrder(idx, idx + 1); return; }
+    if (actType === 'edit') { editSlide(sid); return; }
+    if (actType === 'delete') { softDeleteSlide(sid); return; }
+  }
+  function swapOrder(i, j) {
+    const act = activeSlides();
+    const tmp = act[i].order; act[i].order = act[j].order; act[j].order = tmp;
+    act.forEach((s, k) => { s.order = k; });
+    E.dirty = true;
+    E.previewIdx = Math.max(0, Math.min(act.length - 1, E.previewIdx));
+    renderSlideList();
+    renderPreview();
+  }
+  function softDeleteSlide(sid) {
+    if (!E) return;
+    const s = E.allSlides.find((x) => x.id === sid);
+    if (!s) return;
+    if (!confirm('이 슬라이드를 휴지통으로 보낼까요?\n\nsoft delete 라서 DB에는 삭제 표시(deleted:true)로 남고, 저장 후에는 목록에서 숨겨져요.')) return;
+    if (s._local && !s._persisted) {
+      // 아직 DB에 한 번도 저장되지 않은 새 슬라이드 → 로컬에서만 제거
+      E.allSlides = E.allSlides.filter((x) => x.id !== sid);
+    } else {
+      s.deleted = true;
+      s._pendingDelete = true;
+    }
+    const act = activeSlides();
+    act.forEach((x, k) => { x.order = k; });
+    E.previewIdx = Math.max(0, Math.min(act.length - 1, E.previewIdx));
+    E.dirty = true;
+    renderSlideList();
+    renderPreview();
+  }
+
+  function editSlide(sid) {
+    if (!E) return;
+    const s = E.allSlides.find((x) => x.id === sid);
+    if (!s) return;
+    const kindOpts = [['prompt', '제시어 (질문/정답)'], ['info', '안내 (제목+문구)'], ['rules', '규칙 (3줄)'], ['cover', '표지'], ['end', '엔딩']];
+    let body = '<div class="modal-head"><h2>✏️ 슬라이드 수정</h2><button class="btn btn-sm btn-ghost" data-close-modal type="button">닫기</button></div>';
+    body += '<label class="field"><span>슬라이드 종류</span><select id="msKind" class="input">' + kindOpts.map(([v, l]) => '<option value="' + v + '"' + (s.kind === v ? ' selected' : '') + '>' + l + '</option>').join('') + '</select></label>';
+    body += '<div id="msPromptFields">' +
+      '<div class="field-row"><label class="field"><span>분류 (예: 속담 · 음식)</span><input type="text" id="msCategory" maxlength="40" value="' + Q.esc(s.category) + '" /></label>' +
+      '<label class="field"><span>참고 / 출처 (선택)</span><input type="text" id="msSource" maxlength="80" value="' + Q.esc(s.source) + '" /></label></div>' +
+      '<label class="field"><span>제시어 / 질문 <b style="color:var(--accent)">*</b></span><textarea id="msPrompt" maxlength="300" rows="2">' + Q.esc(s.prompt) + '</textarea></label>' +
+      '<div class="field-row"><label class="field"><span>정답 (정답 공개 토글용)</span><input type="text" id="msAnswer" maxlength="200" value="' + Q.esc(s.answer) + '" /></label>' +
+      '<label class="field"><span>힌트 (선택)</span><input type="text" id="msHint" maxlength="120" value="' + Q.esc(s.hint) + '" /></label></div></div>';
+    body += '<div id="msTextFields"><label class="field"><span id="msPromptLabel">제목</span><input type="text" id="msHeading" maxlength="300" value="' + Q.esc(s.prompt) + '" /></label>' +
+      '<label class="field"><span id="msBodyLabel">문구 (줄바꿈으로 줄 구분)</span><textarea id="msBody" maxlength="600" rows="4">' + Q.esc(s.body) + '</textarea></label></div>';
+    body += '<div id="msCoverNote" class="notice small" hidden>표지는 퀴즈 기본 정보(제목·부제목·브랜드)를 사용해요.</div>';
+    body += '<div id="msEndNote" class="notice small" hidden>엔딩 문구(예: 수고&#10;했어요)를 아래에 적어 주세요. 비워 두면 퀴즈 제목을 사용해요.</div>';
+    body += '<div class="modal-foot"><button class="btn btn-sm btn-ghost" id="msCancel" type="button">취소</button><button class="btn btn-sm btn-primary" id="msSave" type="button">적용</button></div>';
+    const m = Q.openModal(body);
+    const kindSel = $('#msKind', m);
+    const syncVisible = () => {
+      const k = kindSel.value;
+      $('#msPromptFields', m).hidden = k !== 'prompt';
+      $('#msTextFields', m).hidden = !(k === 'info' || k === 'rules' || k === 'end');
+      $('#msBody', m).parentElement.hidden = k === 'end';
+      $('#msHeading', m).parentElement.hidden = k !== 'info' && k !== 'rules';
+      $('#msPromptLabel', m).textContent = k === 'end' ? '엔딩 문구' : '제목';
+      $('#msBodyLabel', m).textContent = k === 'rules' ? '규칙 3줄 (줄바꿈으로 구분)' : '문구 (줄바꿈으로 줄 구분)';
+      $('#msCoverNote', m).hidden = k !== 'cover';
+      $('#msEndNote', m).hidden = k !== 'end';
+    };
+    kindSel.addEventListener('change', () => {
+      if (kindSel.value === 'end') { $('#msHeading', m).value = s.prompt || '수고\n했어요'; }
+      else if ((kindSel.value === 'info' || kindSel.value === 'rules') && $('#msHeading', m).value === (s.prompt && s.kind === 'end' ? s.prompt : '')) { $('#msHeading', m).value = kindSel.value === 'rules' ? '게임 규칙' : '안내'; }
+      syncVisible();
+    });
+    syncVisible();
+    $('#msCancel', m).addEventListener('click', Q.closeModal);
+    $('#msSave', m).addEventListener('click', () => {
+      const k = kindSel.value;
+      if (k === 'prompt') {
+        const prompt = $('#msPrompt', m).value.trim();
+        if (!prompt) { Q.toast('제시어를 입력해 주세요', 'err'); return; }
+        s.kind = 'prompt'; s.category = $('#msCategory', m).value.trim().slice(0, 40); s.prompt = prompt.slice(0, 300);
+        s.answer = $('#msAnswer', m).value.trim().slice(0, 200); s.hint = $('#msHint', m).value.trim().slice(0, 120);
+        s.source = $('#msSource', m).value.trim().slice(0, 80); s.body = '';
+      } else if (k === 'info' || k === 'rules') {
+        s.kind = k; s.prompt = $('#msHeading', m).value.trim().slice(0, 300) || (k === 'rules' ? '게임 규칙' : '안내');
+        s.body = $('#msBody', m).value.slice(0, 600); s.category = ''; s.answer = ''; s.hint = ''; s.source = '';
+      } else if (k === 'end') {
+        s.kind = 'end'; s.prompt = $('#msHeading', m).value.slice(0, 300); s.body = ''; s.answer = ''; s.hint = ''; s.source = ''; s.category = '';
+      } else if (k === 'cover') {
+        s.kind = 'cover'; s.prompt = ''; s.body = ''; s.answer = ''; s.hint = ''; s.source = ''; s.category = '';
+      }
+      E.dirty = true;
+      Q.closeModal();
+      renderSlideList();
+      renderPreview();
+    });
+  }
+
+  /* ── 저장 ─────────────────────────────────────────────────────────────── */
+  function buildContentForWrite(ts, uid) {
+    const slidesObj = {};
+    E.allSlides.forEach((s) => {
+      if (s._local && !s._persisted && s.deleted === true) return; // 저장 전 로컬 취소분
+      const rec = {
+        kind: s.kind, order: clampInt(s.order, 0, 999),
+        category: String(s.category || '').slice(0, 40), prompt: String(s.prompt || '').slice(0, 300),
+        answer: String(s.answer || '').slice(0, 200), hint: String(s.hint || '').slice(0, 120),
+        source: String(s.source || '').slice(0, 80), body: String(s.body || '').slice(0, 600),
+        deleted: s.deleted === true,
+      };
+      if (rec.deleted) {
+        if (s._persistedDeleted && !s._pendingDelete) { rec.deletedAt = s.deletedAt; rec.deletedBy = s.deletedBy; }
+        else { rec.deletedAt = ts; rec.deletedBy = uid; }
+      }
+      slidesObj[String(s.id)] = rec;
+    });
+    return { slides: slidesObj, updatedAt: ts, updatedBy: uid };
+  }
+  function tombstoneContent(ts, uid) {
+    return {
+      slides: {
+        '0': { kind: 'info', order: 0, category: '', prompt: '', answer: '', hint: '', source: '', body: '', deleted: true, deletedAt: ts, deletedBy: uid },
+      },
+      updatedAt: ts, updatedBy: uid,
+    };
+  }
+
+  async function saveQuiz(opts) {
+    opts = opts || {};
+    if (!E) return false;
+    const uid = S.user.uid;
+    const title = String($('#edTitle').value || '').trim();
+    if (!title) { Q.toast('퀴즈 제목을 입력해 주세요', 'err'); $('#edTitle').focus(); return false; }
+    const act = activeSlides();
+    if (!E.allSlides.length || (!act.length && !E.allSlides.some((s) => s._persisted))) { Q.toast('슬라이드를 하나 이상 추가해 주세요', 'err'); return false; }
+    const pwAllowed = S.isAdmin || S.perms.setQuizPassword === true;
+    const pwEnabled = $('#edPwEnabled').checked;
+    const pwInput = $('#edPwInput').value;
+    const ts = Q.serverTs();
+
+    // 비밀번호 결정
+    let hasPassword = E.meta.hasPassword === true;
+    let salt = E.meta.passwordSalt || '';
+    let pwUpdatedAt = E.meta.passwordUpdatedAt || 0;
+    let contentKey = E.contentKey || 'public';
+    let passwordChanged = false;
+    if (pwAllowed) {
+      if (pwEnabled) {
+        if (pwInput.trim()) {
+          if (pwInput.length < 4) { Q.toast('비밀번호는 4자 이상으로 정해 주세요', 'err'); return false; }
+          salt = Q.randomSalt(); hasPassword = true; pwUpdatedAt = Number(ts) || Date.now();
+          contentKey = await Q.contentKey(salt, pwInput);
+          passwordChanged = true;
+        } else if (!hasPassword) {
+          Q.toast('비밀번호를 입력해 주세요', 'err'); $('#edPwInput').focus(); return false;
+        } else if (contentKey === 'public') {
+          // 기존 비밀번호 퀴즈를 관리자가 편집 중 contentKey 미확정이면 비밀번호를 다시 요구
+          Q.toast('비밀번호를 입력해 주세요 (기존 비밀번호를 유지하려면 비워 두지 말고 다시 입력)', 'err'); return false;
+        }
+      } else {
+        if (hasPassword) passwordChanged = true;
+        hasPassword = false; salt = ''; pwUpdatedAt = 0; contentKey = 'public';
+      }
+    } else {
+      // 권한 없음: 기존 상태 유지
+      hasPassword = E.meta.hasPassword === true; salt = E.meta.passwordSalt || ''; pwUpdatedAt = E.meta.passwordUpdatedAt || 0;
+      if (contentKey === 'public' && hasPassword) { Q.toast('비밀번호 퀴즈 내용을 저장할 수 없어요 (권한 없음)', 'err'); return false; }
+    }
+    // contentKey 검증: 비밀번호 상태와 키 모양 일치
+    if (hasPassword && !/^[a-f0-9]{64}$/.test(contentKey)) { Q.toast('비밀번호 해시 경로를 계산하지 못했어요. 비밀번호를 다시 입력해 주세요.', 'err'); return false; }
+    if (!hasPassword) contentKey = 'public';
+
+    const finalPublished = opts.publishTo === undefined ? E.meta.published === true : opts.publishTo === true;
+    const wasPublished = E.original ? E.original.published === true : false;
+    const publishChanged = finalPublished !== wasPublished;
+
+    const metaInput = Object.assign({}, E.meta, {
+      title, subtitle: $('#edSubtitle').value, brand: $('#edBrand').value,
+      templateId: E.meta.templateId, fontFamily: E.meta.fontFamily,
+      ownerUid: E.meta.ownerUid || uid,
+      published: finalPublished, hasPassword, passwordSalt: salt, passwordUpdatedAt: pwUpdatedAt,
+      ipMode: (S.isAdmin || S.perms.manageIpRules) ? ($('#edIpMode').value || 'global') : E.meta.ipMode,
+      slideCount: act.length, createdAt: E.meta.createdAt || ts, deleted: E.meta.deleted === true,
+    });
+    const metaRec = metaForWrite(metaInput, ts);
+    const contentRec = buildContentForWrite(ts, uid);
+    const btn = $('#editorSaveBtn');
+    btn.disabled = true;
+    try {
+      await Q.fb.db.ref('quizzes/' + E.id).set(metaRec);
+      if (E.isNew) {
+        await Q.fb.db.ref('userQuizzes/' + uid + '/' + E.id).set(true);
+      }
+      await Q.fb.db.ref('quizContent/' + E.id + '/' + contentKey).set(contentRec);
+      // 비밀번호가 바뀌어 해시 경로가 달라졌으면, 예전 해시 경로는 안전한 자리표시(soft tombstone)로 덮는다.
+      if (!E.isNew && passwordChanged && E.previousContentKey && E.previousContentKey !== contentKey && /^[a-f0-9]{64}$/.test(E.previousContentKey)) {
+        try { await Q.fb.db.ref('quizContent/' + E.id + '/' + E.previousContentKey).set(tombstoneContent(ts, uid)); } catch (_) {}
+      }
+      // 감사 로그
+      if (E.isNew) await Q.logAudit('quiz.create', { actorRole: S.role, quizId: E.id, detail: title.slice(0, 120) });
+      else if (publishChanged) await Q.logAudit(finalPublished ? 'quiz.publish' : 'quiz.unpublish', { actorRole: S.role, quizId: E.id, detail: title.slice(0, 120) });
+      else await Q.logAudit('quiz.edit', { actorRole: S.role, quizId: E.id, detail: title.slice(0, 120) });
+      if (passwordChanged) await Q.logAudit('quiz.password', { actorRole: S.role, quizId: E.id, detail: hasPassword ? '비밀번호 설정/변경 (해시 경로)' : '비밀번호 해제 (public 경로)' });
+
+      // 상태 반영
+      E.isNew = false;
+      E.original = JSON.parse(JSON.stringify(Object.assign({}, metaRec, { id: undefined })));
+      E.meta = Object.assign({ id: E.id }, metaRec);
+      E.previousContentKey = contentKey;
+      E.previousHasPassword = hasPassword;
+      E.contentKey = contentKey;
+      E.allSlides.forEach((s) => {
+        if (!s._persisted && !s.deleted) { s._persisted = true; s._local = false; }
+        if (s.deleted && s._pendingDelete) { s._pendingDelete = false; s._persistedDeleted = true; s._persisted = true; }
+      });
+      E.dirty = false;
+      $('#edPwInput').value = '';
+      $('#edPwBadge').textContent = hasPassword ? '켜짐 · 해시 경로 저장' : '꺼짐';
+      $('#edPwBadge').className = 'badge ' + (hasPassword ? 'ok' : '');
+      $('#edPwInputLabel').textContent = hasPassword ? '비밀번호 변경 (비우면 그대로 유지)' : '새 비밀번호 (4자 이상)';
+      $('#edPwEnabled').checked = hasPassword;
+      $('#edPresetCard').hidden = true;
+      const pubBtn = $('#editorPublishBtn');
+      pubBtn.textContent = finalPublished ? '게시 내리기' : '게시하기';
+      pubBtn.className = 'btn btn-sm ' + (finalPublished ? '' : 'btn-primary');
+      updateShareUi();
+      Q.toast(E.isNew ? '저장했어요' : '저장했어요', 'ok');
+      return true;
+    } catch (e) {
+      console.error('저장 실패', e);
+      toastErr('저장하지 못했어요 (규칙/권한/네트워크 확인)', e);
+      return false;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* ── 내보내기 (관리자 전용) ───────────────────────────────────────────── */
+  function guardAdminExport() {
+    if (!S.isAdmin) { Q.toast('내보내기는 관리자만 사용할 수 있어요', 'err'); return false; }
+    if (!E) return false;
+    return true;
+  }
+  function exportFileName(ext) {
+    const safe = String(E.meta.title || 'quiz').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40) || 'quiz';
+    return safe + '-' + E.id + '.' + ext;
+  }
+  async function exportJson() {
+    if (!guardAdminExport()) return;
+    const act = activeSlides();
+    const payload = {
+      format: 'quiz-export-v1', exportedAt: new Date().toISOString(),
+      quiz: Object.assign({}, E.meta), contentKey: E.contentKey,
+      slides: act.map((s, i) => ({ index: i, kind: s.kind, category: s.category, prompt: s.prompt, answer: s.answer, hint: s.hint, source: s.source, body: s.body })),
+    };
+    Q.downloadText(exportFileName('json'), JSON.stringify(payload, null, 2));
+    await Q.logAudit('quiz.export', { actorRole: 'admin', quizId: E.id, detail: 'JSON' });
+    Q.toast('JSON 파일을 내보냈어요');
+  }
+  async function buildPrintArea() {
+    if (!E || !E.template) return 0;
+    const area = $('#printArea');
+    area.innerHTML = '';
+    const act = activeSlides();
+    for (let i = 0; i < act.length; i++) {
+      const slide = act[i];
+      const page = document.createElement('div');
+      page.className = 'print-page';
+      page.style.width = '1280px';
+      const stage = document.createElement('div');
+      stage.className = 'stage';
+      stage.style.width = '1280px';
+      page.appendChild(stage);
+      area.appendChild(page);
+      const ctx = ctxForSlide(slide, i);
+      ctx.reveal = slide.kind === 'prompt';
+      OV.render(stage, E.template, TPL_BASE, ctx);
+      OV.fitStage(stage);
+    }
+    return act.length;
+  }
+  async function exportPrint() {
+    if (!guardAdminExport()) return;
+    const n = await buildPrintArea();
+    if (!n) { Q.toast('인쇄할 슬라이드가 없어요', 'err'); return; }
+    await Q.logAudit('quiz.export', { actorRole: 'admin', quizId: E.id, detail: 'PDF/인쇄' });
+    // 인쇄 CSS 가 #printArea 를 화면 밖에서 페이지로 옮기도록 함
+    document.body.classList.add('printing');
+    try { window.print(); } catch (_) {}
+    setTimeout(() => { document.body.classList.remove('printing'); $('#printArea').innerHTML = ''; }, 800);
+  }
+  async function exportPptx() {
+    if (!guardAdminExport()) return;
+    const btn = $('#edExportPptx');
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = 'PPTX 만드는 중…';
+    try {
+      const act = activeSlides();
+      const blob = await window.QuizPptx.build({
+        template: E.template, tplBaseUrl: TPL_BASE,
+        quiz: { title: E.meta.title, subtitle: E.meta.subtitle, brand: E.meta.brand, fontFamily: E.meta.fontFamily },
+        slides: act.map((s) => Object.assign({}, s)),
+        fontId: E.meta.fontFamily,
+      });
+      Q.downloadBlob(exportFileName('pptx'), blob);
+      await Q.logAudit('quiz.export', { actorRole: 'admin', quizId: E.id, detail: 'PPTX' });
+      Q.toast('PPTX 파일을 내보냈어요 (간단 버전)');
+    } catch (e) { toastErr('PPTX 내보내기 실패', e); }
+    finally { btn.disabled = false; btn.textContent = old; }
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     권한 관리 (관리자 전용)
+     ═══════════════════════════════════════════════════════════════════════ */
+  let permDraft = null;
+
+  function renderPermissions() {
+    const host = $('#tab-permissions');
+    const base = Q.normalizeMatrix(S.permissionsRaw || Q.emptyMatrix(false));
+    permDraft = permDraft || JSON.parse(JSON.stringify(base));
+    // DB가 바뀌면(다른 관리자/실시간) 초안도 동기화
+    if (!S.permDirty) permDraft = JSON.parse(JSON.stringify(base));
+    const rows = Q.PERMS.map((p) => {
+      const subOn = permDraft.subadmin[p.key] === true;
+      const usrOn = permDraft.user[p.key] === true;
+      return '<tr data-perm="' + p.key + '">' +
+        '<td class="perm-label"><strong>' + Q.esc(p.label) + '</strong><span>' + Q.esc(p.desc) + '</span></td>' +
+        '<td class="locked-cell"><label class="check-row" style="justify-content:center;"><input type="checkbox" checked disabled aria-label="관리자 ' + Q.esc(p.label) + ' 항상 켜짐" /> <span class="lock-badge">🔒 고정</span></label></td>' +
+        '<td><label class="switch"><input type="checkbox" data-role="subadmin" data-perm="' + p.key + '"' + (subOn ? ' checked' : '') + ' aria-label="부관리자 ' + Q.esc(p.label) + '" /><span class="track"></span></label></td>' +
+        '<td><label class="switch"><input type="checkbox" data-role="user" data-perm="' + p.key + '"' + (usrOn ? ' checked' : '') + (subOn ? '' : ' disabled') + ' aria-label="일반 사용자 ' + Q.esc(p.label) + '" /><span class="track"></span></label></td>' +
+        '</tr>';
+    }).join('');
+    const exportRow = Q.ADMIN_ONLY.map((p) =>
+      '<tr data-perm="export" data-locked="1">' +
+      '<td class="perm-label"><strong>' + Q.esc(p.label) + '</strong><span>' + Q.esc(p.desc) + '</span></td>' +
+      '<td class="locked-cell"><label class="check-row" style="justify-content:center;"><input type="checkbox" checked disabled aria-label="관리자 내보내기 항상 켜짐" /> <span class="lock-badge">🔒 고정</span></label></td>' +
+      '<td class="locked-cell"><span class="lock-badge">🔒 관리자 전용</span></td>' +
+      '<td class="locked-cell"><span class="lock-badge">🔒 위임 불가</span></td>' +
+      '</tr>').join('');
+
+    // 역할 목록 (콘솔 표시용 — 여기서는 절대 바꿀 수 없음)
+    let roleHtml = '<p class="small muted">역할(<code>roles/{uid}</code>)은 <strong>Firebase Console 에서만</strong> 바꿀 수 있어요. 이 화면에서는 볼 수만 있어요.</p>';
+    const rowsR = Object.entries(S.rolesMap || {}).map(([uid, rv]) => {
+      const u = S.usersMap[uid];
+      return '<div class="role-row"><span class="badge ' + (rv === 'admin' ? 'accent' : rv === 'subadmin' ? 'warn' : '') + '">' + Q.esc(Q.ROLE_LABEL[rv] || rv) + '</span>' +
+        '<strong>' + Q.esc((u && u.email) || '(이메일 없음)') + '</strong><code>' + Q.esc(uid) + '</code></div>';
+    }).join('');
+
+    host.innerHTML =
+      '<div class="panel-head"><div><h1>🛡️ 권한 관리</h1><p class="muted small">역할 계층은 <strong>관리자 &gt; 부관리자 &gt; 일반 사용자</strong> 예요. 부모 역할이 끈 권한은 자식 역할이 절대 가질 수 없어요(자동 연쇄 OFF). 관리자 권한은 끌 수 없고, 내보내기는 관리자 전용이에요.</p></div>' +
+      '<div class="row-wrap"><button class="btn btn-sm btn-ghost" id="permReloadBtn" type="button">DB에서 다시 불러오기</button><button class="btn btn-sm btn-primary" id="permSaveBtn" type="button">권한 저장</button></div></div>' +
+      '<div class="card pad"><div class="matrix-wrap"><table class="matrix" id="permMatrix"><thead><tr><th>권한</th><th>관리자 (최상위 · 고정 ON)</th><th>부관리자 (subadmin)</th><th>일반 사용자 (user)</th></tr></thead>' +
+      '<tbody>' + rows + exportRow + '</tbody></table></div>' +
+      '<div class="matrix-foot"><span class="small muted" id="permStatus">불러온 설정 그대로예요.</span>' +
+      '<div class="row-wrap"><span class="badge ok">🔒 기본값 OFF · 명시적 ON 만 허용</span><span class="badge">⬇ 부모 OFF → 자식 자동 OFF</span><span class="badge accent">관리자 권한은 항상 ON</span></div></div></div>' +
+      '<div class="card pad stack-gap" style="margin-top:14px;"><h2 class="sec-title">현재 역할 목록 <span class="badge locked">🔒 Firebase Console 전용</span></h2>' + roleHtml + '<div class="role-list">' + rowsR + '</div></div>';
+
+    const matrix = $('#permMatrix');
+    matrix.addEventListener('change', (e) => {
+      const inp = e.target.closest('input[data-perm]');
+      if (!inp) return;
+      const role = inp.dataset.role, key = inp.dataset.perm, on = inp.checked;
+      S.permDirty = true;
+      if (role === 'subadmin') {
+        permDraft.subadmin[key] = on;
+        if (!on) {
+          // 부모 OFF → 자식 자동 OFF + 비활성화
+          permDraft.user[key] = false;
+          const userInp = matrix.querySelector('input[data-role="user"][data-perm="' + key + '"]');
+          if (userInp) { userInp.checked = false; userInp.disabled = true; }
+        } else {
+          const userInp = matrix.querySelector('input[data-role="user"][data-perm="' + key + '"]');
+          if (userInp) userInp.disabled = false;
+        }
+      } else if (role === 'user') {
+        if (on && !permDraft.subadmin[key]) { inp.checked = false; return; }
+        permDraft.user[key] = on;
+      }
+      $('#permStatus').textContent = '저장하지 않은 변경사항이 있어요.';
+      $('#permStatus').style.color = 'var(--warn)';
+    });
+    $('#permReloadBtn').addEventListener('click', async () => {
+      S.permDirty = false; permDraft = null;
+      await refreshPermissionsFromDb();
+      renderPermissions();
+    });
+    $('#permSaveBtn').addEventListener('click', savePermissions);
+  }
+
+  async function refreshPermissionsFromDb() {
+    try {
+      const snap = await Q.fb.db.ref('permissions').once('value');
+      S.permissionsRaw = snap.val() || Q.emptyMatrix(false);
+      if (S.isAdmin) S.perms = Q.computePerms(S.role, S.profile, S.permissionsRaw);
+    } catch (_) {}
+  }
+
+  async function savePermissions() {
+    // 계층 불변식 최종 확인: 관리자 모두 true · user ⇒ subadmin · subadmin ⇒ admin
+    const out = Q.normalizeMatrix(permDraft);
+    let bad = false;
+    Q.PERM_KEYS.forEach((k) => {
+      out.admin[k] = true;
+      if (out.user[k] && !out.subadmin[k]) bad = true;
+    });
+    if (bad) { Q.toast('계층 불변식 위반: 부관리자 권한이 꺼진 항목은 일반 사용자에게 켤 수 없어요', 'err'); return; }
+    try {
+      await Q.fb.db.ref('permissions').set(out);
+      await Q.logAudit('permission.update', { actorRole: 'admin', detail: '부관리자 ' + Q.PERM_KEYS.filter((k) => out.subadmin[k]).length + '개 · 사용자 ' + Q.PERM_KEYS.filter((k) => out.user[k]).length + '개 ON' });
+      S.permissionsRaw = out; S.permDirty = false; permDraft = JSON.parse(JSON.stringify(out));
+      $('#permStatus').textContent = '저장했어요 · 실시간으로 동기화돼요.';
+      $('#permStatus').style.color = 'var(--ok)';
+      Q.toast('권한을 저장했어요', 'ok');
+      renderPermissions();
+    } catch (e) { toastErr('권한 저장 실패', e); }
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     회원가입 승인 / 사용자 관리
+     ═══════════════════════════════════════════════════════════════════════ */
+  let userFilter = 'all';
+
+  async function renderUsers() {
+    const host = $('#tab-users');
+    if (!S.isAdmin && !(S.perms && S.perms.approveUsers)) { host.innerHTML = '<div class="empty-note">권한이 없어요</div>'; return; }
+    host.innerHTML = '<div class="panel-head"><div><h1>✅ 회원가입 승인</h1><p class="muted small">가입하면 <strong>승인 대기</strong> 상태가 돼요. 승인해야 퀴즈를 만들거나 콘솔을 쓸 수 있어요.</p></div></div><div class="state-card" style="width:auto;padding:24px;"><span class="spinner"></span></div>';
+    let sp = {}, users = {}, roles = {};
+    try {
+      const [spSnap, rolesSnap] = await Promise.all([
+        Q.fb.db.ref('signupPending').once('value'),
+        S.isAdmin ? Q.fb.db.ref('roles').once('value') : Promise.resolve(null),
+      ]);
+      sp = spSnap.val() || {};
+      if (rolesSnap) roles = rolesSnap.val() || {};
+      if (S.isAdmin) users = (await Q.fb.db.ref('users').once('value')).val() || {};
+    } catch (e) { toastErr('사용자 정보를 불러오지 못했어요', e); return; }
+    S.rolesMap = roles; S.usersMap = users;
+
+    const pendingList = Object.entries(sp).filter(([, v]) => v && v.status === 'pending' && v.deleted !== true).map(([uid, v]) => Object.assign({ uid }, v)).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const isSubOnly = !S.isAdmin;
+    let html = '<div class="panel-head"><div><h1>✅ 회원가입 승인' + (isSubOnly ? '' : ' · 사용자 관리') + '</h1><p class="muted small">' +
+      (isSubOnly ? '승인 권한을 받은 부관리자예요. 대기 중인 일반 사용자 가입만 승인/거부할 수 있어요 (관리자·부관리자 계정은 불가).' : '관리자는 승인/거부/대기 3단계 전환과 휴지통(soft delete)·복구를 할 수 있어요.') + '</p></div></div>';
+    html += '<div class="card pad" style="margin-bottom:14px;"><h2 class="sec-title">⏳ 승인 대기 <span class="badge ' + (pendingList.length ? 'warn' : '') + '">' + pendingList.length + '명</span></h2>';
+    if (!pendingList.length) html += '<p class="small muted">대기 중인 가입 신청이 없어요.</p>';
+    else html += '<div class="queue-grid">' + pendingList.map((u) =>
+      '<div class="queue-card card" data-uid="' + Q.esc(u.uid) + '"><div class="email">' + Q.esc(u.email || '(이메일 없음)') + '</div>' +
+      '<div class="sub">이름 · ' + Q.esc(u.name || '—') + ' · 신청 ' + Q.fmtTs(u.createdAt) + '</div>' +
+      '<div class="sub mono wrap-text">' + Q.esc(u.uid) + '</div>' +
+      '<div class="row-wrap" style="margin-top:4px;"><button class="btn btn-sm btn-ok" data-uact="approve" type="button">승인</button><button class="btn btn-sm btn-danger" data-uact="reject" type="button">거부</button></div></div>').join('') + '</div>';
+    html += '</div>';
+
+    if (S.isAdmin) {
+      const counts = { all: 0, pending: 0, approved: 0, rejected: 0, deleted: 0 };
+      const allUsers = Object.entries(users).map(([uid, v]) => Object.assign({ uid }, v)).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      allUsers.forEach((u) => { counts.all++; if (u.deleted === true) counts.deleted++; else counts[u.status] = (counts[u.status] || 0) + 1; });
+      const filtered = allUsers.filter((u) => {
+        if (userFilter === 'all') return true;
+        if (userFilter === 'deleted') return u.deleted === true;
+        return u.deleted !== true && u.status === userFilter;
+      });
+      html += '<div class="card pad"><div class="sec-head"><h2 class="sec-title">👥 사용자 관리 <span class="badge">' + counts.all + '명</span></h2>' +
+        '<div class="seg" id="userFilterSeg">' + [['all', '전체'], ['pending', '대기'], ['approved', '승인'], ['rejected', '거부'], ['deleted', '휴지통']].map(([k, l]) =>
+          '<button class="seg-btn' + (userFilter === k ? ' active' : '') + '" data-ufilter="' + k + '" type="button">' + l + ' (' + (counts[k] || 0) + ')</button>').join('') + '</div></div>';
+      html += '<div class="table-wrap"><table class="tbl"><thead><tr><th>이메일</th><th>상태</th><th>역할</th><th>가입</th><th>작업</th></tr></thead><tbody>' +
+        filtered.map((u) => {
+          const role = Q.roleOf(roles[u.uid]);
+          const isDeleted = u.deleted === true;
+          const stBadge = isDeleted ? '<span class="badge danger">휴지통</span>' : u.status === 'approved' ? '<span class="badge ok">승인됨</span>' : u.status === 'rejected' ? '<span class="badge danger">거부됨</span>' : '<span class="badge warn">대기</span>';
+          const roleBadge = '<span class="badge ' + (role === 'admin' ? 'accent' : role === 'subadmin' ? 'warn' : '') + '">' + Q.esc(Q.ROLE_LABEL[role]) + '</span>';
+          const isSelf = u.uid === S.user.uid;
+          const ops = [];
+          if (!isDeleted) {
+            if (u.status !== 'approved') ops.push('<button class="btn btn-xs btn-ok" data-uact="approve" data-uid="' + Q.esc(u.uid) + '" type="button">승인</button>');
+            if (u.status !== 'rejected') ops.push('<button class="btn btn-xs btn-danger" data-uact="reject" data-uid="' + Q.esc(u.uid) + '" type="button">거부</button>');
+            if (u.status !== 'pending') ops.push('<button class="btn btn-xs" data-uact="pending" data-uid="' + Q.esc(u.uid) + '" type="button">대기로</button>');
+            if (!isSelf) ops.push('<button class="btn btn-xs btn-ghost" data-uact="softdelete" data-uid="' + Q.esc(u.uid) + '" type="button">휴지통</button>');
+          } else {
+            ops.push('<button class="btn btn-xs btn-ok" data-uact="restore" data-uid="' + Q.esc(u.uid) + '" type="button">복구</button>');
+          }
+          return '<tr class="' + (isDeleted ? 'deleted-row' : '') + '"><td><strong>' + Q.esc(u.email || '—') + '</strong>' + (u.name ? '<div class="small muted">' + Q.esc(u.name) + '</div>' : '') + '</td>' +
+            '<td>' + stBadge + '</td><td>' + roleBadge + '</td><td class="small muted">' + Q.fmtTs(u.createdAt) + '</td>' +
+            '<td><div class="row-wrap">' + ops.join('') + '</div></td></tr>';
+        }).join('') + '</tbody></table></div>' +
+        '<p class="small muted" style="margin-top:10px;">🔒 역할 변경은 Firebase Console 에서만 가능해요. 삭제는 모두 soft delete라서 [휴지통] 필터에서 복구할 수 있어요.</p></div>';
+    } else {
+      html += '<div class="notice small">승인이 반영되면 사용자의 승인 대기 화면이 자동으로 콘솔로 넘어가요. 이미 가입된 계정의 역할/삭제는 관리자만 다룰 수 있어요.</div>';
+    }
+    host.innerHTML = html;
+
+    host.querySelectorAll('[data-uact]').forEach((btn) => {
+      btn.addEventListener('click', () => handleUserAction(btn.dataset.uact, btn.dataset.uid || (btn.closest('.queue-card') && btn.closest('.queue-card').dataset.uid), sp, users));
+    });
+    const seg = $('#userFilterSeg');
+    if (seg) seg.addEventListener('click', (e) => { const b = e.target.closest('[data-ufilter]'); if (!b) return; userFilter = b.dataset.ufilter; renderUsers(); });
+  }
+
+  async function handleUserAction(action, uid, sp, users) {
+    if (!uid) return;
+    const spRec = sp[uid] || null;
+    const userRec = (users && users[uid]) || null;
+    const ts = Q.serverTs();
+    const label = { approve: '승인', reject: '거부', pending: '승인 대기로 되돌리기', softdelete: '휴지통으로 보내기(soft delete)', restore: '복구' }[action];
+    if (action === 'softdelete') {
+      if (!confirm('이 사용자를 휴지통으로 보낼까요?\n\nsoft delete 라서 deleted:true 로 보관되고 언제든 복구할 수 있어요.')) return;
+    }
+    try {
+      if (!S.isAdmin) {
+        // 부관리자: 승인/거부만, 대기 중 일반 사용자만, signupPending 데이터로 users 레코드 구성
+        if (!spRec) throw new Error('승인 대기 정보를 찾지 못했어요');
+        if (action !== 'approve' && action !== 'reject') throw new Error('부관리자는 승인/거부만 할 수 있어요');
+        const newStatus = action === 'approve' ? 'approved' : 'rejected';
+        const userNew = { email: spRec.email, name: spRec.name || '', status: newStatus, createdAt: spRec.createdAt, updatedAt: ts, deleted: spRec.deleted === true };
+        await Q.fb.db.ref('users/' + uid).set(userNew);
+        await Q.fb.db.ref('signupPending/' + uid).set({ email: spRec.email, name: spRec.name || '', status: newStatus, createdAt: spRec.createdAt, updatedAt: ts, deleted: spRec.deleted === true });
+        await Q.logAudit(action === 'approve' ? 'user.approve' : 'user.reject', { actorRole: S.role, targetUid: uid, targetEmail: spRec.email || '', detail: '승인 대기 처리' });
+      } else {
+        // 관리자
+        let freshUser = userRec;
+        if (!freshUser) {
+          const snap = await Q.fb.db.ref('users/' + uid).once('value');
+          freshUser = snap.val();
+        }
+        if (!freshUser && spRec) {
+          freshUser = { email: spRec.email, name: spRec.name || '', status: spRec.status || 'pending', createdAt: spRec.createdAt, updatedAt: ts, deleted: spRec.deleted === true };
+        }
+        if (!freshUser) throw new Error('사용자 정보를 찾지 못했어요');
+        let rec;
+        if (action === 'softdelete') {
+          rec = Object.assign({}, freshUser, { deleted: true, deletedAt: ts, deletedBy: S.user.uid, updatedAt: ts });
+        } else if (action === 'restore') {
+          rec = Object.assign({}, freshUser, { deleted: false, updatedAt: ts });
+        } else {
+          rec = Object.assign({}, freshUser, { status: action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'pending', updatedAt: ts });
+        }
+        // 스키마에 필요한 필드만 남기기 (email/name/status/createdAt/updatedAt/deleted + 선택 deletedAt/By)
+        const clean = { email: String(rec.email || '').slice(0, 160), name: String(rec.name || '').slice(0, 60), status: rec.status, createdAt: rec.createdAt || ts, updatedAt: ts, deleted: rec.deleted === true };
+        if (clean.deleted) { clean.deletedAt = rec.deletedAt || ts; clean.deletedBy = rec.deletedBy || S.user.uid; }
+        else if (rec.deletedAt && rec.deletedBy) { clean.deletedAt = rec.deletedAt; clean.deletedBy = rec.deletedBy; }
+        await Q.fb.db.ref('users/' + uid).set(clean);
+        if (spRec) {
+          const spNew = { email: String(spRec.email || clean.email).slice(0, 160), name: String(spRec.name || clean.name).slice(0, 60), status: clean.status, createdAt: spRec.createdAt || clean.createdAt, updatedAt: ts, deleted: spRec.deleted === true };
+          if (spNew.deleted) { spNew.deletedAt = spRec.deletedAt || ts; spNew.deletedBy = spRec.deletedBy || S.user.uid; }
+          else if (spRec.deletedAt && spRec.deletedBy) { spNew.deletedAt = spRec.deletedAt; spNew.deletedBy = spRec.deletedBy; }
+          await Q.fb.db.ref('signupPending/' + uid).set(spNew);
+        }
+        const ev = action === 'approve' ? 'user.approve' : action === 'reject' ? 'user.reject' : action === 'pending' ? 'user.pending' : action === 'softdelete' ? 'user.softdelete' : 'user.restore';
+        await Q.logAudit(ev, { actorRole: 'admin', targetUid: uid, targetEmail: clean.email || '', detail: label });
+      }
+      Q.toast(label + ' 완료');
+      await renderUsers();
+    } catch (e) { toastErr(label + ' 실패', e); }
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     IP 접근 제어
+     ═══════════════════════════════════════════════════════════════════════ */
+  let ipQuizSel = '';
+  function validIpInput(s) {
+    s = String(s || '').trim();
+    if (!s || s.length < 3 || s.length > 64) return false;
+    return /^[0-9a-fA-F:.]+$/.test(s) && /[0-9]/.test(s) && (s.indexOf('.') >= 0 || s.indexOf(':') >= 0);
+  }
+  function ipEntryForWrite(existing, ip, note, ts) {
+    const rec = { ip: String(ip).slice(0, 64), note: String(note || '').slice(0, 80), deleted: false, createdAt: existing && existing.createdAt ? existing.createdAt : ts, updatedAt: ts };
+    return rec;
+  }
+
+  async function renderIp() {
+    const host = $('#tab-ip');
+    if (!(S.isAdmin || (S.perms && S.perms.manageIpRules))) { host.innerHTML = '<div class="empty-note">권한이 없어요</div>'; return; }
+    host.innerHTML = '<div class="panel-head"><div><h1>🌐 IP 접근 제어</h1><p class="muted small">전역 허용/차단 목록과 퀴즈별 규칙, 비밀번호 실패 시도 제한을 관리해요. 목록에서 빼는 것도 soft delete(deleted:true)로 보관돼요.</p></div></div><div class="state-card" style="width:auto;padding:24px;"><span class="spinner"></span></div>';
+    let rules = {}, sec = {}, quizzes = {};
+    try {
+      const [rSnap, sSnap, qSnap] = await Promise.all([
+        Q.fb.db.ref('ipRules').once('value'),
+        Q.fb.db.ref('settings/security').once('value'),
+        Q.fb.db.ref('quizzes').once('value').catch(() => null),
+      ]);
+      rules = rSnap.val() || {}; sec = sSnap.val() || {};
+      if (qSnap) quizzes = qSnap.val() || {};
+    } catch (e) { toastErr('IP 설정을 불러오지 못했어요', e); return; }
+    const g = rules.global || {};
+    const mode = g.mode || 'off';
+    const allowList = Object.entries(g.allow || {}).filter(([, v]) => v && v.deleted !== true).map(([k, v]) => Object.assign({ key: k }, v));
+    const blockList = Object.entries(g.block || {}).filter(([, v]) => v && v.deleted !== true).map(([k, v]) => Object.assign({ key: k }, v));
+
+    const listHtml = (scope, listName, entries) => {
+      const title = listName === 'allow' ? '✅ 허용 목록' : '⛔ 차단 목록';
+      return '<div class="card pad"><h2 class="sec-title">' + title + ' <span class="badge">' + entries.length + '개</span></h2>' +
+        '<div class="list-box" data-scope="' + scope + '" data-list="' + listName + '">' +
+        (entries.length ? entries.map((en) =>
+          '<div class="list-item" data-ipkey="' + Q.esc(en.key) + '"><span class="ip">' + Q.esc(en.ip) + '</span>' +
+          (en.note ? '<span class="note">' + Q.esc(en.note) + '</span>' : '') +
+          '<span class="grow"></span><span class="small muted">' + Q.fmtTs(en.createdAt) + '</span>' +
+          '<button class="btn btn-xs btn-danger" data-ipact="softdelete" data-scope="' + scope + '" data-list="' + listName + '" data-ipkey="' + Q.esc(en.key) + '" type="button">목록에서 빼기</button></div>'
+        ).join('') : '<p class="small muted">비어 있어요.</p>') + '</div>' +
+        '<div class="row-wrap" style="margin-top:10px;">' +
+        '<input type="text" class="input input-sm" data-ipinput="' + scope + ':' + listName + '" placeholder="IP 주소 (예: 203.0.113.7)" style="flex:1;min-width:150px;" />' +
+        '<input type="text" class="input input-sm" data-ipnote="' + scope + ':' + listName + '" placeholder="메모 (선택)" style="flex:1;min-width:110px;" />' +
+        '<button class="btn btn-sm" data-ipact="add" data-scope="' + scope + '" data-list="' + listName + '" type="button">+ 추가</button></div></div>';
+    };
+
+    let html = '<div class="card pad stack-gap"><h2 class="sec-title">🌍 전역 모드</h2>' +
+      '<div class="row-wrap"><select id="ipGlobalMode" class="input input-sm">' +
+      [['off', '제한 없음 (off)'], ['allow', '허용 목록에 있는 IP만 (allow)'], ['block', '차단 목록에 있는 IP 차단 (block)']].map(([v, l]) => '<option value="' + v + '"' + (mode === v ? ' selected' : '') + '>' + l + '</option>').join('') +
+      '</select><button class="btn btn-sm btn-primary" id="ipModeSave" type="button">모드 저장</button>' +
+      '<span class="badge ' + (mode === 'off' ? '' : mode === 'allow' ? 'warn' : 'danger') + '" id="ipModeBadge">현재: ' + Q.esc(mode) + '</span></div>' +
+      '<p class="small muted">모드는 <code>ipRules/global/mode</code> 에 저장돼요. /play/ 는 접속 즉시 자기 IP의 해시 키로 이 목록만 정확히 확인해요(전체 목록 조회 불가).</p></div>';
+    html += '<div class="grid-2" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-top:14px;">' +
+      listHtml('global', 'allow', allowList) + listHtml('global', 'block', blockList) + '</div>';
+
+    // 실패 시도 제한
+    html += '<div class="card pad stack-gap" style="margin-top:14px;"><h2 class="sec-title">🔢 비밀번호 실패 시도 제한</h2>' +
+      '<div class="field-row" style="max-width:520px;"><label class="field"><span>최대 실패 횟수 (1~100)</span><input type="number" id="ipMaxFail" min="1" max="100" step="1" value="' + (Number(sec.maxFailedPasswordAttempts) || 5) + '" /></label>' +
+      '<label class="field"><span>측정 시간 (분, 1~1440)</span><input type="number" id="ipFailWindow" min="1" max="1440" step="1" value="' + (Number(sec.failedWindowMinutes) || 10) + '" /></label></div>' +
+      '<div class="row-wrap"><button class="btn btn-sm btn-primary" id="ipSecSave" type="button">제한 저장</button><span class="small muted">같은 IP에서 실패가 이 횟수를 넘으면 제한 시간 동안 비밀번호 입력이 잠겨요.</span></div></div>';
+
+    // 퀴즈별
+    const quizIds = Object.keys(quizzes);
+    if (!ipQuizSel && quizIds.length) ipQuizSel = quizIds[0];
+    const qSel = quizzes[ipQuizSel];
+    const qRules = (rules.quizzes && rules.quizzes[ipQuizSel]) || {};
+    const qAllow = Object.entries(qRules.allow || {}).filter(([, v]) => v && v.deleted !== true).map(([k, v]) => Object.assign({ key: k }, v));
+    const qBlock = Object.entries(qRules.block || {}).filter(([, v]) => v && v.deleted !== true).map(([k, v]) => Object.assign({ key: k }, v));
+    html += '<div class="card pad stack-gap" style="margin-top:14px;"><h2 class="sec-title">🎯 퀴즈별 IP 규칙</h2>' +
+      (quizIds.length ? '<div class="row-wrap"><select id="ipQuizSelect" class="input input-sm">' + quizIds.map((id) => '<option value="' + Q.esc(id) + '"' + (id === ipQuizSel ? ' selected' : '') + '>' + Q.esc((quizzes[id] && quizzes[id].title) || id) + '</option>').join('') + '</select>' +
+        (qSel ? '<span class="badge">모드: ' + Q.esc(qSel.ipMode || 'global') + '</span>' : '') + '</div>' +
+        (ipQuizSel ? '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;">' + listHtml('quiz:' + ipQuizSel, 'allow', qAllow) + listHtml('quiz:' + ipQuizSel, 'block', qBlock) + '</div>' : '')
+        : '<p class="small muted">등록된 퀴즈가 없어요.</p>') +
+      '<p class="small muted">퀴즈의 모드(<code>global</code> · <code>allow</code> · <code>block</code>)는 퀴즈 편집기의 <strong>IP 규칙 모드</strong>에서 바꿔요.</p></div>';
+
+    host.innerHTML = html;
+
+    $('#ipModeSave').addEventListener('click', async () => {
+      const val = $('#ipGlobalMode').value;
+      try {
+        await Q.fb.db.ref('ipRules/global/mode').set(val);
+        await Q.logAudit('ip.update', { actorRole: S.role, detail: '전역 IP 모드 → ' + val });
+        Q.toast('전역 IP 모드를 저장했어요');
+        renderIp();
+      } catch (e) { toastErr('모드 저장 실패', e); }
+    });
+    $('#ipSecSave').addEventListener('click', async () => {
+      const ts = Q.serverTs();
+      const rec = {
+        maxFailedPasswordAttempts: clampInt($('#ipMaxFail').value, 1, 100),
+        failedWindowMinutes: clampInt($('#ipFailWindow').value, 1, 1440),
+        updatedAt: ts,
+      };
+      try {
+        await Q.fb.db.ref('settings/security').set(rec);
+        await Q.logAudit('settings.update', { actorRole: S.role, detail: '비밀번호 실패 제한 ' + rec.maxFailedPasswordAttempts + '회 / ' + rec.failedWindowMinutes + '분' });
+        Q.toast('실패 시도 제한을 저장했어요');
+        renderIp();
+      } catch (e) { toastErr('제한 저장 실패', e); }
+    });
+    const qs = $('#ipQuizSelect');
+    if (qs) qs.addEventListener('change', (e) => { ipQuizSel = e.target.value; renderIp(); });
+    $$('[data-ipact]', host).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const act = btn.dataset.ipact;
+        const scope = btn.dataset.scope, list = btn.dataset.list;
+        try {
+          const ts = Q.serverTs();
+          if (scope === 'global') {
+            const basePath = 'ipRules/global/' + list;
+            if (act === 'add') {
+              const ip = ($('[data-ipinput="' + scope + ':' + list + '"]') || {}).value || '';
+              const note = ($('[data-ipnote="' + scope + ':' + list + '"]') || {}).value || '';
+              if (!validIpInput(ip)) { Q.toast('IP 주소 형식을 확인해 주세요 (예: 203.0.113.7 / 2001:db8::1)', 'err'); return; }
+              const key = Q.ipKey(ip);
+              if (!key) { Q.toast('IP 를 해석하지 못했어요', 'err'); return; }
+              const existing = (await Q.fb.db.ref(basePath + '/' + key).once('value')).val();
+              if (existing && existing.deleted !== true) { Q.toast('이미 목록에 있어요', 'err'); return; }
+              if (existing && existing.deleted === true) {
+                // soft delete 되었던 항목은 되살리기(restore)로 처리
+                await Q.fb.db.ref(basePath + '/' + key).set(ipEntryForWrite(existing, ip, note, ts));
+              } else {
+                await Q.fb.db.ref(basePath + '/' + key).set(ipEntryForWrite(null, ip, note, ts));
+              }
+              await Q.logAudit('ip.update', { actorRole: S.role, detail: list + ' 목록에 ' + ip + ' 추가' });
+              Q.toast('추가했어요');
+            } else if (act === 'softdelete') {
+              const key = btn.dataset.ipkey;
+              const cur = (await Q.fb.db.ref(basePath + '/' + key).once('value')).val();
+              if (!cur) return;
+              if (!confirm('이 IP를 ' + (list === 'allow' ? '허용' : '차단') + ' 목록에서 뺄까요? (soft delete — 기록은 남아요)')) return;
+              const rec = { ip: cur.ip, note: cur.note || '', deleted: true, createdAt: cur.createdAt, updatedAt: ts, deletedAt: ts, deletedBy: S.user.uid };
+              await Q.fb.db.ref(basePath + '/' + key).set(rec);
+              await Q.logAudit('ip.update', { actorRole: S.role, detail: list + ' 목록에서 ' + cur.ip + ' soft delete' });
+              Q.toast('목록에서 뺐어요 (soft delete)');
+            }
+          } else if (scope.indexOf('quiz:') === 0) {
+            const quizId = scope.slice(5);
+            const basePath = 'ipRules/quizzes/' + quizId + '/' + list;
+            if (act === 'add') {
+              const ip = ($('[data-ipinput="' + scope + ':' + list + '"]') || {}).value || '';
+              const note = ($('[data-ipnote="' + scope + ':' + list + '"]') || {}).value || '';
+              if (!validIpInput(ip)) { Q.toast('IP 주소 형식을 확인해 주세요', 'err'); return; }
+              const key = Q.ipKey(ip);
+              const existing = (await Q.fb.db.ref(basePath + '/' + key).once('value')).val();
+              if (existing && existing.deleted !== true) { Q.toast('이미 목록에 있어요', 'err'); return; }
+              await Q.fb.db.ref(basePath + '/' + key).set(ipEntryForWrite(existing || null, ip, note, ts));
+              await Q.logAudit('ip.update', { actorRole: S.role, quizId: quizId, detail: '퀴즈 ' + list + ' 목록에 ' + ip + ' 추가' });
+              Q.toast('추가했어요');
+            } else if (act === 'softdelete') {
+              const key = btn.dataset.ipkey;
+              const cur = (await Q.fb.db.ref(basePath + '/' + key).once('value')).val();
+              if (!cur) return;
+              if (!confirm('이 IP를 퀴즈 목록에서 뺄까요? (soft delete)')) return;
+              await Q.fb.db.ref(basePath + '/' + key).set({ ip: cur.ip, note: cur.note || '', deleted: true, createdAt: cur.createdAt, updatedAt: ts, deletedAt: ts, deletedBy: S.user.uid });
+              await Q.logAudit('ip.update', { actorRole: S.role, quizId: quizId, detail: '퀴즈 ' + list + ' 목록에서 ' + cur.ip + ' soft delete' });
+              Q.toast('목록에서 뺐어요 (soft delete)');
+            }
+          }
+          await renderIp();
+        } catch (e) { toastErr('IP 규칙 저장 실패', e); }
+      });
+    });
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     접속 로그 · 운영 기록
+     ═══════════════════════════════════════════════════════════════════════ */
+  const ACCESS_ORDER = Object.keys(Q.ACCESS_EVENTS);
+  const AUDIT_ORDER = Object.keys(Q.AUDIT_EVENTS);
+
+  function stopLogListener() {
+    if (logRef && logHandler) { try { logRef.off('value', logHandler); } catch (_) {} }
+    logRef = null; logHandler = null;
+  }
+
+  async function renderLogs() {
+    const host = $('#tab-logs');
+    if (!(S.isAdmin || (S.perms && S.perms.viewLogs))) { host.innerHTML = '<div class="empty-note">권한이 없어요</div>'; return; }
+    const isAccess = S.logSub === 'access';
+    const events = isAccess ? Q.ACCESS_EVENTS : Q.AUDIT_EVENTS;
+    host.innerHTML = '<div class="panel-head"><div><h1>📜 접속 · 운영 로그</h1><p class="muted small">접속/비밀번호/로그인 기록(accessLogs)과 운영 기록(auditLogs). 로그는 생성 후 바꿀 수 없고, 관리자만 soft delete 할 수 있어요.</p></div>' +
+      '<div class="seg" id="logSubSeg"><button class="seg-btn' + (isAccess ? ' active' : '') + '" data-logsub="access" type="button">접속 로그</button><button class="seg-btn' + (isAccess ? '' : ' active') + '" data-logsub="audit" type="button">운영 기록</button></div></div>' +
+      '<div class="card pad"><div class="filter-bar">' +
+      '<label class="field"><span>이벤트</span><select id="lfEvent" class="input input-sm"><option value="">전체</option>' + Object.keys(events).map((k) => '<option value="' + k + '"' + (S.logFilter.event === k ? ' selected' : '') + '>' + Q.esc(events[k]) + ' (' + k + ')</option>').join('') + '</select></label>' +
+      (isAccess ? '<label class="field"><span>IP</span><input id="lfIp" class="input input-sm" value="' + Q.esc(S.logFilter.ip) + '" placeholder="예: 203.0.113" /></label>' : '') +
+      '<label class="field"><span>퀴즈 ID</span><input id="lfQuiz" class="input input-sm" value="' + Q.esc(S.logFilter.quizId) + '" placeholder="quizId" /></label>' +
+      '<label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="lfDel"' + (S.logFilter.includeDeleted ? ' checked' : '') + ' /> 삭제된 항목 포함</label>' +
+      '<button class="btn btn-sm" id="lfApply" type="button">필터 적용</button>' +
+      '<button class="btn btn-sm btn-ghost" id="lfReload" type="button">새로고침</button></div>' +
+      '<div id="logList" class="list-box"><span class="spinner"></span> <span class="small muted">로그를 불러오는 중…</span></div>' +
+      '<p class="small muted" style="margin-top:10px;">최근 300개까지 실시간으로 표시해요. 행을 클릭하면 전체 상세(화면 크기 · 새로고침 Hz · UA · 시간대 등)가 펼쳐져요.</p></div>';
+
+    $$('#logSubSeg .seg-btn', host).forEach((b) => b.addEventListener('click', () => { S.logSub = b.dataset.logsub; S.logFilter.event = ''; renderLogs(); }));
+    $('#lfApply').addEventListener('click', () => {
+      S.logFilter.event = $('#lfEvent').value;
+      const ipEl = $('#lfIp'); if (ipEl) S.logFilter.ip = ipEl.value.trim();
+      S.logFilter.quizId = $('#lfQuiz').value.trim();
+      S.logFilter.includeDeleted = $('#lfDel').checked;
+      renderLogs();
+    });
+    $('#lfReload').addEventListener('click', () => renderLogs());
+    ['lfEvent', 'lfDel'].forEach((id) => $('#' + id).addEventListener('change', () => $('#lfApply').click()));
+
+    stopLogListener();
+    const path = isAccess ? 'accessLogs' : 'auditLogs';
+    logRef = Q.fb.db.ref(path).orderByKey().limitToLast(300);
+    logHandler = (snap) => {
+      const val = snap.val() || {};
+      const rows = Object.entries(val).map(([id, v]) => Object.assign({ id }, v)).sort((a, b) => (b.ts || 0) - (a.ts || 0));
+      drawLogs(rows, isAccess, events);
+    };
+    logRef.on('value', logHandler, (err) => {
+      console.error('로그 구독 오류', err);
+      const host2 = $('#logList');
+      if (host2) host2.innerHTML = '<div class="notice danger small">로그를 불러오지 못했어요. 규칙 게시 여부와 권한을 확인해 주세요.</div>';
+    });
+  }
+
+  function drawLogs(rows, isAccess, events) {
+    const host = $('#logList');
+    if (!host) return;
+    const f = S.logFilter;
+    let list = rows.filter((r) => {
+      if (f.event && r.event !== f.event) return false;
+      if (f.quizId && String(r.quizId || '').indexOf(f.quizId) < 0) return false;
+      if (isAccess && f.ip && String(r.ip || '').indexOf(f.ip) < 0 && String(r.ip6 || '').indexOf(f.ip) < 0) return false;
+      if (!f.includeDeleted && r.deleted === true) return false;
+      return true;
+    });
+    if (!list.length) { host.innerHTML = '<p class="small muted">조건에 맞는 로그가 없어요.</p>'; return; }
+    const canIpManage = S.isAdmin || (S.perms && S.perms.manageIpRules === true);
+    host.innerHTML = list.slice(0, 200).map((r) => {
+      const evLabel = events[r.event] || r.event;
+      const del = r.deleted === true;
+      const badgeCls = r.outcome === 'ok' ? 'ok' : r.outcome === 'fail' ? 'danger' : r.outcome === 'blocked' ? 'danger' : '';
+      if (isAccess) {
+        const deviceSummary = (r.screenW || 0) + '×' + (r.screenH || 0) + ' · ' + (r.refreshHz || 0) + 'Hz · ' + (r.orientation || '—') + ' · DPR ' + (r.dpr || 0);
+        const detail = '<div class="log-detail" hidden>' +
+          '<span><b>JSON</b>' + Q.esc(JSON.stringify({ event: r.event, outcome: r.outcome, reason: r.reason, quizId: r.quizId, uid: r.uid, email: r.email, role: r.role })) + '</span>' +
+          '<span><b>IP</b>' + Q.esc(r.ip || '—') + (r.ip6 ? ' / ' + Q.esc(r.ip6) : '') + '</span><span><b>ipKey</b>' + Q.esc(r.ipKey || '—') + '</span>' +
+          '<span><b>해상도</b>screen ' + Q.esc(r.screenW) + '×' + Q.esc(r.screenH) + ' · inner ' + Q.esc(r.innerW) + '×' + Q.esc(r.innerH) + '</span>' +
+          '<span><b>물리 픽셀(추정)</b>' + Q.esc(r.physW) + '×' + Q.esc(r.physH) + ' · DPR ' + Q.esc(r.dpr) + '</span>' +
+          '<span><b>화면비</b>' + Q.esc(r.aspect || '—') + ' · ' + Q.esc(r.orientation || '—') + '</span>' +
+          '<span><b>주사율(추정)</b>' + Q.esc(r.refreshHz || 0) + ' Hz</span>' +
+          '<span><b>언어/시간대</b>' + Q.esc(r.lang || '—') + ' · ' + Q.esc(r.tz || '—') + '</span>' +
+          '<span><b>네트워크</b>' + Q.esc(r.netType || '—') + ' · downlink ' + Q.esc(r.downlink || 0) + '</span>' +
+          '<span><b>플랫폼</b>' + Q.esc(r.platform || '—') + '</span>' +
+          '<span style="grid-column:1/-1;"><b>UA</b>' + Q.esc(r.ua || '—') + '</span>' +
+          '<span style="grid-column:1/-1;"><b>Referrer</b>' + Q.esc(r.referrer || '—') + '</span>' +
+          '</div>';
+        return '<div class="log-card' + (del ? ' deleted' : '') + '" data-log-id="' + Q.esc(r.id) + '" data-log-kind="access">' +
+          '<div class="log-card-head"><span class="badge ' + (r.event && r.event.indexOf('password.fail') >= 0 || r.event === 'play.blocked' || r.event === 'auth.login.fail' ? 'danger' : 'accent') + '">' + Q.esc(evLabel) + '</span>' +
+          (r.outcome && r.outcome !== 'none' ? '<span class="badge ' + badgeCls + '">' + Q.esc(r.outcome) + '</span>' : '') +
+          (r.quizId ? '<span class="badge">quiz ' + Q.esc(r.quizId) + '</span>' : '') +
+          (del ? '<span class="badge danger">soft deleted</span>' : '') +
+          '<span class="time">' + Q.fmtTsFull(r.ts) + '</span></div>' +
+          '<div class="line">' + Q.esc(r.email || r.uid || '익명') + (r.role ? ' (' + Q.esc(Q.ROLE_LABEL[r.role] || r.role) + ')' : '') + ' · IP ' + Q.esc(r.ip || '—') + (r.ip6 ? ' / ' + Q.esc(r.ip6) : '') + (r.reason ? ' · ' + Q.esc(r.reason) : '') + '</div>' +
+          '<div class="line muted">' + Q.esc(deviceSummary) + '</div>' + detail +
+          '<div class="row-wrap"><button class="btn btn-xs btn-ghost" data-logact="toggle" type="button">상세 보기</button>' +
+          (S.isAdmin && !del ? '<button class="btn btn-xs btn-danger" data-logact="softdelete" data-log-kind="access" type="button">soft 삭제</button>' : '') +
+          (canIpManage && r.ip && !del ? '<button class="btn btn-xs" data-logact="blockip" data-ip="' + Q.esc(r.ip) + '" data-ipkey="' + Q.esc(r.ipKey || '') + '" type="button">이 IP 차단</button>' : '') +
+          '</div></div>';
+      }
+      // audit
+      const detail = '<div class="log-detail" hidden>' +
+        '<span><b>actorUid</b>' + Q.esc(r.actorUid || '—') + '</span><span><b>targetUid</b>' + Q.esc(r.targetUid || '—') + '</span>' +
+        '<span><b>targetEmail</b>' + Q.esc(r.targetEmail || '—') + '</span><span><b>quizId</b>' + Q.esc(r.quizId || '—') + '</span>' +
+        '<span style="grid-column:1/-1;"><b>detail</b>' + Q.esc(r.detail || '—') + '</span></div>';
+      return '<div class="log-card' + (del ? ' deleted' : '') + '" data-log-id="' + Q.esc(r.id) + '" data-log-kind="audit">' +
+        '<div class="log-card-head"><span class="badge ' + (r.event === 'quiz.export' ? 'warn' : 'accent') + '">' + Q.esc(evLabel) + '</span>' +
+        '<span class="badge ' + (r.outcome === 'fail' ? 'danger' : 'ok') + '">' + Q.esc(r.outcome) + '</span>' +
+        (r.quizId ? '<span class="badge">quiz ' + Q.esc(r.quizId) + '</span>' : '') +
+        (del ? '<span class="badge danger">soft deleted</span>' : '') +
+        '<span class="time">' + Q.fmtTsFull(r.ts) + '</span></div>' +
+        '<div class="line">' + Q.esc(r.actorEmail || r.actorUid || '—') + ' (' + Q.esc(Q.ROLE_LABEL[r.actorRole] || r.actorRole || '—') + ')' + (r.targetEmail ? ' → ' + Q.esc(r.targetEmail) : '') + '</div>' +
+        '<div class="line muted">' + Q.esc(r.detail || '') + '</div>' + detail +
+        '<div class="row-wrap"><button class="btn btn-xs btn-ghost" data-logact="toggle" type="button">상세 보기</button>' +
+        (S.isAdmin && !del ? '<button class="btn btn-xs btn-danger" data-logact="softdelete" data-log-kind="audit" type="button">soft 삭제</button>' : '') +
+        '</div></div>';
+    }).join('');
+
+    host.querySelectorAll('[data-logact]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const card = btn.closest('.log-card');
+        const act = btn.dataset.logact;
+        const id = card.dataset.logId;
+        const kind = card.dataset.logKind;
+        if (act === 'toggle') {
+          const d = card.querySelector('.log-detail');
+          if (d) d.hidden = !d.hidden;
+          btn.textContent = (d && !d.hidden) ? '상세 접기' : '상세 보기';
+          return;
+        }
+        if (act === 'softdelete') {
+          if (!S.isAdmin) return;
+          if (!confirm('이 로그를 soft delete 할까요? (deleted:true 로 보관 · [삭제된 항목 포함]에서 다시 볼 수 있어요)')) return;
+          try {
+            const ref = Q.fb.db.ref((kind === 'access' ? 'accessLogs' : 'auditLogs') + '/' + id);
+            const cur = (await ref.once('value')).val();
+            if (!cur) return;
+            const ts = Q.serverTs();
+            await ref.set(Object.assign({}, cur, { deleted: true, deletedAt: ts, deletedBy: S.user.uid }));
+            Q.toast('로그를 soft delete 했어요');
+          } catch (err) { toastErr('로그 soft 삭제 실패', err); }
+          return;
+        }
+        if (act === 'blockip') {
+          const ip = btn.dataset.ip;
+          const key = btn.dataset.ipkey || Q.ipKey(ip);
+          try {
+            const ts = Q.serverTs();
+            const existing = (await Q.fb.db.ref('ipRules/global/block/' + key).once('value')).val();
+            if (existing && existing.deleted !== true) { Q.toast('이미 차단 목록에 있어요'); return; }
+            await Q.fb.db.ref('ipRules/global/block/' + key).set({ ip: String(ip).slice(0, 64), note: '로그에서 차단', deleted: false, createdAt: existing && existing.createdAt ? existing.createdAt : ts, updatedAt: ts });
+            await Q.logAudit('ip.update', { actorRole: S.role, detail: '로그에서 ' + ip + ' 차단 목록 추가' });
+            Q.toast('차단 목록에 추가했어요');
+            renderLogs();
+          } catch (err) { toastErr('IP 차단 실패', err); }
+        }
+      });
+    });
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     템플릿 목록
+     ═══════════════════════════════════════════════════════════════════════ */
+  async function renderTemplates() {
+    const host = $('#tab-templates');
+    host.innerHTML = '<div class="panel-head"><div><h1>🧩 템플릿</h1><p class="muted small">템플릿은 <code>templates/</code> 폴더에서 <code>templates/manifest.json</code> 으로 불러와요. 배경 위에 글씨만 얹는 오버레이 방식이라, 문제를 고쳐도 배경은 그대로 예요.</p></div></div><div class="state-card" style="width:auto;padding:24px;"><span class="spinner"></span></div>';
+    let manifest;
+    try { manifest = await ensureManifest(); } catch (e) { toastErr('템플릿 목록을 불러오지 못했어요', e); host.innerHTML = '<div class="notice danger">templates/manifest.json 을 불러오지 못했어요.</div>'; return; }
+    const cards = (manifest.templates || []).map((t) =>
+      '<article class="tpl-card card" data-tpl-id="' + Q.esc(t.id) + '">' +
+      '<img src="' + Q.esc(TPL_BASE + t.thumbnail) + '" alt="' + Q.esc(t.name) + ' 썸네일" loading="lazy" />' +
+      '<h3>' + Q.esc(t.name) + ' <span class="badge">' + Q.esc(t.id) + '</span></h3>' +
+      '<p>' + Q.esc(t.description || '') + '</p>' +
+      '<div class="row-wrap"><span class="badge accent">기본 폰트 · ' + Q.esc(Q.fontPreset(t.defaultFont).name.split(' (')[0]) + '</span><span class="badge">16:9</span></div>' +
+      '<div class="row-wrap"><button class="btn btn-sm" data-tplact="preview" type="button">👁 미리보기</button>' +
+      '<button class="btn btn-sm btn-primary" data-tplact="new" type="button"' + (canCreateQuiz() ? '' : ' disabled') + '>이 템플릿으로 새 퀴즈</button></div>' +
+      (canCreateQuiz() ? '' : '<p class="small muted">새 퀴즈를 만들려면 [createQuiz] 권한이 필요해요.</p>') +
+      '</article>').join('');
+    host.innerHTML = '<div class="panel-head"><div><h1>🧩 템플릿 목록</h1><p class="muted small">템플릿은 <code>templates/</code> 폴더에서 <code>templates/manifest.json</code> 으로 불러와요. 배경 위에 글씨만 얹는 오버레이 방식이라, 문제를 고쳐도 배경은 그대로 예요.</p></div></div>' +
+      '<div class="tpl-grid">' + cards + '</div>' +
+      '<div class="card pad stack-gap" style="margin-top:16px;"><h2 class="sec-title">➕ 새 템플릿 추가하기 (GitHub 에 바로 배포)</h2>' +
+      '<p class="small muted">1) <code>templates/&lt;id&gt;/</code> 폴더에 <strong>글자 없는 16:9 배경 PNG</strong> 들을 올려요. 2) 같은 폴더에 <code>manifest.json</code> 을 만들고 3) <code>templates/manifest.json</code> 의 <code>templates</code> 배열에 항목을 하나 추가해 푸시하면 끝! 코드 수정은 필요 없어요.</p>' +
+      '<pre class="code-block">templates/\n  manifest.json                 ← 템플릿 목록 (여기에 항목 추가)\n  my-template/\n    manifest.json               ← 배경 · 레이아웃 · 필드 좌표\n    cover.png  prompt.png  end.png ... (16:9, 글자 없는 배경)\n\n// templates/manifest.json 에 추가:\n{ "id": "my-template", "name": "내 템플릿", "description": "설명",\n  "manifest": "my-template/manifest.json", "thumbnail": "my-template/cover.png",\n  "defaultFont": "galmuri-bold" }\n\n// templates/my-template/manifest.json (필드 좌표는 무대 대비 %)\n{\n  "id": "my-template", "name": "내 템플릿", "defaultFont": "galmuri-bold",\n  "promptVariants": ["promptA", "promptB"],\n  "backgrounds": { "cover": "cover.png", "promptA": "promptA.png", "promptB": "promptB.png", "end": "end.png" },\n  "layouts": {\n    "promptA": { "bg": "promptA", "fields": [\n      { "value": "{prompt}", "box": { "x": 10, "y": 20, "w": 80, "h": 30 },\n        "size": 6.0, "color": "#FFFFFF", "stroke": 0.6, "strokeColor": "#000000",\n        "align": "center", "valign": "middle", "fit": "shrink" }\n    ] }\n  }\n}</pre>' +
+      '<p class="small muted">· <code>box</code> 의 x · w · size 는 무대 <strong>가로 %</strong>, y · h 는 <strong>세로 %</strong> 예요. · <code>value</code> 에는 <code>{title} {subtitle} {brand} {category} {categoryDot} {prompt} {answer} {hint} {source} {body} {bodyLine1} {index} {total} {endTitle}</code> 토큰을 쓸 수 있어요. · 레이아웃 키: <code>cover · info · rules · prompt(promptVariants) · end</code>.</p></div>';
+
+    host.querySelectorAll('[data-tplact]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const card = btn.closest('[data-tpl-id]');
+        const id = card.dataset.tplId;
+        if (btn.dataset.tplact === 'new') {
+          if (!canCreateQuiz()) return;
+          try {
+            const tpl = await loadTemplate(id);
+            E = newEditor(id, null);
+            E.template = tpl;
+            E.meta.title = ''; E.meta.subtitle = ''; E.meta.brand = '';
+            E.meta.fontFamily = templateDefaultFont(id);
+            E.allSlides = [
+              Object.assign(blankSlideObj({ kind: 'cover', order: 0 }), { id: '0', _local: true, _persisted: false }),
+              Object.assign(blankSlideObj({ kind: 'prompt', order: 1, prompt: '첫 번째 제시어', answer: '' }), { id: '1', _local: true, _persisted: false }),
+              Object.assign(blankSlideObj({ kind: 'end', order: 2, prompt: id === 'charades' ? '수고\n했어요' : '' }), { id: '2', _local: true, _persisted: false }),
+            ];
+            S.tab = 'quizzes';
+            $$('#adminTabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'quizzes'));
+            $$('.tab-panel').forEach((p) => { p.hidden = p.id !== 'tab-quizzes'; });
+            $('#quizListView').hidden = true;
+            $('#quizEditorView').hidden = false;
+            showEditor();
+          } catch (e) { toastErr('템플릿을 열지 못했어요', e); }
+        } else {
+          try {
+            const tpl = await loadTemplate(id);
+            const sample = window.QuizPresets && window.QuizPresets[id] ? window.QuizPresets[id]() : null;
+            const act = sample ? sample.slides.map((s, i) => Object.assign({ id: String(i), order: i }, s)) : [{ id: '0', kind: 'cover', order: 0, prompt: '', answer: '', category: '', hint: '', source: '', body: '' }];
+            const m = Q.openModal('<div class="modal-head"><h2>👁 ' + Q.esc(tpl.name) + ' 미리보기</h2><button class="btn btn-sm btn-ghost" id="tplPrevClose" type="button">닫기</button></div>' +
+              '<div class="stage-wrap"><div class="stage" id="tplPrevStage"></div></div>' +
+              '<div class="preview-controls" style="justify-content:center;"><button class="btn btn-sm btn-ghost" id="tplPrevPrev" type="button">←</button><span class="small muted" id="tplPrevPos"></span><button class="btn btn-sm btn-ghost" id="tplPrevNext" type="button">→</button></div>', { wide: true });
+            let pi = 0;
+            const baseData = { title: sample ? sample.title : tpl.name, subtitle: sample ? sample.subtitle : '', brand: sample && sample.brand ? sample.brand : '중계중 1-2', fontFamily: tpl.defaultFont };
+            const totalPrompts = act.filter((s) => s.kind === 'prompt').length;
+            const draw = () => {
+              const s = act[pi];
+              let idx = 0, ord = 0, seen = 0;
+              act.forEach((x, i) => { if (x.kind === 'prompt') { if (i <= pi) { idx = seen + 1; ord = seen; } seen++; } });
+              OV.render($('#tplPrevStage', m), tpl, TPL_BASE, { data: baseData, slide: Object.assign({}, s, { _ordinal: ord }), index: idx, total: totalPrompts, reveal: s.kind === 'prompt' && tpl.promptVariants && tpl.promptVariants[0] !== 'prompt' ? false : true, fontPreset: Q.fontPreset(tpl.defaultFont) });
+              $('#tplPrevPos', m).textContent = (pi + 1) + ' / ' + act.length;
+            };
+            $('#tplPrevClose', m).addEventListener('click', Q.closeModal);
+            $('#tplPrevPrev', m).addEventListener('click', () => { pi = (pi - 1 + act.length) % act.length; draw(); });
+            $('#tplPrevNext', m).addEventListener('click', () => { pi = (pi + 1) % act.length; draw(); });
+            draw();
+          } catch (e) { toastErr('미리보기를 열지 못했어요', e); }
+        }
+      });
+    });
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     전역 이벤트 / 초기화
+     ═══════════════════════════════════════════════════════════════════════ */
+  function bindGlobalEvents() {
+    $$('#adminTabs .tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+    document.addEventListener('click', (e) => {
+      const close = e.target.closest && e.target.closest('[data-close-modal]');
+      if (close) Q.closeModal();
+    });
+    // 로그아웃 (여러 화면 버튼)
+    ['logoutBtn', 'deniedLogout', 'nopermLogout'].forEach((id) => {
+      const b = document.getElementById(id);
+      if (b) b.addEventListener('click', async () => {
+        try { sessionStorage.clear(); } catch (_) {}
+        try { await Q.fb.auth.signOut(); } catch (_) {}
+      });
+    });
+    // 상태 새로고침
+    ['deniedRefresh', 'nopermRefresh'].forEach((id) => {
+      const b = document.getElementById(id);
+      if (b) b.addEventListener('click', async () => {
+        const u = Q.fb.auth.currentUser;
+        if (u) await loadContext(u);
+      });
+    });
+    // 퀴즈 목록 버튼들
+    $('#newQuizBtn').addEventListener('click', async () => {
+      if (!canCreateQuiz()) { Q.toast('퀴즈 만들기 권한이 없어요', 'err'); return; }
+      try {
+        await ensureManifest();
+        const firstTpl = (S.manifest.templates && S.manifest.templates[0] && S.manifest.templates[0].id) || 'relay-quiz';
+        E = newEditor(firstTpl, null);
+        try { E.template = await loadTemplate(firstTpl); } catch (e) { toastErr('템플릿 로드 실패', e); return; }
+        $('#quizListView').hidden = true;
+        $('#quizEditorView').hidden = false;
+        showEditor();
+      } catch (e) { toastErr('새 퀴즈를 열지 못했어요', e); }
+    });
+    $('#quizScopeSwitch').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-scope]');
+      if (!b) return;
+      S.quizScope = b.dataset.scope;
+      renderQuizList();
+    });
+    $('#quizList').addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-act]');
+      const card = e.target.closest('[data-quiz-id]');
+      if (!btn || !card) return;
+      const q = findQuiz(card.dataset.quizId);
+      if (!q) return;
+      const act = btn.dataset.act;
+      if (act === 'edit') {
+        if (q.deleted === true && !S.isAdmin) { Q.toast('삭제된 퀴즈는 관리자만 볼 수 있어요', 'err'); return; }
+        if (!canEditQuiz(q) && !(q.deleted && S.isAdmin)) { Q.toast('편집 권한이 없어요', 'err'); return; }
+        await editExisting(q);
+      } else if (act === 'duplicate') duplicateQuiz(q);
+      else if (act === 'delete') softDeleteQuiz(q);
+      else if (act === 'restore') restoreQuiz(q);
+      else if (act === 'share') copyShareLink(q);
+      else if (act === 'qr') showQrModal(q);
+    });
+    bindEditorInputs();
+  }
+
+  async function init() {
+    Q.applyTheme();
+    bindGlobalEvents();
+    if (!Q.initFirebase()) {
+      hideAllStates();
+      showState('guest');
+      $('#guestDesc').textContent = Q.isPlaceholderConfig()
+        ? 'Firebase 설정(js/firebase-config.js)이 아직 비어 있어요. 설정을 입력하면 로그인 후 콘솔을 쓸 수 있어요.'
+        : 'Firebase SDK를 불러오지 못했어요. 인터넷 연결을 확인해 주세요.';
+      if (Q.isPlaceholderConfig()) Q.showSetupBanner();
+      return;
+    }
+    Q.fb.auth.onAuthStateChanged(async (user) => {
+      if (!user) {
+        S.ready = false; S.user = null;
+        showState('guest');
+        return;
+      }
+      if (S.ready && S.user && S.user.uid === user.uid) return;
+      await loadContext(user);
+    });
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

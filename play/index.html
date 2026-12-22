@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#0c0a08" />
+<meta name="description" content="Quiz — 온라인 퀴즈 송출 화면" />
+<title>Quiz · 온라인 송출</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext x='32' y='48' font-size='44' text-anchor='middle'%3E🎯%3C/text%3E%3C/svg%3E" />
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard-dynamic-subset.css" />
+<link rel="stylesheet" href="../css/base.css" />
+<link rel="stylesheet" href="../css/overlay.css" />
+<link rel="stylesheet" href="../css/play.css" />
+</head>
+<body class="play-page">
+
+<!-- 로딩 -->
+<div class="play-loading" id="playLoading">
+  <span class="spinner" aria-hidden="true"></span>
+  <p>퀴즈를 준비하는 중…</p>
+</div>
+
+<!-- 게이트/오류 화면 -->
+<div class="play-gate" id="playGate" hidden>
+  <div class="play-gate-card" id="playGateCard"></div>
+</div>
+
+<!-- 플레이어 -->
+<div class="play-player" id="playPlayer" hidden>
+  <div class="play-progress" id="playProgress"><span id="playProgressBar"></span></div>
+
+  <div class="play-topbar">
+    <div class="play-top-left">
+      <span class="play-chip play-title-chip" id="playTitleChip"></span>
+      <span class="play-chip" id="playLockChip" hidden>🔒 비밀번호 퀴즈</span>
+    </div>
+    <div class="play-top-actions">
+      <button class="play-chip play-btn" id="playTimerBtn" type="button" hidden>⏱ 시작</button>
+      <span class="play-chip play-timer" id="playTimerChip" hidden>00:00</span>
+      <button class="play-chip play-btn" id="playShareBtn" type="button">🔗 링크</button>
+      <button class="play-chip play-btn" id="playQrBtn" type="button">📱 QR</button>
+      <button class="play-chip play-btn" id="playFullBtn" type="button">⛶ 전체화면</button>
+    </div>
+  </div>
+
+  <div class="play-stage-wrap">
+    <div class="stage play-stage" id="playStage" aria-live="polite"></div>
+  </div>
+
+  <div class="play-bottombar">
+    <button class="play-chip play-btn play-nav" id="playPrevBtn" type="button" aria-label="이전 슬라이드">←</button>
+    <div class="play-bottom-center">
+      <button class="play-chip play-btn play-reveal" id="playRevealBtn" type="button" hidden>👁 정답 공개</button>
+      <button class="play-chip play-btn" id="playOverviewBtn" type="button">▦ 전체 보기</button>
+    </div>
+    <span class="play-chip play-pos" id="playPos">0 / 0</span>
+    <button class="play-chip play-btn play-nav" id="playNextBtn" type="button" aria-label="다음 슬라이드">→</button>
+  </div>
+
+  <div class="play-hint" id="playHint">← → / Space 이동 · Enter 정답 공개 · O 전체 보기 · F 전체화면</div>
+
+  <div class="play-overview" id="playOverview" hidden>
+    <div class="play-overview-head">
+      <strong>전체 슬라이드</strong>
+      <button class="play-chip play-btn" id="playOverviewClose" type="button">닫기</button>
+    </div>
+    <div class="play-overview-grid" id="playOverviewGrid"></div>
+  </div>
+</div>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="../js/firebase-config.js"></script>
+<script src="../js/qrcode-generator.js"></script>
+<script src="../js/common.js"></script>
+<script src="../js/overlay.js"></script>
+<script src="../js/play.js"></script>
+</body>
+</html>

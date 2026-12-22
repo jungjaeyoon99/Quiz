@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#F9F6F0" />
+<meta name="description" content="Quiz — 퀴즈를 만들고 온라인으로 바로 송출하는 플랫폼" />
+<title>Quiz · 온라인 퀴즈 송출</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext x='32' y='48' font-size='44' text-anchor='middle'%3E🎯%3C/text%3E%3C/svg%3E" />
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard-dynamic-subset.css" />
+<link rel="stylesheet" href="css/base.css" />
+<link rel="stylesheet" href="css/auth.css" />
+</head>
+<body class="auth-page">
+
+<header class="auth-head">
+  <a class="brand" href="./" aria-label="Quiz 홈">
+    <span class="brand-mark" aria-hidden="true">🎯</span>
+    <span>Quiz</span>
+    <span class="tag">ONLINE</span>
+  </a>
+  <button class="theme-toggle" type="button" aria-label="다크 모드로">🌙</button>
+</header>
+
+<main class="auth-main">
+  <section class="auth-card glass" id="authCard" aria-live="polite">
+    <div class="auth-hero">
+      <div class="auth-emoji" aria-hidden="true">🎯</div>
+      <h1>퀴즈 온라인 송출</h1>
+      <p>로그인하고, 템플릿 위에 문제를 얹어<br />링크 하나로 교실 TV에 바로 송출하세요.</p>
+    </div>
+
+    <!-- 로그인 / 회원가입 -->
+    <div id="authForms">
+      <div class="auth-tabs" role="tablist" aria-label="로그인 또는 회원가입">
+        <button class="tab active" id="tabLogin" type="button" role="tab" aria-selected="true">로그인</button>
+        <button class="tab" id="tabSignup" type="button" role="tab" aria-selected="false">회원가입</button>
+      </div>
+
+      <form class="auth-form" id="loginForm" autocomplete="on" novalidate style="margin-top:12px;">
+        <label class="field">
+          <span>이메일</span>
+          <input type="email" id="loginEmail" name="email" placeholder="you@example.com" autocomplete="email" required />
+        </label>
+        <label class="field">
+          <span>비밀번호</span>
+          <input type="password" id="loginPassword" name="password" placeholder="비밀번호" autocomplete="current-password" required />
+        </label>
+        <button class="btn btn-primary" id="loginBtn" type="submit">로그인</button>
+      </form>
+
+      <form class="auth-form" id="signupForm" autocomplete="on" novalidate hidden style="margin-top:12px;">
+        <label class="field">
+          <span>이메일</span>
+          <input type="email" id="signupEmail" name="email" placeholder="you@example.com" autocomplete="email" required />
+        </label>
+        <label class="field">
+          <span>비밀번호 (6자 이상)</span>
+          <input type="password" id="signupPassword" name="password" placeholder="비밀번호" autocomplete="new-password" required />
+        </label>
+        <label class="field">
+          <span>비밀번호 확인</span>
+          <input type="password" id="signupPassword2" name="password2" placeholder="비밀번호 다시 입력" autocomplete="new-password" required />
+        </label>
+        <button class="btn btn-primary" id="signupBtn" type="submit">가입하고 승인 요청하기</button>
+        <p class="auth-note">가입하면 <strong>승인 대기</strong> 상태가 돼요. 관리자(또는 승인 권한을 받은 부관리자)가 승인하면 바로 사용할 수 있어요.</p>
+      </form>
+
+      <div class="auth-msg" id="authMsg" role="alert"></div>
+      <div class="notice" id="configNotice" hidden style="margin-top:8px;"></div>
+    </div>
+
+    <!-- 승인 상태 패널 -->
+    <div class="status-panel" id="statusPanel" hidden>
+      <div class="status-emoji" id="statusEmoji" aria-hidden="true">⏳</div>
+      <h2 id="statusTitle">승인 대기 중</h2>
+      <p id="statusDesc">관리자가 승인하면 자동으로 콘솔로 이동해요.</p>
+      <div class="status-meta">
+        <span>이메일 · <code id="statusEmail"></code></span>
+        <span>내 UID · <code id="statusUid"></code></span>
+      </div>
+      <div class="row-wrap" style="justify-content:center;margin-top:4px;">
+        <button class="btn btn-sm" id="refreshStatusBtn" type="button">상태 새로고침</button>
+        <button class="btn btn-sm btn-ghost" id="logoutBtn" type="button">로그아웃</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="auth-features" aria-label="주요 기능">
+    <div class="auth-feature"><span class="ico">🧩</span><span class="t">템플릿 오버레이</span><span class="d">배경 위에 글씨만 얹어<br />언제든 다시 편집</span></div>
+    <div class="auth-feature"><span class="ico">📺</span><span class="t">링크·QR 송출</span><span class="d">16:9 무대<br />키보드·스와이프로 진행</span></div>
+    <div class="auth-feature"><span class="ico">🛡️</span><span class="t">역할별 권한</span><span class="d">관리자 &gt; 부관리자 &gt; 사용자<br />모든 삭제는 soft delete</span></div>
+  </section>
+  <p class="auth-foot">© 2026 Quiz · jjy0205.site</p>
+</main>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="js/firebase-config.js"></script>
+<script src="js/common.js"></script>
+<script src="js/auth.js"></script>
+</body>
+</html>

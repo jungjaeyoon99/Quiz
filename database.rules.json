@@ -1,0 +1,443 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "roles": {
+      ".read": "auth != null && root.child('roles').child(auth.uid).val() === 'admin'",
+      ".write": false,
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || auth != null && root.child('roles').child(auth.uid).val() === 'admin')",
+        ".write": false,
+        ".validate": "newData.isString() && (newData.val() === 'admin' || newData.val() === 'subadmin' || newData.val() === 'user')"
+      }
+    },
+    "permissions": {
+      ".read": "auth != null",
+      ".write": "auth != null && root.child('roles').child(auth.uid).val() === 'admin' && newData.exists() && newData.hasChildren(['admin','subadmin','user']) && newData.child('admin').hasChildren(['viewQuizzes','createQuiz','editOwnQuiz','deleteOwnQuiz','editAnyQuiz','deleteAnyQuiz','setQuizPassword','manageIpRules','approveUsers','viewLogs']) && newData.child('admin').child('viewQuizzes').val() === true && newData.child('admin').child('createQuiz').val() === true && newData.child('admin').child('editOwnQuiz').val() === true && newData.child('admin').child('deleteOwnQuiz').val() === true && newData.child('admin').child('editAnyQuiz').val() === true && newData.child('admin').child('deleteAnyQuiz').val() === true && newData.child('admin').child('setQuizPassword').val() === true && newData.child('admin').child('manageIpRules').val() === true && newData.child('admin').child('approveUsers').val() === true && newData.child('admin').child('viewLogs').val() === true && newData.child('subadmin').hasChildren(['viewQuizzes','createQuiz','editOwnQuiz','deleteOwnQuiz','editAnyQuiz','deleteAnyQuiz','setQuizPassword','manageIpRules','approveUsers','viewLogs']) && newData.child('user').hasChildren(['viewQuizzes','createQuiz','editOwnQuiz','deleteOwnQuiz','editAnyQuiz','deleteAnyQuiz','setQuizPassword','manageIpRules','approveUsers','viewLogs']) && ((newData.child('subadmin').child('viewQuizzes').val() !== true || newData.child('admin').child('viewQuizzes').val() === true) && (newData.child('subadmin').child('createQuiz').val() !== true || newData.child('admin').child('createQuiz').val() === true) && (newData.child('subadmin').child('editOwnQuiz').val() !== true || newData.child('admin').child('editOwnQuiz').val() === true) && (newData.child('subadmin').child('deleteOwnQuiz').val() !== true || newData.child('admin').child('deleteOwnQuiz').val() === true) && (newData.child('subadmin').child('editAnyQuiz').val() !== true || newData.child('admin').child('editAnyQuiz').val() === true) && (newData.child('subadmin').child('deleteAnyQuiz').val() !== true || newData.child('admin').child('deleteAnyQuiz').val() === true) && (newData.child('subadmin').child('setQuizPassword').val() !== true || newData.child('admin').child('setQuizPassword').val() === true) && (newData.child('subadmin').child('manageIpRules').val() !== true || newData.child('admin').child('manageIpRules').val() === true) && (newData.child('subadmin').child('approveUsers').val() !== true || newData.child('admin').child('approveUsers').val() === true) && (newData.child('subadmin').child('viewLogs').val() !== true || newData.child('admin').child('viewLogs').val() === true)) && ((newData.child('user').child('viewQuizzes').val() !== true || newData.child('subadmin').child('viewQuizzes').val() === true) && (newData.child('user').child('createQuiz').val() !== true || newData.child('subadmin').child('createQuiz').val() === true) && (newData.child('user').child('editOwnQuiz').val() !== true || newData.child('subadmin').child('editOwnQuiz').val() === true) && (newData.child('user').child('deleteOwnQuiz').val() !== true || newData.child('subadmin').child('deleteOwnQuiz').val() === true) && (newData.child('user').child('editAnyQuiz').val() !== true || newData.child('subadmin').child('editAnyQuiz').val() === true) && (newData.child('user').child('deleteAnyQuiz').val() !== true || newData.child('subadmin').child('deleteAnyQuiz').val() === true) && (newData.child('user').child('setQuizPassword').val() !== true || newData.child('subadmin').child('setQuizPassword').val() === true) && (newData.child('user').child('manageIpRules').val() !== true || newData.child('subadmin').child('manageIpRules').val() === true) && (newData.child('user').child('approveUsers').val() !== true || newData.child('subadmin').child('approveUsers').val() === true) && (newData.child('user').child('viewLogs').val() !== true || newData.child('subadmin').child('viewLogs').val() === true))",
+      ".validate": "newData.exists() && newData.hasChildren(['admin','subadmin','user']) && newData.child('admin').hasChildren(['viewQuizzes','createQuiz','editOwnQuiz','deleteOwnQuiz','editAnyQuiz','deleteAnyQuiz','setQuizPassword','manageIpRules','approveUsers','viewLogs']) && newData.child('admin').child('viewQuizzes').val() === true && newData.child('admin').child('createQuiz').val() === true && newData.child('admin').child('editOwnQuiz').val() === true && newData.child('admin').child('deleteOwnQuiz').val() === true && newData.child('admin').child('editAnyQuiz').val() === true && newData.child('admin').child('deleteAnyQuiz').val() === true && newData.child('admin').child('setQuizPassword').val() === true && newData.child('admin').child('manageIpRules').val() === true && newData.child('admin').child('approveUsers').val() === true && newData.child('admin').child('viewLogs').val() === true && newData.child('subadmin').hasChildren(['viewQuizzes','createQuiz','editOwnQuiz','deleteOwnQuiz','editAnyQuiz','deleteAnyQuiz','setQuizPassword','manageIpRules','approveUsers','viewLogs']) && newData.child('user').hasChildren(['viewQuizzes','createQuiz','editOwnQuiz','deleteOwnQuiz','editAnyQuiz','deleteAnyQuiz','setQuizPassword','manageIpRules','approveUsers','viewLogs']) && ((newData.child('subadmin').child('viewQuizzes').val() !== true || newData.child('admin').child('viewQuizzes').val() === true) && (newData.child('subadmin').child('createQuiz').val() !== true || newData.child('admin').child('createQuiz').val() === true) && (newData.child('subadmin').child('editOwnQuiz').val() !== true || newData.child('admin').child('editOwnQuiz').val() === true) && (newData.child('subadmin').child('deleteOwnQuiz').val() !== true || newData.child('admin').child('deleteOwnQuiz').val() === true) && (newData.child('subadmin').child('editAnyQuiz').val() !== true || newData.child('admin').child('editAnyQuiz').val() === true) && (newData.child('subadmin').child('deleteAnyQuiz').val() !== true || newData.child('admin').child('deleteAnyQuiz').val() === true) && (newData.child('subadmin').child('setQuizPassword').val() !== true || newData.child('admin').child('setQuizPassword').val() === true) && (newData.child('subadmin').child('manageIpRules').val() !== true || newData.child('admin').child('manageIpRules').val() === true) && (newData.child('subadmin').child('approveUsers').val() !== true || newData.child('admin').child('approveUsers').val() === true) && (newData.child('subadmin').child('viewLogs').val() !== true || newData.child('admin').child('viewLogs').val() === true)) && ((newData.child('user').child('viewQuizzes').val() !== true || newData.child('subadmin').child('viewQuizzes').val() === true) && (newData.child('user').child('createQuiz').val() !== true || newData.child('subadmin').child('createQuiz').val() === true) && (newData.child('user').child('editOwnQuiz').val() !== true || newData.child('subadmin').child('editOwnQuiz').val() === true) && (newData.child('user').child('deleteOwnQuiz').val() !== true || newData.child('subadmin').child('deleteOwnQuiz').val() === true) && (newData.child('user').child('editAnyQuiz').val() !== true || newData.child('subadmin').child('editAnyQuiz').val() === true) && (newData.child('user').child('deleteAnyQuiz').val() !== true || newData.child('subadmin').child('deleteAnyQuiz').val() === true) && (newData.child('user').child('setQuizPassword').val() !== true || newData.child('subadmin').child('setQuizPassword').val() === true) && (newData.child('user').child('manageIpRules').val() !== true || newData.child('subadmin').child('manageIpRules').val() === true) && (newData.child('user').child('approveUsers').val() !== true || newData.child('subadmin').child('approveUsers').val() === true) && (newData.child('user').child('viewLogs').val() !== true || newData.child('subadmin').child('viewLogs').val() === true))",
+      "admin": {
+        "viewQuizzes": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "createQuiz": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "editOwnQuiz": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "deleteOwnQuiz": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "editAnyQuiz": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "deleteAnyQuiz": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "setQuizPassword": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "manageIpRules": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "approveUsers": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "viewLogs": {
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "$other": {
+          ".validate": false
+        }
+      },
+      "subadmin": {
+        ".validate": "newData.hasChildren(['viewQuizzes','createQuiz','editOwnQuiz','deleteOwnQuiz','editAnyQuiz','deleteAnyQuiz','setQuizPassword','manageIpRules','approveUsers','viewLogs']) && newData.child('viewQuizzes').isBoolean() && newData.child('createQuiz').isBoolean() && newData.child('editOwnQuiz').isBoolean() && newData.child('deleteOwnQuiz').isBoolean() && newData.child('editAnyQuiz').isBoolean() && newData.child('deleteAnyQuiz').isBoolean() && newData.child('setQuizPassword').isBoolean() && newData.child('manageIpRules').isBoolean() && newData.child('approveUsers').isBoolean() && newData.child('viewLogs').isBoolean()",
+        "viewQuizzes": {
+          ".validate": "newData.isBoolean()"
+        },
+        "createQuiz": {
+          ".validate": "newData.isBoolean()"
+        },
+        "editOwnQuiz": {
+          ".validate": "newData.isBoolean()"
+        },
+        "deleteOwnQuiz": {
+          ".validate": "newData.isBoolean()"
+        },
+        "editAnyQuiz": {
+          ".validate": "newData.isBoolean()"
+        },
+        "deleteAnyQuiz": {
+          ".validate": "newData.isBoolean()"
+        },
+        "setQuizPassword": {
+          ".validate": "newData.isBoolean()"
+        },
+        "manageIpRules": {
+          ".validate": "newData.isBoolean()"
+        },
+        "approveUsers": {
+          ".validate": "newData.isBoolean()"
+        },
+        "viewLogs": {
+          ".validate": "newData.isBoolean()"
+        },
+        "$other": {
+          ".validate": false
+        }
+      },
+      "user": {
+        ".validate": "newData.hasChildren(['viewQuizzes','createQuiz','editOwnQuiz','deleteOwnQuiz','editAnyQuiz','deleteAnyQuiz','setQuizPassword','manageIpRules','approveUsers','viewLogs']) && newData.child('viewQuizzes').isBoolean() && newData.child('createQuiz').isBoolean() && newData.child('editOwnQuiz').isBoolean() && newData.child('deleteOwnQuiz').isBoolean() && newData.child('editAnyQuiz').isBoolean() && newData.child('deleteAnyQuiz').isBoolean() && newData.child('setQuizPassword').isBoolean() && newData.child('manageIpRules').isBoolean() && newData.child('approveUsers').isBoolean() && newData.child('viewLogs').isBoolean()",
+        "viewQuizzes": {
+          ".validate": "newData.isBoolean()"
+        },
+        "createQuiz": {
+          ".validate": "newData.isBoolean()"
+        },
+        "editOwnQuiz": {
+          ".validate": "newData.isBoolean()"
+        },
+        "deleteOwnQuiz": {
+          ".validate": "newData.isBoolean()"
+        },
+        "editAnyQuiz": {
+          ".validate": "newData.isBoolean()"
+        },
+        "deleteAnyQuiz": {
+          ".validate": "newData.isBoolean()"
+        },
+        "setQuizPassword": {
+          ".validate": "newData.isBoolean()"
+        },
+        "manageIpRules": {
+          ".validate": "newData.isBoolean()"
+        },
+        "approveUsers": {
+          ".validate": "newData.isBoolean()"
+        },
+        "viewLogs": {
+          ".validate": "newData.isBoolean()"
+        },
+        "$other": {
+          ".validate": false
+        }
+      },
+      "$other": {
+        ".validate": false
+      }
+    },
+    "users": {
+      ".read": "auth != null && root.child('roles').child(auth.uid).val() === 'admin'",
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || auth != null && root.child('roles').child(auth.uid).val() === 'admin')",
+        ".write": "newData.exists() && auth != null && ((auth.uid === $uid && data.exists() === false && newData.child('status').val() === 'pending' && newData.child('deleted').val() === false) || auth != null && root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && (root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('approveUsers').val() === true && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && data.exists() === true && data.child('status').val() === 'pending' && root.child('roles').child($uid).val() !== 'admin' && root.child('roles').child($uid).val() !== 'subadmin'))",
+        ".validate": "$uid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() && newData.hasChildren(['email','name','status','createdAt','updatedAt','deleted']) && (newData.child('email').isString() && newData.child('email').val().length <= 160 && newData.child('email').val().matches(/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/)) && (newData.child('name').isString() && newData.child('name').val().length <= 60) && newData.child('status').isString() && (newData.child('status').val() === 'pending' || newData.child('status').val() === 'approved' || newData.child('status').val() === 'rejected') && newData.child('deleted').isBoolean() && newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now && newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 && (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) && (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) && (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) && (data.exists() === false ? (newData.child('status').val() === 'pending' && newData.child('createdAt').val() === now && newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() && newData.child('email').val() === auth.token.email) : (newData.child('createdAt').val() === data.child('createdAt').val() && newData.child('email').val() === data.child('email').val() && newData.child('name').val() === data.child('name').val() && (newData.child('deleted').val() !== true || data.child('deleted').val() === true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)) && ((root.child('roles').child(auth.uid).val() === 'subadmin') !== true || (newData.child('deleted').val() === data.child('deleted').val() && newData.child('deletedAt').val() === data.child('deletedAt').val() && newData.child('deletedBy').val() === data.child('deletedBy').val() && newData.child('status').val() !== data.child('status').val())) ))",
+        "email": {},
+        "name": {},
+        "status": {},
+        "createdAt": {},
+        "updatedAt": {},
+        "deleted": {},
+        "deletedAt": {},
+        "deletedBy": {},
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "signupPending": {
+      ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (root.child('roles').child(auth.uid).val() === 'subadmin' && root.child('permissions').child('subadmin').child('approveUsers').val() === true && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true))",
+      "$uid": {
+        ".write": "newData.exists() && auth != null && ((auth.uid === $uid && data.exists() === false && newData.child('status').val() === 'pending' && newData.child('deleted').val() === false) || auth != null && root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && (root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('approveUsers').val() === true && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && data.exists() === true && data.child('status').val() === 'pending' && root.child('roles').child($uid).val() !== 'admin' && root.child('roles').child($uid).val() !== 'subadmin'))",
+        ".validate": "$uid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() && newData.hasChildren(['email','name','status','createdAt','updatedAt','deleted']) && (newData.child('email').isString() && newData.child('email').val().length <= 160 && newData.child('email').val().matches(/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/)) && (newData.child('name').isString() && newData.child('name').val().length <= 60) && newData.child('status').isString() && (newData.child('status').val() === 'pending' || newData.child('status').val() === 'approved' || newData.child('status').val() === 'rejected') && newData.child('deleted').isBoolean() && newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now && newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 && (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) && (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) && (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) && (data.exists() === false ? (newData.child('status').val() === 'pending' && newData.child('createdAt').val() === now && newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() && newData.child('email').val() === auth.token.email) : (newData.child('createdAt').val() === data.child('createdAt').val() && newData.child('email').val() === data.child('email').val() && newData.child('name').val() === data.child('name').val() && (newData.child('deleted').val() !== true || data.child('deleted').val() === true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)) && ((root.child('roles').child(auth.uid).val() === 'subadmin') !== true || (newData.child('deleted').val() === data.child('deleted').val() && newData.child('deletedAt').val() === data.child('deletedAt').val() && newData.child('deletedBy').val() === data.child('deletedBy').val() && newData.child('status').val() !== data.child('status').val())) ))",
+        "email": {},
+        "name": {},
+        "status": {},
+        "createdAt": {},
+        "updatedAt": {},
+        "deleted": {},
+        "deletedAt": {},
+        "deletedBy": {},
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "quizzes": {
+      ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('editAnyQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('editAnyQuiz').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('deleteAnyQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('deleteAnyQuiz').val() === true)))))",
+      "$quizId": {
+        ".read": "(data.child('published').val() === true && data.child('deleted').val() !== true) || (auth != null && root.child('roles').child(auth.uid).val() === 'admin') || (auth != null && auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((data.child('ownerUid').val() === auth.uid && (((root.child('roles').child(auth.uid).val() === 'subadmin') && (root.child('permissions').child('subadmin').child('viewQuizzes').val() === true || root.child('permissions').child('subadmin').child('createQuiz').val() === true || root.child('permissions').child('subadmin').child('editOwnQuiz').val() === true || root.child('permissions').child('subadmin').child('deleteOwnQuiz').val() === true)) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && (root.child('permissions').child('user').child('viewQuizzes').val() === true || root.child('permissions').child('user').child('createQuiz').val() === true || root.child('permissions').child('user').child('editOwnQuiz').val() === true || root.child('permissions').child('user').child('deleteOwnQuiz').val() === true)))) || ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('editAnyQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('editAnyQuiz').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('deleteAnyQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('deleteAnyQuiz').val() === true)))))",
+        ".write": "auth != null && newData.exists() && ((data.exists() === false && root.child('roles').child(auth.uid).val() === 'admin' && newData.child('ownerUid').val() === auth.uid) || (data.exists() === false && (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('createQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('createQuiz').val() === true))) && newData.child('ownerUid').val() === auth.uid) || (data.exists() === true && root.child('roles').child(auth.uid).val() === 'admin') || (data.exists() === true && auth != null && auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((data.child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('editAnyQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('editAnyQuiz').val() === true)) || (data.child('ownerUid').val() === auth.uid && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('editOwnQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('editOwnQuiz').val() === true)))) && newData.child('deleted').val() === false) || (data.child('deleted').val() !== true && newData.child('deleted').val() === true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('deleteAnyQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('deleteAnyQuiz').val() === true)) || (data.child('ownerUid').val() === auth.uid && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('deleteOwnQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('deleteOwnQuiz').val() === true)))) && newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid) || (data.child('deleted').val() === true && newData.child('deleted').val() === false && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('deleteAnyQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('deleteAnyQuiz').val() === true)) || (data.child('ownerUid').val() === auth.uid && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('deleteOwnQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('deleteOwnQuiz').val() === true))))) ) && ((newData.child('hasPassword').val() === data.child('hasPassword').val() && newData.child('passwordSalt').val() === data.child('passwordSalt').val() && newData.child('passwordUpdatedAt').val() === data.child('passwordUpdatedAt').val()) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('setQuizPassword').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('setQuizPassword').val() === true))) && (newData.child('ipMode').val() === data.child('ipMode').val() || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true))) ))",
+        ".validate": "$quizId.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() && newData.hasChildren(['title','subtitle','brand','templateId','fontFamily','ownerUid','published','hasPassword','passwordSalt','passwordUpdatedAt','ipMode','slideCount','settings','createdAt','updatedAt','deleted']) && (newData.child('title').isString() && newData.child('title').val().length >= 1 && newData.child('title').val().length <= 80) && (newData.child('subtitle').isString() && newData.child('subtitle').val().length <= 120) && (newData.child('brand').isString() && newData.child('brand').val().length <= 40) && (newData.child('templateId').isString() && newData.child('templateId').val().matches(/^[a-z0-9-]{1,32}$/)) && (newData.child('fontFamily').isString() && newData.child('fontFamily').val().length >= 1 && newData.child('fontFamily').val().length <= 64) && (newData.child('ownerUid').isString() && newData.child('ownerUid').val().length >= 1 && newData.child('ownerUid').val().length <= 128) && newData.child('published').isBoolean() && newData.child('hasPassword').isBoolean() && (newData.child('passwordSalt').isString() && newData.child('passwordSalt').val().length <= 64) && (newData.child('passwordUpdatedAt').isNumber() && newData.child('passwordUpdatedAt').val() >= 0) && newData.child('ipMode').isString() && (newData.child('ipMode').val() === 'global' || newData.child('ipMode').val() === 'allow' || newData.child('ipMode').val() === 'block') && (newData.child('slideCount').isNumber() && newData.child('slideCount').val() >= 0 && newData.child('slideCount').val() <= 500 && newData.child('slideCount').val() % 1 === 0) && newData.child('settings').hasChildren(['timerSeconds','revealMode','showProgress','randomize']) && (newData.child('settings').child('timerSeconds').isNumber() && newData.child('settings').child('timerSeconds').val() >= 0 && newData.child('settings').child('timerSeconds').val() <= 3600 && newData.child('settings').child('timerSeconds').val() % 1 === 0) && newData.child('settings').child('revealMode').isString() && (newData.child('settings').child('revealMode').val() === 'toggle' || newData.child('settings').child('revealMode').val() === 'none') && newData.child('settings').child('showProgress').isBoolean() && newData.child('settings').child('randomize').isBoolean() && newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 && newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now && newData.child('deleted').isBoolean() && (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0 && newData.child('deletedAt').val() <= now)) && (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) && (newData.child('hasPassword').val() === true ? (newData.child('passwordSalt').val().matches(/^[A-Za-z0-9_-]{8,64}$/) && newData.child('passwordUpdatedAt').val() > 0) : (newData.child('passwordSalt').val() === '' && newData.child('passwordUpdatedAt').val() === 0)) && (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) && (data.exists() === false ? (newData.child('createdAt').val() === now && newData.child('ownerUid').val() === auth.uid && newData.child('deleted').val() === false && newData.child('hasPassword').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() ) : (newData.child('createdAt').val() === data.child('createdAt').val() && newData.child('ownerUid').val() === data.child('ownerUid').val() ))",
+        "title": {},
+        "subtitle": {},
+        "brand": {},
+        "templateId": {},
+        "fontFamily": {},
+        "ownerUid": {},
+        "published": {},
+        "hasPassword": {},
+        "passwordSalt": {},
+        "passwordUpdatedAt": {},
+        "ipMode": {},
+        "slideCount": {},
+        "settings": {
+          "timerSeconds": {},
+          "revealMode": {},
+          "showProgress": {},
+          "randomize": {},
+          "$other": {
+            ".validate": false
+          }
+        },
+        "createdAt": {},
+        "updatedAt": {},
+        "deleted": {},
+        "deletedAt": {},
+        "deletedBy": {},
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "quizContent": {
+      ".read": false,
+      ".write": false,
+      "$quizId": {
+        ".read": "auth != null && root.child('roles').child(auth.uid).val() === 'admin'",
+        ".write": false,
+        "$contentKey": {
+          ".read": "(root.child('quizzes').child($quizId).child('published').val() === true && root.child('quizzes').child($quizId).child('deleted').val() !== true && ((!(root.child('quizzes').child($quizId).child('hasPassword').val() === true) && $contentKey === 'public') || (root.child('quizzes').child($quizId).child('hasPassword').val() === true && $contentKey !== 'public' && $contentKey.matches(/^[a-f0-9]{64}$/) && data.exists()))) || (auth != null && root.child('roles').child(auth.uid).val() === 'admin') || (auth != null && (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && (((root.child('roles').child(auth.uid).val() === 'subadmin') && (root.child('permissions').child('subadmin').child('editAnyQuiz').val() === true || (root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid && root.child('permissions').child('subadmin').child('editOwnQuiz').val() === true))) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && (root.child('permissions').child('user').child('editAnyQuiz').val() === true || (root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid && root.child('permissions').child('user').child('editOwnQuiz').val() === true))))))",
+          ".write": "newData.exists() && auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && (((root.child('roles').child(auth.uid).val() === 'subadmin') && (root.child('permissions').child('subadmin').child('editAnyQuiz').val() === true || (root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid && root.child('permissions').child('subadmin').child('editOwnQuiz').val() === true))) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && (root.child('permissions').child('user').child('editAnyQuiz').val() === true || (root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid && root.child('permissions').child('user').child('editOwnQuiz').val() === true)))))) && ((!(root.child('quizzes').child($quizId).child('hasPassword').val() === true) && $contentKey === 'public') || (root.child('quizzes').child($quizId).child('hasPassword').val() === true && $contentKey !== 'public' && $contentKey.matches(/^[a-f0-9]{64}$/)))",
+          ".validate": "($contentKey === 'public' || $contentKey.matches(/^[a-f0-9]{64}$/)) && newData.exists() && newData.hasChildren(['slides','updatedAt','updatedBy']) && newData.child('slides').hasChildren(['0']) && newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now && newData.child('updatedBy').isString() && newData.child('updatedBy').val() === auth.uid",
+          "slides": {
+            ".validate": "newData.exists() && newData.hasChildren(['0'])",
+            "$slideId": {
+              ".validate": "$slideId.matches(/^(0|[1-9][0-9]{0,2})$/) && newData.exists() && newData.hasChildren(['kind','order','category','prompt','answer','hint','source','body','deleted']) && newData.child('kind').isString() && (newData.child('kind').val() === 'cover' || newData.child('kind').val() === 'info' || newData.child('kind').val() === 'rules' || newData.child('kind').val() === 'prompt' || newData.child('kind').val() === 'end') && (newData.child('order').isNumber() && newData.child('order').val() >= 0 && newData.child('order').val() <= 999 && newData.child('order').val() % 1 === 0) && (newData.child('category').isString() && newData.child('category').val().length <= 40) && (newData.child('prompt').isString() && newData.child('prompt').val().length <= 300) && (newData.child('answer').isString() && newData.child('answer').val().length <= 200) && (newData.child('hint').isString() && newData.child('hint').val().length <= 120) && (newData.child('source').isString() && newData.child('source').val().length <= 80) && (newData.child('body').isString() && newData.child('body').val().length <= 600) && newData.child('deleted').isBoolean() && (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) && (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) && (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) && (data.exists() === false ? (newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists()) : (newData.child('deleted').val() !== true || data.child('deleted').val() === true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))",
+              "kind": {},
+              "order": {},
+              "category": {},
+              "prompt": {},
+              "answer": {},
+              "hint": {},
+              "source": {},
+              "body": {},
+              "deleted": {},
+              "deletedAt": {},
+              "deletedBy": {},
+              "$other": {
+                ".validate": false
+              }
+            }
+          },
+          "updatedAt": {
+            ".validate": "newData.isNumber() && newData.val() === now"
+          },
+          "updatedBy": {
+            ".validate": "newData.isString() && newData.val() === auth.uid"
+          },
+          "$other": {
+            ".validate": false
+          }
+        }
+      }
+    },
+    "userQuizzes": {
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || root.child('roles').child(auth.uid).val() === 'admin')",
+        "$quizId": {
+          ".write": "auth != null && newData.exists() && data.exists() === false && auth.uid === $uid && newData.isBoolean() && newData.val() === true && root.child('quizzes').child($quizId).child('ownerUid').val() === auth.uid && root.child('quizzes').child($quizId).child('deleted').val() === false && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('createQuiz').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('createQuiz').val() === true)))))",
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        }
+      }
+    },
+    "accessLogs": {
+      ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('viewLogs').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('viewLogs').val() === true)))))",
+      ".write": false,
+      "$logId": {
+        ".write": "newData.exists() && ((data.exists() === false && newData.child('deleted').val() === false && newData.child('ts').val() === now) || (data.exists() === true && auth != null && root.child('roles').child(auth.uid).val() === 'admin'))",
+        ".validate": "$logId.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() && newData.hasChildren(['event','outcome','reason','ts','uid','email','role','quizId','ip','ip6','ipKey','screenW','screenH','innerW','innerH','dpr','physW','physH','aspect','orientation','refreshHz','ua','platform','lang','tz','referrer','netType','downlink','deleted']) && newData.child('event').isString() && (newData.child('event').val() === 'play.visit' || newData.child('event').val() === 'play.password.ok' || newData.child('event').val() === 'play.password.fail' || newData.child('event').val() === 'play.blocked' || newData.child('event').val() === 'auth.login' || newData.child('event').val() === 'auth.login.fail' || newData.child('event').val() === 'auth.signup') && newData.child('outcome').isString() && (newData.child('outcome').val() === 'ok' || newData.child('outcome').val() === 'fail' || newData.child('outcome').val() === 'blocked' || newData.child('outcome').val() === 'none') && (newData.child('reason').isString() && newData.child('reason').val().length <= 80) && (newData.child('uid').isString() && newData.child('uid').val().length <= 128) && (newData.child('email').isString() && newData.child('email').val().length <= 160) && newData.child('role').isString() && (newData.child('role').val() === 'admin' || newData.child('role').val() === 'subadmin' || newData.child('role').val() === 'user' || newData.child('role').val() === '') && (newData.child('quizId').isString() && newData.child('quizId').val().length <= 64) && (newData.child('ip').isString() && newData.child('ip').val().length <= 64) && (newData.child('ip6').isString() && newData.child('ip6').val().length <= 64) && (newData.child('ipKey').isString() && newData.child('ipKey').val().length <= 80) && (newData.child('screenW').isNumber() && newData.child('screenW').val() >= 0 && newData.child('screenW').val() <= 20000 && newData.child('screenW').val() % 1 === 0) && (newData.child('screenH').isNumber() && newData.child('screenH').val() >= 0 && newData.child('screenH').val() <= 20000 && newData.child('screenH').val() % 1 === 0) && (newData.child('innerW').isNumber() && newData.child('innerW').val() >= 0 && newData.child('innerW').val() <= 20000 && newData.child('innerW').val() % 1 === 0) && (newData.child('innerH').isNumber() && newData.child('innerH').val() >= 0 && newData.child('innerH').val() <= 20000 && newData.child('innerH').val() % 1 === 0) && (newData.child('dpr').isNumber() && newData.child('dpr').val() >= 0 && newData.child('dpr').val() <= 10) && (newData.child('physW').isNumber() && newData.child('physW').val() >= 0 && newData.child('physW').val() <= 40000 && newData.child('physW').val() % 1 === 0) && (newData.child('physH').isNumber() && newData.child('physH').val() >= 0 && newData.child('physH').val() <= 40000 && newData.child('physH').val() % 1 === 0) && (newData.child('aspect').isString() && newData.child('aspect').val().length <= 16) && newData.child('orientation').isString() && (newData.child('orientation').val() === 'landscape' || newData.child('orientation').val() === 'portrait' || newData.child('orientation').val() === 'square' || newData.child('orientation').val() === '') && (newData.child('refreshHz').isNumber() && newData.child('refreshHz').val() >= 0 && newData.child('refreshHz').val() <= 360) && (newData.child('ua').isString() && newData.child('ua').val().length <= 400) && (newData.child('platform').isString() && newData.child('platform').val().length <= 80) && (newData.child('lang').isString() && newData.child('lang').val().length <= 32) && (newData.child('tz').isString() && newData.child('tz').val().length <= 64) && (newData.child('referrer').isString() && newData.child('referrer').val().length <= 400) && (newData.child('netType').isString() && newData.child('netType').val().length <= 32) && (newData.child('downlink').isNumber() && newData.child('downlink').val() >= 0 && newData.child('downlink').val() <= 10000) && newData.child('deleted').isBoolean() && (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) && (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) && (newData.child('event').val() !== 'play.password.ok' || newData.child('outcome').val() === 'ok') && (newData.child('event').val() !== 'play.password.fail' || newData.child('outcome').val() === 'fail') && (newData.child('event').val() !== 'play.blocked' || newData.child('outcome').val() === 'blocked') && (newData.child('event').val() !== 'auth.login.fail' || newData.child('outcome').val() === 'fail') && (newData.child('event').val() !== 'auth.login' || newData.child('outcome').val() === 'ok') && (newData.child('event').val() !== 'auth.signup' || newData.child('outcome').val() === 'ok') && (data.exists() === false ? (newData.child('ts').isNumber() && newData.child('ts').val() === now && newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() ) : (newData.child('ts').val() === data.child('ts').val() && newData.child('event').val() === data.child('event').val() && newData.child('ipKey').val() === data.child('ipKey').val() && newData.child('uid').val() === data.child('uid').val() && newData.child('quizId').val() === data.child('quizId').val() && newData.child('outcome').val() === data.child('outcome').val() && (newData.child('deleted').val() !== true || data.child('deleted').val() === true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)) ))",
+        "event": {},
+        "outcome": {},
+        "reason": {},
+        "ts": {},
+        "uid": {},
+        "email": {},
+        "role": {},
+        "quizId": {},
+        "ip": {},
+        "ip6": {},
+        "ipKey": {},
+        "screenW": {},
+        "screenH": {},
+        "innerW": {},
+        "innerH": {},
+        "dpr": {},
+        "physW": {},
+        "physH": {},
+        "aspect": {},
+        "orientation": {},
+        "refreshHz": {},
+        "ua": {},
+        "platform": {},
+        "lang": {},
+        "tz": {},
+        "referrer": {},
+        "netType": {},
+        "downlink": {},
+        "deleted": {},
+        "deletedAt": {},
+        "deletedBy": {},
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "auditLogs": {
+      ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('viewLogs').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('viewLogs').val() === true)))))",
+      ".write": false,
+      "$logId": {
+        ".write": "newData.exists() && ((data.exists() === true && auth != null && root.child('roles').child(auth.uid).val() === 'admin') || (data.exists() === false && auth != null && newData.child('deleted').val() === false && newData.child('ts').val() === now && newData.child('actorUid').val() === auth.uid && (auth != null && root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((newData.child('event').val() !== 'quiz.export' && newData.child('event').val() !== 'permission.update' && newData.child('event').val() !== 'user.softdelete' && newData.child('event').val() !== 'user.restore') && (newData.child('event').val().beginsWith('user.') !== true || ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('approveUsers').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('approveUsers').val() === true)) && root.child('roles').child(newData.child('targetUid').val()).val() !== 'admin' && root.child('roles').child(newData.child('targetUid').val()).val() !== 'subadmin')) && (newData.child('event').val() !== 'ip.update' || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true))) && (newData.child('event').val() !== 'settings.update' || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true))))))))",
+        ".validate": "$logId.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() && newData.hasChildren(['event','actorUid','actorEmail','actorRole','targetUid','targetEmail','quizId','outcome','detail','ts','deleted']) && newData.child('event').isString() && (newData.child('event').val() === 'quiz.create' || newData.child('event').val() === 'quiz.edit' || newData.child('event').val() === 'quiz.delete' || newData.child('event').val() === 'quiz.restore' || newData.child('event').val() === 'quiz.export' || newData.child('event').val() === 'quiz.password' || newData.child('event').val() === 'quiz.publish' || newData.child('event').val() === 'quiz.unpublish' || newData.child('event').val() === 'user.approve' || newData.child('event').val() === 'user.reject' || newData.child('event').val() === 'user.pending' || newData.child('event').val() === 'user.softdelete' || newData.child('event').val() === 'user.restore' || newData.child('event').val() === 'permission.update' || newData.child('event').val() === 'ip.update' || newData.child('event').val() === 'settings.update' || newData.child('event').val() === 'auth.login' || newData.child('event').val() === 'auth.signup') && (newData.child('actorUid').isString() && newData.child('actorUid').val().length <= 128) && (newData.child('actorEmail').isString() && newData.child('actorEmail').val().length <= 160) && newData.child('actorRole').isString() && (newData.child('actorRole').val() === 'admin' || newData.child('actorRole').val() === 'subadmin' || newData.child('actorRole').val() === 'user') && (newData.child('targetUid').isString() && newData.child('targetUid').val().length <= 128) && (newData.child('targetEmail').isString() && newData.child('targetEmail').val().length <= 160) && (newData.child('quizId').isString() && newData.child('quizId').val().length <= 64) && newData.child('outcome').isString() && (newData.child('outcome').val() === 'ok' || newData.child('outcome').val() === 'fail') && (newData.child('detail').isString() && newData.child('detail').val().length <= 500) && newData.child('deleted').isBoolean() && (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) && (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) && (data.exists() === false ? (newData.child('ts').isNumber() && newData.child('ts').val() === now && newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() && newData.child('actorUid').val() === auth.uid ) : (newData.child('ts').val() === data.child('ts').val() && newData.child('event').val() === data.child('event').val() && newData.child('actorUid').val() === data.child('actorUid').val() && newData.child('targetUid').val() === data.child('targetUid').val() && newData.child('quizId').val() === data.child('quizId').val() && (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && data.child('deleted').val() !== true && newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)) ))",
+        "event": {},
+        "actorUid": {},
+        "actorEmail": {},
+        "actorRole": {},
+        "targetUid": {},
+        "targetEmail": {},
+        "quizId": {},
+        "outcome": {},
+        "detail": {},
+        "ts": {},
+        "deleted": {},
+        "deletedAt": {},
+        "deletedBy": {},
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "ipRules": {
+      ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('viewLogs').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('viewLogs').val() === true)))))",
+      ".write": false,
+      "global": {
+        ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('viewLogs').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('viewLogs').val() === true)))))",
+        ".write": false,
+        "mode": {
+          ".read": true,
+          ".write": "newData.exists() && auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true))))",
+          ".validate": "newData.isString() && (newData.val() === 'off' || newData.val() === 'allow' || newData.val() === 'block')"
+        },
+        "allow": {
+          ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('viewLogs').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('viewLogs').val() === true)))))",
+          ".write": false,
+          "$ipKey": {
+            ".read": true,
+            ".write": "newData.exists() && auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)))) && (data.exists() === false ? (newData.child('deleted').val() === false && newData.child('createdAt').val() === now && newData.child('updatedAt').val() === now) : (newData.child('createdAt').val() === data.child('createdAt').val() && newData.child('updatedAt').val() === now && (data.child('deleted').val() === true || newData.child('deleted').val() !== true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid))) )",
+            ".validate": "$ipKey.matches(/^ip_[A-Za-z0-9_]{2,70}$/) && newData.exists() && newData.hasChildren(['ip','deleted','createdAt','updatedAt']) && (newData.child('ip').isString() && newData.child('ip').val().length >= 3 && newData.child('ip').val().length <= 64) && (!newData.child('note').exists() || (newData.child('note').isString() && newData.child('note').val().length <= 80)) && newData.child('deleted').isBoolean() && newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 && newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now && (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) && (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) && (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) && (data.exists() === false ? (newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists()) : true)",
+            "ip": {},
+            "note": {},
+            "deleted": {},
+            "createdAt": {},
+            "updatedAt": {},
+            "deletedAt": {},
+            "deletedBy": {},
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "block": {
+          ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('viewLogs').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('viewLogs').val() === true)))))",
+          ".write": false,
+          "$ipKey": {
+            ".read": true,
+            ".write": "newData.exists() && auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)))) && (data.exists() === false ? (newData.child('deleted').val() === false && newData.child('createdAt').val() === now && newData.child('updatedAt').val() === now) : (newData.child('createdAt').val() === data.child('createdAt').val() && newData.child('updatedAt').val() === now && (data.child('deleted').val() === true || newData.child('deleted').val() !== true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid))) )",
+            ".validate": "$ipKey.matches(/^ip_[A-Za-z0-9_]{2,70}$/) && newData.exists() && newData.hasChildren(['ip','deleted','createdAt','updatedAt']) && (newData.child('ip').isString() && newData.child('ip').val().length >= 3 && newData.child('ip').val().length <= 64) && (!newData.child('note').exists() || (newData.child('note').isString() && newData.child('note').val().length <= 80)) && newData.child('deleted').isBoolean() && newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 && newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now && (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) && (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) && (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) && (data.exists() === false ? (newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists()) : true)",
+            "ip": {},
+            "note": {},
+            "deleted": {},
+            "createdAt": {},
+            "updatedAt": {},
+            "deletedAt": {},
+            "deletedBy": {},
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "$other": {
+          ".validate": false
+        }
+      },
+      "quizzes": {
+        ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('viewLogs').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('viewLogs').val() === true)))))",
+        ".write": false,
+        "$quizId": {
+          ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('viewLogs').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('viewLogs').val() === true)))))",
+          ".write": false,
+          "allow": {
+            ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('viewLogs').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('viewLogs').val() === true)))))",
+            ".write": false,
+            "$ipKey": {
+              ".read": true,
+              ".write": "newData.exists() && auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)))) && (data.exists() === false ? (newData.child('deleted').val() === false && newData.child('createdAt').val() === now && newData.child('updatedAt').val() === now) : (newData.child('createdAt').val() === data.child('createdAt').val() && newData.child('updatedAt').val() === now && (data.child('deleted').val() === true || newData.child('deleted').val() !== true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid))) )",
+              ".validate": "$ipKey.matches(/^ip_[A-Za-z0-9_]{2,70}$/) && newData.exists() && newData.hasChildren(['ip','deleted','createdAt','updatedAt']) && (newData.child('ip').isString() && newData.child('ip').val().length >= 3 && newData.child('ip').val().length <= 64) && (!newData.child('note').exists() || (newData.child('note').isString() && newData.child('note').val().length <= 80)) && newData.child('deleted').isBoolean() && newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 && newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now && (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) && (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) && (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) && (data.exists() === false ? (newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists()) : true)",
+              "ip": {},
+              "note": {},
+              "deleted": {},
+              "createdAt": {},
+              "updatedAt": {},
+              "deletedAt": {},
+              "deletedBy": {},
+              "$other": {
+                ".validate": false
+              }
+            }
+          },
+          "block": {
+            ".read": "auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && ((((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)) || (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('viewLogs').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('viewLogs').val() === true)))))",
+            ".write": false,
+            "$ipKey": {
+              ".read": true,
+              ".write": "newData.exists() && auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true)))) && (data.exists() === false ? (newData.child('deleted').val() === false && newData.child('createdAt').val() === now && newData.child('updatedAt').val() === now) : (newData.child('createdAt').val() === data.child('createdAt').val() && newData.child('updatedAt').val() === now && (data.child('deleted').val() === true || newData.child('deleted').val() !== true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid))) )",
+              ".validate": "$ipKey.matches(/^ip_[A-Za-z0-9_]{2,70}$/) && newData.exists() && newData.hasChildren(['ip','deleted','createdAt','updatedAt']) && (newData.child('ip').isString() && newData.child('ip').val().length >= 3 && newData.child('ip').val().length <= 64) && (!newData.child('note').exists() || (newData.child('note').isString() && newData.child('note').val().length <= 80)) && newData.child('deleted').isBoolean() && newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 && newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now && (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) && (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) && (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) && (data.exists() === false ? (newData.child('deleted').val() === false && !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists()) : true)",
+              "ip": {},
+              "note": {},
+              "deleted": {},
+              "createdAt": {},
+              "updatedAt": {},
+              "deletedAt": {},
+              "deletedBy": {},
+              "$other": {
+                ".validate": false
+              }
+            }
+          }
+        }
+      },
+      "$other": {
+        ".validate": false
+      }
+    },
+    "settings": {
+      "security": {
+        ".read": true,
+        ".write": "newData.exists() && auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || (auth != null && root.child('users').child(auth.uid).child('status').val() === 'approved' && root.child('users').child(auth.uid).child('deleted').val() !== true && (((root.child('roles').child(auth.uid).val() === 'subadmin') && root.child('permissions').child('subadmin').child('manageIpRules').val() === true) || ((root.child('roles').child(auth.uid).val() !== 'admin' && root.child('roles').child(auth.uid).val() !== 'subadmin') && root.child('permissions').child('user').child('manageIpRules').val() === true))))",
+        ".validate": "newData.exists() && newData.hasChildren(['maxFailedPasswordAttempts','failedWindowMinutes','updatedAt']) && (newData.child('maxFailedPasswordAttempts').isNumber() && newData.child('maxFailedPasswordAttempts').val() >= 1 && newData.child('maxFailedPasswordAttempts').val() <= 100 && newData.child('maxFailedPasswordAttempts').val() % 1 === 0) && (newData.child('failedWindowMinutes').isNumber() && newData.child('failedWindowMinutes').val() >= 1 && newData.child('failedWindowMinutes').val() <= 1440 && newData.child('failedWindowMinutes').val() % 1 === 0) && newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now",
+        "maxFailedPasswordAttempts": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100 && newData.val() % 1 === 0"
+        },
+        "failedWindowMinutes": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 1440 && newData.val() % 1 === 0"
+        },
+        "updatedAt": {
+          ".validate": "newData.isNumber() && newData.val() === now"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}
