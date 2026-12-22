@@ -490,7 +490,7 @@ AUDIT_EVENTS = [
     "quiz.create", "quiz.edit", "quiz.delete", "quiz.restore", "quiz.export",
     "quiz.password", "quiz.publish", "quiz.unpublish", "user.approve",
     "user.reject", "user.pending", "user.softdelete", "user.restore",
-    "permission.update", "ip.update", "settings.update", "auth.login", "auth.signup",
+    "permission.update", "perm.reauth_fail", "ip.update", "settings.update", "auth.login", "auth.signup",
 ]
 
 
@@ -584,6 +584,7 @@ auditLogs_validate = (
     "&& newData.child('deleted').isBoolean() "
     "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
     "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
+    "&& (!newData.child('reauthenticated').exists() || newData.child('reauthenticated').isBoolean()) "
     "&& (data.exists() === false ? ("
     "newData.child('ts').isNumber() && newData.child('ts').val() === now "
     "&& newData.child('deleted').val() === false "
@@ -605,7 +606,7 @@ OTHER_ADMIN_TARGET = (
 )
 audit_non_admin = (
     f"({APPROVED} && ("
-    f"(newData.child('event').val() !== 'quiz.export' && newData.child('event').val() !== 'permission.update' && newData.child('event').val() !== 'user.softdelete' && newData.child('event').val() !== 'user.restore') "
+    f"(newData.child('event').val() !== 'quiz.export' && newData.child('event').val() !== 'permission.update' && newData.child('event').val() !== 'perm.reauth_fail' && newData.child('event').val() !== 'user.softdelete' && newData.child('event').val() !== 'user.restore') "
     f"&& (newData.child('event').val().beginsWith('user.') !== true || ({perm('approveUsers')} && {OTHER_ADMIN_TARGET})) "
     f"&& (newData.child('event').val() !== 'ip.update' || {perm('manageIpRules')}) "
     f"&& (newData.child('event').val() !== 'settings.update' || {perm('manageIpRules')})"
@@ -625,7 +626,7 @@ auditLogs = {
     "$logId": {
         ".write": auditLogs_write,
         ".validate": auditLogs_validate,
-        **lit(AUDIT_FIELDS + ["deletedAt", "deletedBy"]),
+        **lit(AUDIT_FIELDS + ["deletedAt", "deletedBy", "reauthenticated"]),
         "$other": {".validate": False},
     },
 }

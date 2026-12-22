@@ -29,6 +29,8 @@ database.rules.json
 
 1. **Firebase 프로젝트**: Authentication → Sign-in method → **이메일/비밀번호** 사용 설정. Realtime Database 만들기(asia-southeast1 권장).
 2. **`js/firebase-config.js`**: Firebase 콘솔 → 프로젝트 설정 → 내 앱(웹) 구성 값을 붙여넣기.
+   Firebase 콘솔의 표준 스니펫(`const firebaseConfig = { ... };`)을 그대로 붙여넣어도 인식됩니다.
+   (`window.QUIZ_FIREBASE_CONFIG` 가 있으면 우선 사용하고, 없으면 `const firebaseConfig` 전역을 자동으로 읽어요. 기존 `window.FIREBASE_CONFIG` 도 호환.)
    자리표시자(`YOUR_...`) 상태에서는 앱이 설정 안내 배너만 띄우고 **어떤 가짜 쓰기도 하지 않습니다.**
 3. **규칙 게시**: `database.rules.json` 내용을 Firebase 콘솔 → Realtime Database → 규칙에 붙여넣고 **게시**.
    (저장소에 있는 규칙 파일은 GitHub Pages가 파일로만 서빙할 뿐, DB에 자동 적용되지 않아요. 반드시 콘솔에서 게시!)
@@ -63,6 +65,12 @@ database.rules.json
   규칙은 모든 레코드 쓰기에 `newData.exists()` 를 요구해 admin 을 포함한 하드 삭제를 거부합니다.
 - 비밀번호 퀴즈: 내용은 `quizContent/{id}/{SHA-256(salt+비밀번호)}` 에만 저장. 원문 비밀번호는 어디에도 저장하지 않음.
   `quizContent/{id}` 목록 읽기는 admin 전용, 특정 해시 경로만 `data.exists()` 와 함께 읽힘.
+- **중요 권한 재인증**: `권한 관리`에서 `editAnyQuiz · deleteAnyQuiz · setQuizPassword · manageIpRules · approveUsers · viewLogs` 중 하나라도 바뀌면(켜짐/꺼짐) 저장 전에 관리자 비밀번호로 재인증(`reauthenticateWithCredential`)해요. 오답이면 `비밀번호가 올바르지 않아요` 인라인 오류 + `auditLogs` 에 `perm.reauth_fail` 기록, 저장은 보류돼요. 성공 시 `permission.update` 감사 로그에 `reauthenticated: true` 가 남습니다.
+
+## 기본 폰트
+
+- 사이트 크롬(`/`, `/admin/`, `/play/` 컨트롤·게이트·모달)은 중계 온과 같은 **Pretendard**(`pretendard-dynamic-subset.css`)를 사용해요.
+- 픽셀 폰트(Galmuri11 · 210 8비트 · DungGeunMo 등)는 **퀴즈 무대(`.stage`) 안에서만** 쓰이고, 새 퀴즈의 기본 폰트도 `pretendard` 예요. 폰트는 퀴즈를 만들 때 편집기의 **폰트** 선택에서만 바꿔요.
 
 ## 검증 스크립트
 

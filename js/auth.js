@@ -207,8 +207,9 @@
   }
 
   async function onLogout() {
+    const uid = Q.fb.auth.currentUser ? Q.fb.auth.currentUser.uid : '';
+    try { if (uid) sessionStorage.removeItem('quiz-login-logged:' + uid); } catch (_) {}
     try { await Q.fb.auth.signOut(); } catch (_) {}
-    try { sessionStorage.removeItem('quiz-login-logged:' + (Q.fb.auth.currentUser ? Q.fb.auth.currentUser.uid : '')); } catch (_) {}
     showForm('login');
   }
 
@@ -244,7 +245,7 @@
 
     if (!Q.initFirebase()) {
       const placeholder = Q.isPlaceholderConfig();
-      Q.showSetupBanner();
+      if (placeholder) Q.showSetupBanner();
       el.configNotice.hidden = false;
       if (placeholder) {
         el.configNotice.className = 'notice warn';

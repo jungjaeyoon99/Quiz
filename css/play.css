@@ -95,6 +95,8 @@ body.play-page::before { display: none; }
 }
 .play-topbar > * { pointer-events: auto; }
 .play-top-left, .play-top-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+/* 우상단 링크/QR/전체화면 알약이 퀴즈 무대의 우상단 브랜드 배지(릴레이 퀴즈 top 3~8.6%)와 겹치지 않도록 그 아래로 내린다 */
+.play-top-actions { position: fixed; right: 16px; top: calc(max(0px, 50vh - 28.125vw) + min(10.5vh, 5.90625vw)); z-index: 6; }
 .play-title-chip { max-width: 46vw; overflow: hidden; text-overflow: ellipsis; }
 .play-timer { font-variant-numeric: tabular-nums; font-size: 15px; padding: 7px 14px; }
 .play-timer.urgent { background: rgba(192, 57, 43, .9); border-color: transparent; }
@@ -150,5 +152,6 @@ body.play-page::before { display: none; }
   .play-title-chip { max-width: 55vw; }
   .play-hint { display: none; }
   .play-topbar { padding-top: 10px; }
+  .play-top-actions { right: 10px; }
 }
 @media print { body.play-page { display: none; } }

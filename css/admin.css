@@ -103,6 +103,13 @@ table.matrix td.locked-cell { color: var(--muted); }
 .role-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
 .role-row code { font-family: var(--mono); font-size: 11.5px; }
 
+/* ── 권한 재인증 모달 ──────────────────────────────────────────────────── */
+.reauth-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.reauth-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); font-size: 12.5px; }
+.reauth-list li strong { font-weight: 800; }
+.reauth-list .arrow { color: var(--muted); }
+.reauth-error { min-height: 18px; font-size: 12.5px; font-weight: 700; color: var(--danger); }
+
 /* ── 사용자 / IP / 로그 공용 ───────────────────────────────────────────── */
 .queue-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
 .queue-card { padding: 13px 14px; display: flex; flex-direction: column; gap: 6px; }

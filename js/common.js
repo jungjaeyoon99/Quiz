@@ -24,17 +24,17 @@
   Q.ADMIN_ONLY = [{ key: 'export', label: '내보내기 (.pptx · PDF · JSON)', desc: '관리자만 사용할 수 있으며 어떤 역할에도 위임할 수 없어요.' }];
 
   Q.FONT_PRESETS = [
-    { id: 'galmuri-bold', name: 'Galmuri11 Bold (픽셀 · 추천)', css: '"Galmuri11", "DungGeunMo", "Noto Sans KR", sans-serif', weight: 800, note: '한글 100% · 레트로 픽셀' },
+    { id: 'pretendard', name: 'Pretendard (기본 · 중계 온과 동일)', css: '"Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif', weight: 700, note: '한글 100% · 사이트 기본 폰트 (중계 온과 동일)' },
+    { id: 'galmuri-bold', name: 'Galmuri11 Bold (픽셀)', css: '"Galmuri11", "DungGeunMo", "Noto Sans KR", sans-serif', weight: 800, note: '한글 100% · 레트로 픽셀' },
     { id: 'galmuri', name: 'Galmuri11 Regular', css: '"Galmuri11", "DungGeunMo", "Noto Sans KR", sans-serif', weight: 400, note: '한글 100% · 레트로 픽셀' },
     { id: '210-8bit', name: '210 8비트 Bold (PPTX 원본)', css: '"210 8bit", "Galmuri11", "DungGeunMo", "Noto Sans KR", sans-serif', weight: 400, note: '한글 11,172자 100% · PPTX 내장 폰트' },
     { id: '210-ultra', name: '210 네모진 Ultra-Bold (PPTX 원본)', css: '"210 Nemojin Ultra", "210 Nemojin", "Galmuri11", "Noto Sans KR", sans-serif', weight: 400, note: '한글 11,172자 100% · PPTX 내장 폰트' },
     { id: '210-bold', name: '210 네모진 Bold (PPTX 원본)', css: '"210 Nemojin", "Galmuri11", "Noto Sans KR", sans-serif', weight: 400, note: '한글 11,172자 100% · PPTX 내장 폰트' },
     { id: 'dunggeunmo', name: 'DungGeunMo (둥근모)', css: '"DungGeunMo", "Galmuri11", "Noto Sans KR", sans-serif', weight: 400, note: '한글 100%' },
     { id: 'arcade', name: 'Arcade Gamer (라틴 전용 · 한글은 Galmuri 대체)', css: '"Arcade Gamer", "Galmuri11", "DungGeunMo", "Noto Sans KR", sans-serif', weight: 400, note: '한글 0자(라틴 320자) → 한글은 Galmuri11 로 표시' },
-    { id: 'black-han', name: 'Black Han Sans', css: '"Black Han Sans", "Pretendard Variable", "Noto Sans KR", sans-serif', weight: 400, note: '한글 100%' },
-    { id: 'jua', name: 'Jua', css: '"Jua", "Pretendard Variable", "Noto Sans KR", sans-serif', weight: 400, note: '한글 100%' },
-    { id: 'noto', name: 'Noto Sans KR', css: '"Noto Sans KR", "Pretendard Variable", sans-serif', weight: 700, note: '한글 100%' },
-    { id: 'pretendard', name: 'Pretendard', css: '"Pretendard Variable", "Pretendard", "Noto Sans KR", sans-serif', weight: 700, note: '한글 100%' },
+    { id: 'black-han', name: 'Black Han Sans', css: '"Black Han Sans", "Pretendard", "Noto Sans KR", sans-serif', weight: 400, note: '한글 100%' },
+    { id: 'jua', name: 'Jua', css: '"Jua", "Pretendard", "Noto Sans KR", sans-serif', weight: 400, note: '한글 100%' },
+    { id: 'noto', name: 'Noto Sans KR', css: '"Noto Sans KR", "Pretendard", sans-serif', weight: 700, note: '한글 100%' },
   ];
 
   Q.ACCESS_EVENTS = {
@@ -61,6 +61,7 @@
     'user.softdelete': '사용자 휴지통 이동',
     'user.restore': '사용자 복구',
     'permission.update': '권한 관리 변경',
+    'perm.reauth_fail': '권한 변경 재인증 실패',
     'ip.update': 'IP 접근 제어 변경',
     'settings.update': '보안 설정 변경',
     'auth.login': '로그인',
@@ -100,8 +101,9 @@
     return Math.floor(d / 86400000) + '일 전';
   };
   Q.pad2 = (n) => (n < 10 ? '0' + n : String(n));
+  Q.DEFAULT_FONT_ID = 'pretendard';
   Q.fontPreset = function (id) {
-    return Q.FONT_PRESETS.find((f) => f.id === id) || Q.FONT_PRESETS[0];
+    return Q.FONT_PRESETS.find((f) => f.id === id) || Q.FONT_PRESETS.find((f) => f.id === Q.DEFAULT_FONT_ID) || Q.FONT_PRESETS[0];
   };
   Q.sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -186,8 +188,22 @@
   };
 
   /* ── Firebase 설정 / 초기화 ──────────────────────────────────────────── */
+  /* Firebase Console 표준 스니펫(const firebaseConfig = {...}) · window.QUIZ_FIREBASE_CONFIG ·
+     이전 방식(window.FIREBASE_CONFIG)을 모두 인식한다. */
+  Q.getFirebaseConfig = function () {
+    try {
+      if (window.QUIZ_FIREBASE_CONFIG && typeof window.QUIZ_FIREBASE_CONFIG === 'object') return window.QUIZ_FIREBASE_CONFIG;
+    } catch (_) {}
+    try {
+      if (typeof firebaseConfig !== 'undefined' && firebaseConfig && typeof firebaseConfig === 'object') return firebaseConfig;
+    } catch (_) {}
+    try {
+      if (window.FIREBASE_CONFIG && typeof window.FIREBASE_CONFIG === 'object') return window.FIREBASE_CONFIG;
+    } catch (_) {}
+    return null;
+  };
   Q.isPlaceholderConfig = function () {
-    const c = window.FIREBASE_CONFIG;
+    const c = Q.getFirebaseConfig();
     if (!c || typeof c !== 'object') return true;
     const vals = [c.apiKey, c.authDomain, c.databaseURL, c.projectId, c.appId];
     if (vals.some((v) => !v || typeof v !== 'string')) return true;
@@ -200,7 +216,8 @@
     if (Q.isPlaceholderConfig()) return false;
     if (!window.firebase || !window.firebase.initializeApp) return false;
     try {
-      fb.app = (window.firebase.apps && window.firebase.apps.length) ? window.firebase.app() : window.firebase.initializeApp(window.FIREBASE_CONFIG);
+      const cfg = Q.getFirebaseConfig();
+      fb.app = (window.firebase.apps && window.firebase.apps.length) ? window.firebase.app() : window.firebase.initializeApp(cfg);
       fb.auth = window.firebase.auth();
       fb.db = window.firebase.database();
       fb.ready = true;
@@ -423,6 +440,7 @@
         ts: Q.serverTs(),
         deleted: false,
       };
+      if (extra.reauthenticated === true) rec.reauthenticated = true;
       await fb.db.ref('auditLogs').push(rec);
     } catch (e) { /* ignore */ }
   };
@@ -467,7 +485,13 @@
     bg.className = 'modal-backdrop';
     bg.id = 'modalBackdrop';
     bg.innerHTML = '<div class="modal' + (opts.wide ? ' wide' : '') + '" role="dialog" aria-modal="true">' + html + '</div>';
-    bg.addEventListener('mousedown', (e) => { if (e.target === bg && opts.dismissible !== false) Q.closeModal(); });
+    // 닫기 요청(배경 클릭 · Esc · onDismiss)은 모달별로 처리한다. dismissible:false 면 무시.
+    bg._dismiss = () => {
+      if (opts.dismissible === false) return;
+      if (typeof opts.onDismiss === 'function') opts.onDismiss();
+      else Q.closeModal();
+    };
+    bg.addEventListener('mousedown', (e) => { if (e.target === bg) bg._dismiss(); });
     document.body.appendChild(bg);
     return bg.querySelector('.modal');
   };
@@ -475,7 +499,12 @@
     const m = document.getElementById('modalBackdrop');
     if (m) m.remove();
   };
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { const m = document.getElementById('modalBackdrop'); if (m) m.remove(); } });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const m = document.getElementById('modalBackdrop');
+    if (!m) return;
+    if (typeof m._dismiss === 'function') m._dismiss(); else m.remove();
+  });
 
   /* ── 다운로드 ────────────────────────────────────────────────────────── */
   Q.downloadBlob = function (filename, blob) {

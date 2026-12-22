@@ -176,8 +176,8 @@
     '<a:accent1><a:srgbClr val="FA612D"/></a:accent1><a:accent2><a:srgbClr val="A83518"/></a:accent2><a:accent3><a:srgbClr val="245344"/></a:accent3>' +
     '<a:accent4><a:srgbClr val="FFCF56"/></a:accent4><a:accent5><a:srgbClr val="58BBFF"/></a:accent5><a:accent6><a:srgbClr val="7C6BD6"/></a:accent6>' +
     '<a:hlink><a:srgbClr val="FA612D"/></a:hlink><a:folHlink><a:srgbClr val="A83518"/></a:folHlink></a:clrScheme>' +
-    '<a:fontScheme name="Quiz"><a:majorFont><a:latin typeface="Galmuri11"/><a:ea typeface="Galmuri11"/><a:cs typeface=""/></a:majorFont>' +
-    '<a:minorFont><a:latin typeface="Galmuri11"/><a:ea typeface="Galmuri11"/><a:cs typeface=""/></a:minorFont></a:fontScheme>' +
+    '<a:fontScheme name="Quiz"><a:majorFont><a:latin typeface="Pretendard"/><a:ea typeface="Pretendard"/><a:cs typeface=""/></a:majorFont>' +
+    '<a:minorFont><a:latin typeface="Pretendard"/><a:ea typeface="Pretendard"/><a:cs typeface=""/></a:minorFont></a:fontScheme>' +
     '<a:fmtScheme name="Quiz">' +
     '<a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>' +
     '<a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="25400"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln><a:ln w="38100"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>' +
@@ -264,7 +264,7 @@
     const OV = window.QuizOverlay;
     const Q = window.Quiz;
     const preset = Q.fontPreset(opts.fontId || opts.quiz.fontFamily);
-    const face = FACE_MAP[preset.id] || 'Galmuri11';
+    const face = FACE_MAP[preset.id] || 'Pretendard';
     const tplBase = opts.tplBaseUrl.replace(/\/$/, '') + '/';
     const active = opts.slides.filter((s) => s.deleted !== true).slice().sort((a, b) => (a.order - b.order));
     const totalPrompts = active.filter((s) => s.kind === 'prompt').length;

@@ -23,6 +23,7 @@ const firebaseConfig = {
   appId: "1:17318325365:web:6f573995f6e62d7401dc3c",
   measurementId: "G-6HSWWT5R48"
 };
+window.QUIZ_FIREBASE_CONFIG = firebaseConfig;
 
 /* /play/ 접속 IP 확인용 (2.5초 타임아웃으로 병렬 조회) */
 window.QUIZ_IP_ENDPOINTS = {

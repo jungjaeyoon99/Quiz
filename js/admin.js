@@ -22,6 +22,7 @@
   let E = null; // 편집기 상태
   let profileWatcherAttached = false;
   let permWatchAttached = false;
+  let profileRef = null, profileHandler = null, permRef = null, permHandler = null;
   let logRef = null, logHandler = null;
 
   /* ═══════════════════════════════════════════════════════════════════════
@@ -92,8 +93,10 @@
       S.user = user; S.role = role; S.profile = profile; S.permissionsRaw = permissions;
       S.isAdmin = role === 'admin';
       S.perms = Q.computePerms(role, profile, permissions);
+      // 승인 대기/권한 없음 화면에서도 실시간으로 반영되도록 먼저 감시를 붙인다.
+      attachWatchers(user);
 
-      if (!profile || profile.status !== 'approved' || profile.deleted === true) { showDenied(profile, user); return; }
+      if (!profile || profile.status !== 'approved' || profile.deleted === true) { S.ready = false; showDenied(profile, user); return; }
       if (!Q.hasAnyAdminAccess(S.perms)) {
         $('#nopermEmail').textContent = user.email || '';
         $('#nopermUid').textContent = user.uid || '';
@@ -101,7 +104,6 @@
       }
       S.ready = true;
       showConsole();
-      attachWatchers(user);
     } catch (e) {
       console.error('[Quiz] 콘솔 초기화 실패', e);
       showState('guest');
@@ -111,26 +113,52 @@
   function attachWatchers(user) {
     if (!profileWatcherAttached) {
       profileWatcherAttached = true;
-      Q.fb.db.ref('users/' + user.uid).on('value', (snap) => {
+      profileRef = Q.fb.db.ref('users/' + user.uid);
+      profileHandler = (snap) => {
         const p = snap.val();
         if (!p) return;
         S.profile = p;
         S.perms = Q.computePerms(S.role, p, S.permissionsRaw);
         if (p.status !== 'approved' || p.deleted === true) { S.ready = false; showDenied(p, S.user); return; }
-        if (!Q.hasAnyAdminAccess(S.perms)) { showState('noperms'); return; }
+        if (!Q.hasAnyAdminAccess(S.perms)) {
+          S.ready = false;
+          $('#nopermEmail').textContent = (S.user && S.user.email) || '';
+          $('#nopermUid').textContent = (S.user && S.user.uid) || '';
+          showState('noperms'); return;
+        }
+        if (!S.ready) { S.ready = true; showConsole(); return; }
         applyTabVisibility();
-      });
+      };
+      profileRef.on('value', profileHandler);
     }
     if (!permWatchAttached) {
       permWatchAttached = true;
-      Q.fb.db.ref('permissions').on('value', (snap) => {
-        S.permissionsRaw = snap.val() || Q.emptyMatrix(false);
+      permRef = Q.fb.db.ref('permissions');
+      permHandler = (snap) => {
+        const incoming = snap.val() || Q.emptyMatrix(false);
+        const same = JSON.stringify(Q.normalizeMatrix(incoming)) === JSON.stringify(Q.normalizeMatrix(S.permissionsRaw || Q.emptyMatrix(false)));
+        S.permissionsRaw = incoming;
         if (!S.user) return;
         S.perms = Q.computePerms(S.role, S.profile, S.permissionsRaw);
+        if (!S.ready) {
+          // 권한 없음 화면이던 사용자에게 관리자가 권한을 켜면 자동으로 콘솔을 연다.
+          if (S.profile && S.profile.status === 'approved' && S.profile.deleted !== true && Q.hasAnyAdminAccess(S.perms)) {
+            S.ready = true; showConsole();
+          }
+          return;
+        }
         applyTabVisibility();
-        if (S.isAdmin && S.tab === 'permissions' && !S.permDirty) renderPermissions();
-      });
+        // 내 저장 직후의 에코(동일 내용)에는 다시 그리지 않아 저장 완료 메시지를 유지한다.
+        if (S.isAdmin && S.tab === 'permissions' && !S.permDirty && !same) renderPermissions();
+      };
+      permRef.on('value', permHandler);
     }
+  }
+  function detachWatchers() {
+    if (profileRef && profileHandler) { try { profileRef.off('value', profileHandler); } catch (_) {} }
+    if (permRef && permHandler) { try { permRef.off('value', permHandler); } catch (_) {} }
+    profileRef = null; profileHandler = null; permRef = null; permHandler = null;
+    profileWatcherAttached = false; permWatchAttached = false;
   }
 
   function tabAccess() {
@@ -211,7 +239,7 @@
   }
   function templateDefaultFont(id) {
     const t = S.manifest && (S.manifest.templates || []).find((x) => x.id === id);
-    return (t && t.defaultFont) || 'galmuri-bold';
+    return (t && t.defaultFont) || Q.DEFAULT_FONT_ID || 'pretendard';
   }
 
   /* ═══════════════════════════════════════════════════════════════════════
@@ -410,7 +438,7 @@
       }
       const meta = metaForWrite({
         title: ((q.title || '제목 없음') + ' (복사)').slice(0, 80), subtitle: q.subtitle || '', brand: q.brand || '',
-        templateId: q.templateId, fontFamily: q.fontFamily || 'galmuri-bold', ownerUid: S.user.uid,
+        templateId: q.templateId, fontFamily: q.fontFamily || Q.DEFAULT_FONT_ID || 'pretendard', ownerUid: S.user.uid,
         published: false, hasPassword: false, passwordSalt: '', passwordUpdatedAt: 0,
         ipMode: (S.isAdmin || S.perms.manageIpRules) ? (q.ipMode || 'global') : 'global',
         slideCount: active.length, settings: q.settings || { timerSeconds: 0, revealMode: 'toggle', showProgress: true, randomize: false },
@@ -447,7 +475,7 @@
       subtitle: String(q.subtitle || '').slice(0, 120),
       brand: String(q.brand || '').slice(0, 40),
       templateId: String(q.templateId || 'relay-quiz'),
-      fontFamily: String(q.fontFamily || 'galmuri-bold'),
+      fontFamily: String(q.fontFamily || Q.DEFAULT_FONT_ID || 'pretendard'),
       ownerUid: String(q.ownerUid || S.user.uid),
       published: q.published === true,
       hasPassword: q.hasPassword === true,
@@ -1205,7 +1233,7 @@
     }).join('');
 
     host.innerHTML =
-      '<div class="panel-head"><div><h1>🛡️ 권한 관리</h1><p class="muted small">역할 계층은 <strong>관리자 &gt; 부관리자 &gt; 일반 사용자</strong> 예요. 부모 역할이 끈 권한은 자식 역할이 절대 가질 수 없어요(자동 연쇄 OFF). 관리자 권한은 끌 수 없고, 내보내기는 관리자 전용이에요.</p></div>' +
+      '<div class="panel-head"><div><h1>🛡️ 권한 관리</h1><p class="muted small">역할 계층은 <strong>관리자 &gt; 부관리자 &gt; 일반 사용자</strong> 예요. 부모 역할이 끈 권한은 자식 역할이 절대 가질 수 없어요(자동 연쇄 OFF). 관리자 권한은 끌 수 없고, 내보내기는 관리자 전용이에요.<br />중요 권한(모든 퀴즈 편집·삭제, 퀴즈 비밀번호 설정, IP 접근 제어, 회원가입 승인, 로그 보기)을 바꾸면 저장할 때 <strong>관리자 비밀번호로 한 번 더 확인</strong>해요.</p></div>' +
       '<div class="row-wrap"><button class="btn btn-sm btn-ghost" id="permReloadBtn" type="button">DB에서 다시 불러오기</button><button class="btn btn-sm btn-primary" id="permSaveBtn" type="button">권한 저장</button></div></div>' +
       '<div class="card pad"><div class="matrix-wrap"><table class="matrix" id="permMatrix"><thead><tr><th>권한</th><th>관리자 (최상위 · 고정 ON)</th><th>부관리자 (subadmin)</th><th>일반 사용자 (user)</th></tr></thead>' +
       '<tbody>' + rows + exportRow + '</tbody></table></div>' +
@@ -1253,7 +1281,83 @@
     } catch (_) {}
   }
 
+  /* 중요 권한: 바뀌면(ON/OFF) 저장 전에 관리자 비밀번호 재인증을 요구한다. */
+  const CRITICAL_PERMS = ['editAnyQuiz', 'deleteAnyQuiz', 'setQuizPassword', 'manageIpRules', 'approveUsers', 'viewLogs'];
+  let permSaving = false;
+
+  function criticalPermChanges(out) {
+    const base = Q.normalizeMatrix(S.permissionsRaw || Q.emptyMatrix(false));
+    const changes = [];
+    ['subadmin', 'user'].forEach((role) => {
+      CRITICAL_PERMS.forEach((key) => {
+        const before = base[role][key] === true;
+        const after = out[role][key] === true;
+        if (before === after) return;
+        const meta = Q.PERMS.find((p) => p.key === key);
+        changes.push({ role, key, label: (Q.ROLE_LABEL[role] || role) + ' · ' + (meta ? meta.label : key), before, after });
+      });
+    });
+    return changes;
+  }
+
+  function askReauth(changes) {
+    return new Promise((resolve) => {
+      const rows = changes.map((c) =>
+        '<li><strong>' + Q.esc(c.label) + '</strong><span class="arrow">' +
+        (c.before ? '켜짐' : '꺼짐') + ' → <strong style="color:' + (c.after ? 'var(--ok)' : 'var(--danger)') + '">' + (c.after ? '켜짐' : '꺼짐') + '</strong></span></li>'
+      ).join('');
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        Q.closeModal();
+        resolve(ok);
+      };
+      const m = Q.openModal(
+        '<div class="modal-head"><h2>🔐 권한 변경 전에 다시 확인해 주세요</h2></div>' +
+        '<p class="small muted">중요 권한이 바뀌고 있어요. 저장하려면 지금 로그인한 관리자 계정의 비밀번호를 한 번 더 입력해 주세요.</p>' +
+        '<ul class="reauth-list" id="reauthList">' + rows + '</ul>' +
+        '<label class="field"><span>관리자 비밀번호</span><input type="password" id="reauthInput" autocomplete="current-password" placeholder="비밀번호" /></label>' +
+        '<div class="reauth-error" id="reauthError" role="alert"></div>' +
+        '<div class="modal-foot"><button class="btn btn-sm btn-ghost" id="reauthCancel" type="button">취소</button><button class="btn btn-sm btn-primary" id="reauthOk" type="button">확인하고 저장</button></div>',
+        { dismissible: true, onDismiss: () => finish(false) }
+      );
+      const input = $('#reauthInput', m);
+      const errEl = $('#reauthError', m);
+      const okBtn = $('#reauthOk', m);
+      if (input) setTimeout(() => { try { input.focus(); } catch (_) {} }, 30);
+      $('#reauthCancel', m).addEventListener('click', () => finish(false));
+      let verifying = false;
+      const submit = async () => {
+        if (verifying) return;
+        const user = Q.fb.auth && Q.fb.auth.currentUser;
+        const password = input ? input.value : '';
+        if (!password) { if (errEl) errEl.textContent = '비밀번호를 입력해 주세요'; if (input) input.focus(); return; }
+        if (!user || !user.email) { if (errEl) errEl.textContent = '로그인 정보를 찾지 못해 다시 인증할 수 없어요'; return; }
+        verifying = true;
+        if (okBtn) okBtn.disabled = true;
+        if (errEl) errEl.textContent = '';
+        try {
+          const cred = window.firebase.auth.EmailAuthProvider.credential(user.email, password);
+          await user.reauthenticateWithCredential(cred);
+          finish(true);
+        } catch (e) {
+          if (errEl) errEl.textContent = '비밀번호가 올바르지 않아요';
+          Q.logAudit('perm.reauth_fail', {
+            actorRole: 'admin', outcome: 'fail',
+            detail: '권한 재인증 실패: ' + changes.map((c) => c.label + ' ' + (c.after ? 'ON' : 'OFF')).join(', ').slice(0, 400),
+          });
+          if (input) { input.value = ''; try { input.focus(); } catch (_) {} }
+          if (okBtn) okBtn.disabled = false;
+        } finally { verifying = false; }
+      };
+      if (okBtn) okBtn.addEventListener('click', submit);
+      if (input) input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+    });
+  }
+
   async function savePermissions() {
+    if (permSaving) return;
     // 계층 불변식 최종 확인: 관리자 모두 true · user ⇒ subadmin · subadmin ⇒ admin
     const out = Q.normalizeMatrix(permDraft);
     let bad = false;
@@ -1262,15 +1366,38 @@
       if (out.user[k] && !out.subadmin[k]) bad = true;
     });
     if (bad) { Q.toast('계층 불변식 위반: 부관리자 권한이 꺼진 항목은 일반 사용자에게 켤 수 없어요', 'err'); return; }
+    const changes = criticalPermChanges(out);
+    let reauthenticated = false;
+    if (changes.length) {
+      permSaving = true;
+      let ok = false;
+      try { ok = await askReauth(changes); } finally { permSaving = false; }
+      if (!ok) {
+        const st = $('#permStatus');
+        if (st) { st.textContent = '저장을 취소했어요 · 변경사항은 아직 저장되지 않았어요.'; st.style.color = 'var(--warn)'; }
+        Q.toast('권한 저장을 취소했어요 (변경사항은 저장되지 않음)');
+        return;
+      }
+      reauthenticated = true;
+    }
+    permSaving = true;
     try {
       await Q.fb.db.ref('permissions').set(out);
-      await Q.logAudit('permission.update', { actorRole: 'admin', detail: '부관리자 ' + Q.PERM_KEYS.filter((k) => out.subadmin[k]).length + '개 · 사용자 ' + Q.PERM_KEYS.filter((k) => out.user[k]).length + '개 ON' });
+      await Q.logAudit('permission.update', {
+        actorRole: 'admin',
+        detail: '부관리자 ' + Q.PERM_KEYS.filter((k) => out.subadmin[k]).length + '개 · 사용자 ' + Q.PERM_KEYS.filter((k) => out.user[k]).length + '개 ON' + (reauthenticated ? ' · 비밀번호 재인증 완료' : ''),
+        reauthenticated: reauthenticated,
+      });
       S.permissionsRaw = out; S.permDirty = false; permDraft = JSON.parse(JSON.stringify(out));
-      $('#permStatus').textContent = '저장했어요 · 실시간으로 동기화돼요.';
-      $('#permStatus').style.color = 'var(--ok)';
-      Q.toast('권한을 저장했어요', 'ok');
       renderPermissions();
+      const statusEl = $('#permStatus');
+      if (statusEl) {
+        statusEl.textContent = '저장했어요 · 실시간으로 동기화돼요.' + (reauthenticated ? ' (비밀번호 재인증 완료)' : '');
+        statusEl.style.color = 'var(--ok)';
+      }
+      Q.toast('권한을 저장했어요', 'ok');
     } catch (e) { toastErr('권한 저장 실패', e); }
+    finally { permSaving = false; }
   }
 
   /* ═══════════════════════════════════════════════════════════════════════
@@ -1759,7 +1886,7 @@
       '<div class="tpl-grid">' + cards + '</div>' +
       '<div class="card pad stack-gap" style="margin-top:16px;"><h2 class="sec-title">➕ 새 템플릿 추가하기 (GitHub 에 바로 배포)</h2>' +
       '<p class="small muted">1) <code>templates/&lt;id&gt;/</code> 폴더에 <strong>글자 없는 16:9 배경 PNG</strong> 들을 올려요. 2) 같은 폴더에 <code>manifest.json</code> 을 만들고 3) <code>templates/manifest.json</code> 의 <code>templates</code> 배열에 항목을 하나 추가해 푸시하면 끝! 코드 수정은 필요 없어요.</p>' +
-      '<pre class="code-block">templates/\n  manifest.json                 ← 템플릿 목록 (여기에 항목 추가)\n  my-template/\n    manifest.json               ← 배경 · 레이아웃 · 필드 좌표\n    cover.png  prompt.png  end.png ... (16:9, 글자 없는 배경)\n\n// templates/manifest.json 에 추가:\n{ "id": "my-template", "name": "내 템플릿", "description": "설명",\n  "manifest": "my-template/manifest.json", "thumbnail": "my-template/cover.png",\n  "defaultFont": "galmuri-bold" }\n\n// templates/my-template/manifest.json (필드 좌표는 무대 대비 %)\n{\n  "id": "my-template", "name": "내 템플릿", "defaultFont": "galmuri-bold",\n  "promptVariants": ["promptA", "promptB"],\n  "backgrounds": { "cover": "cover.png", "promptA": "promptA.png", "promptB": "promptB.png", "end": "end.png" },\n  "layouts": {\n    "promptA": { "bg": "promptA", "fields": [\n      { "value": "{prompt}", "box": { "x": 10, "y": 20, "w": 80, "h": 30 },\n        "size": 6.0, "color": "#FFFFFF", "stroke": 0.6, "strokeColor": "#000000",\n        "align": "center", "valign": "middle", "fit": "shrink" }\n    ] }\n  }\n}</pre>' +
+      '<pre class="code-block">templates/\n  manifest.json                 ← 템플릿 목록 (여기에 항목 추가)\n  my-template/\n    manifest.json               ← 배경 · 레이아웃 · 필드 좌표\n    cover.png  prompt.png  end.png ... (16:9, 글자 없는 배경)\n\n// templates/manifest.json 에 추가:\n{ "id": "my-template", "name": "내 템플릿", "description": "설명",\n  "manifest": "my-template/manifest.json", "thumbnail": "my-template/cover.png",\n  "defaultFont": "pretendard" }\n\n// templates/my-template/manifest.json (필드 좌표는 무대 대비 %)\n{\n  "id": "my-template", "name": "내 템플릿", "defaultFont": "pretendard",\n  "promptVariants": ["promptA", "promptB"],\n  "backgrounds": { "cover": "cover.png", "promptA": "promptA.png", "promptB": "promptB.png", "end": "end.png" },\n  "layouts": {\n    "promptA": { "bg": "promptA", "fields": [\n      { "value": "{prompt}", "box": { "x": 10, "y": 20, "w": 80, "h": 30 },\n        "size": 6.0, "color": "#FFFFFF", "stroke": 0.6, "strokeColor": "#000000",\n        "align": "center", "valign": "middle", "fit": "shrink" }\n    ] }\n  }\n}</pre>' +
       '<p class="small muted">· <code>box</code> 의 x · w · size 는 무대 <strong>가로 %</strong>, y · h 는 <strong>세로 %</strong> 예요. · <code>value</code> 에는 <code>{title} {subtitle} {brand} {category} {categoryDot} {prompt} {answer} {hint} {source} {body} {bodyLine1} {index} {total} {endTitle}</code> 토큰을 쓸 수 있어요. · 레이아웃 키: <code>cover · info · rules · prompt(promptVariants) · end</code>.</p></div>';
 
     host.querySelectorAll('[data-tplact]').forEach((btn) => {
@@ -1892,7 +2019,8 @@
     }
     Q.fb.auth.onAuthStateChanged(async (user) => {
       if (!user) {
-        S.ready = false; S.user = null;
+        detachWatchers();
+        S.ready = false; S.user = null; S.perms = null; S.permissionsRaw = null; S.permDirty = false; permDraft = null;
         showState('guest');
         return;
       }

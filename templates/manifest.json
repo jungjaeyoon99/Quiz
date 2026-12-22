@@ -11,7 +11,7 @@
       "manifest": "relay-quiz/manifest.json",
       "thumbnail": "relay-quiz/cover.png",
       "accent": "#FFCF56",
-      "defaultFont": "galmuri-bold"
+      "defaultFont": "pretendard"
     },
     {
       "id": "charades",
@@ -20,7 +20,7 @@
       "manifest": "charades/manifest.json",
       "thumbnail": "charades/cover.png",
       "accent": "#58BBFF",
-      "defaultFont": "210-8bit"
+      "defaultFont": "pretendard"
     }
   ]
 }

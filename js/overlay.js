@@ -7,7 +7,7 @@
 (function () {
   'use strict';
   const OV = {};
-  const FALLBACK_FONT = { css: '"Galmuri11", "DungGeunMo", "Noto Sans KR", sans-serif', weight: 800 };
+  const FALLBACK_FONT = { css: '"Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif', weight: 700 };
 
   OV.layoutIdFor = function (template, slide) {
     const kind = (slide && slide.kind) || 'prompt';

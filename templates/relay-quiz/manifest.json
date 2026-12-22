@@ -3,7 +3,7 @@
   "name": "릴레이 맞히기",
   "description": "앞말을 보고 뒤에 이어질 말을 맞히는 픽셀 레트로 퀴즈. 정답 공개 토글과 함께 사용해요.",
   "aspect": "16:9",
-  "defaultFont": "galmuri-bold",
+  "defaultFont": "pretendard",
   "promptVariants": ["prompt"],
   "backgrounds": {
     "cover": "cover.png",

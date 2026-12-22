@@ -54,7 +54,7 @@
     RELAY_ITEMS.forEach(([cat, front, back]) => slides.push(slide('prompt', { category: cat, prompt: front, answer: back })));
     slides.push(slide('end'));
     return {
-      templateId: 'relay-quiz', fontFamily: 'galmuri-bold',
+      templateId: 'relay-quiz', fontFamily: 'pretendard',
       title: '릴레이 맞히기', subtitle: 'QUIZ', brand: '중계중 1-2',
       settings: { timerSeconds: 0, revealMode: 'toggle', showProgress: true, randomize: false, ipMode: 'global' },
       slides: slides,
@@ -75,7 +75,7 @@
     CHARADES_ITEMS.forEach(([cat, word, src]) => slides.push(slide('prompt', { category: cat, prompt: word, source: src })));
     slides.push(slide('end', { prompt: '수고\n했어요' }));
     return {
-      templateId: 'charades', fontFamily: '210-8bit',
+      templateId: 'charades', fontFamily: 'pretendard',
       title: '몸으로 말해요', subtitle: '말 없이 몸으로 설명해요!', brand: '중계중 1-2',
       settings: { timerSeconds: 0, revealMode: 'none', showProgress: true, randomize: false, ipMode: 'global' },
       slides: slides,

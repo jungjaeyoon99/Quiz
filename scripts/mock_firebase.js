@@ -143,13 +143,37 @@
   /* ── auth ─────────────────────────────────────────────────────────────── */
   let currentUser = null;
   let authListeners = [];
+  function makeUser(uid, email) {
+    const u = {
+      uid: uid,
+      email: email,
+      /* 실제 SDK 와 동일한 재인증 흐름: EmailAuthProvider.credential(user.email, pw) → user.reauthenticateWithCredential(cred) */
+      reauthenticateWithCredential(cred) {
+        return new Promise((resolve, reject) => {
+          const acc = accounts[uid];
+          const pw = cred && typeof cred.password === 'string' ? cred.password : '';
+          if (!acc || String(acc.email).toLowerCase() !== String(email || '').toLowerCase() || String(acc.password) !== pw) {
+            const e = new Error('Firebase: Error (auth/invalid-credential).'); e.code = 'auth/invalid-credential'; reject(e); return;
+          }
+          resolve({ user: u });
+        });
+      },
+    };
+    return u;
+  }
   (function restoreAuth() {
-    try { const saved = sessionStorage.getItem(AUTH_KEY); if (saved) { currentUser = JSON.parse(saved); if (currentUser && currentUser.uid) return; } } catch (_) {}
+    try {
+      const saved = sessionStorage.getItem(AUTH_KEY);
+      if (saved) {
+        const o = JSON.parse(saved);
+        if (o && o.uid) { currentUser = makeUser(o.uid, o.email || (accounts[o.uid] && accounts[o.uid].email) || ''); return; }
+      }
+    } catch (_) {}
     if (window.__MOCK_AUTH_UID && accounts[window.__MOCK_AUTH_UID]) {
-      currentUser = { uid: window.__MOCK_AUTH_UID, email: accounts[window.__MOCK_AUTH_UID].email };
+      currentUser = makeUser(window.__MOCK_AUTH_UID, accounts[window.__MOCK_AUTH_UID].email);
     }
   })();
-  function persistAuth() { try { if (currentUser) sessionStorage.setItem(AUTH_KEY, JSON.stringify(currentUser)); else sessionStorage.removeItem(AUTH_KEY); } catch (_) {} }
+  function persistAuth() { try { if (currentUser) sessionStorage.setItem(AUTH_KEY, JSON.stringify({ uid: currentUser.uid, email: currentUser.email })); else sessionStorage.removeItem(AUTH_KEY); } catch (_) {} }
   function emitAuth() { persistAuth(); authListeners.slice().forEach((cb) => setTimeout(() => { try { cb(currentUser); } catch (e) { console.error(e); } }, 0)); }
   const authObj = {
     get currentUser() { return currentUser; },
@@ -160,7 +184,7 @@
         if (!ent || ent[1].password !== String(pw)) {
           const e = new Error('Firebase: Error (auth/invalid-credential).'); e.code = 'auth/invalid-credential'; reject(e); return;
         }
-        currentUser = { uid: ent[0], email: ent[1].email };
+        currentUser = makeUser(ent[0], ent[1].email);
         emitAuth();
         resolve({ user: currentUser });
       });
@@ -173,7 +197,7 @@
         if (String(pw).length < 6) { const e = new Error('Firebase: Error (auth/weak-password).'); e.code = 'auth/weak-password'; reject(e); return; }
         const uid = 'uid-new' + (Object.keys(accounts).length + 1);
         accounts[uid] = { email: String(email), password: String(pw) };
-        currentUser = { uid, email: String(email) };
+        currentUser = makeUser(uid, String(email));
         emitAuth();
         resolve({ user: currentUser });
       });
@@ -193,6 +217,12 @@
   const dbObj = {
     ref(path) { return makeRef(path); },
     ServerValue: { TIMESTAMP: { '.sv': 'timestamp' } },
+  };
+  /* firebase.auth.EmailAuthProvider.credential(email, password) (compat SDK) */
+  firebase.auth.EmailAuthProvider = {
+    credential(email, password) {
+      return { providerId: 'password', email: String(email || ''), password: String(password || ''), _mockCredential: true };
+    },
   };
   window.firebase = firebase;
 

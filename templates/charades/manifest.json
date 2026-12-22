@@ -3,7 +3,7 @@
   "name": "몸으로 말해요",
   "description": "말 없이 몸으로 제시어를 설명하는 레트로 픽셀 게임. 제시어 배경이 A/B 두 종류로 번갈아 나와요.",
   "aspect": "16:9",
-  "defaultFont": "210-8bit",
+  "defaultFont": "pretendard",
   "promptVariants": ["promptA", "promptB"],
   "backgrounds": {
     "cover": "cover.png",
