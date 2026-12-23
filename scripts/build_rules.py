@@ -35,6 +35,8 @@ PERMS = [
     "setQuizPassword",
     "manageIpRules",
     "approveUsers",
+    "timeoutUser",
+    "banUser",
     "viewLogs",
 ]
 
@@ -66,6 +68,18 @@ def can(p):
 
 def can_admin(p):
     return f"({ADMIN} || {can(p)})"
+
+
+# ── 제재(userModeration) 활성 상태 ─────────────────────────────────────────
+# 차단: banned === true && (banUntil === 0(영구) || banUntil > now)
+# 타임아웃: timeoutUntil > now
+MOD_SELF = "root.child('userModeration').child(auth.uid)"
+ACTOR_NOT_BLOCKED = (
+    f"({ADMIN} || (({MOD_SELF}.child('banned').val() !== true || ({MOD_SELF}.child('banUntil').val() > 0 && {MOD_SELF}.child('banUntil').val() <= now)) "
+    f"&& {MOD_SELF}.child('timeoutUntil').val() <= now))"
+)
+AUTO_APPROVE_ON = "root.child('settings').child('autoApproveSignup').val() === true"
+ADMIN_UID_GUARD = "root.child('roles').child($uid).val() !== 'admin'"
 
 
 # ── 반복되는 검증 조각 ─────────────────────────────────────────────────────
@@ -168,14 +182,24 @@ permissions = {
 USER_FIELDS = ["email", "name", "status", "createdAt", "updatedAt", "deleted"]
 USER_STATUS_ENUM = "['pending','approved','rejected']"
 
+# 자가 가입(최초 생성) 분기:
+#   a) 일반 가입: status=pending, autoApproved 없음
+#   b) 회원가입 자동 승인 ON: status=approved + autoApproved:true (settings/autoApproveSignup === true 일 때만)
+SELF_SIGNUP_CREATE = (
+    "(auth.uid === $uid && data.exists() === false && newData.child('deleted').val() === false && ("
+    "(newData.child('status').val() === 'pending' && newData.child('autoApproved').val() !== true) "
+    f"|| ({AUTO_APPROVE_ON} && newData.child('status').val() === 'approved' && newData.child('autoApproved').val() === true)"
+    "))"
+)
+
 users_uid_write = (
     "newData.exists() && auth != null && ("
     # 1) 관리자: 승인/거부/대기/soft delete/restore 포함 전체 관리 (users/{uid} 행 없이도)
     + ADMIN + " "
     # 2) 비관리자는 admin 레코드를 절대 수정/승인/거부/삭제할 수 없다 (roles/{uid} === 'admin' 차단)
     "|| (root.child('roles').child($uid).val() !== 'admin' && ("
-    # 2a) 본인 가입(최초 생성, status=pending)
-    "(auth.uid === $uid && data.exists() === false && newData.child('status').val() === 'pending' && newData.child('deleted').val() === false) "
+    # 2a) 본인 가입(최초 생성): pending 또는 자동 승인 ON 시 approved+autoApproved
+    + SELF_SIGNUP_CREATE + " "
     # 2b) 승인 권한을 받은 subadmin: 승인 대기 중 일반 사용자만 status 변경 가능
     "|| (auth != null && " + ROLE_SUB + f" && root.child('permissions').child('subadmin').child('approveUsers').val() === true && {SELF_APPROVED} "
     "&& data.exists() === true && data.child('status').val() === 'pending' && root.child('roles').child($uid).val() !== 'subadmin')"
@@ -191,6 +215,8 @@ users_uid_validate = (
     "&& newData.child('status').isString() && (newData.child('status').val() === 'pending' || newData.child('status').val() === 'approved' || newData.child('status').val() === 'rejected') "
     "&& newData.child('deleted').isBoolean() "
     "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now "
+    # 자동 승인 표시(선택): 존재하면 반드시 boolean true (false/문자열 불가)
+    "&& (!newData.child('autoApproved').exists() || newData.child('autoApproved').val() === true) "
     # 공통 필드 형식
     "&& newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 "
     "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
@@ -207,11 +233,15 @@ users_uid_validate = (
     "&& (data.exists() === false ? ("
     "newData.child('createdAt').val() === now && newData.child('deleted').val() === false "
     "&& !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() "
-    f"&& ({ADMIN} || (newData.child('status').val() === 'pending' && newData.child('email').val() === auth.token.email))"
+    f"&& ({ADMIN} "
+    "|| (newData.child('status').val() === 'pending' && newData.child('email').val() === auth.token.email && newData.child('autoApproved').val() !== true) "
+    f"|| ({AUTO_APPROVE_ON} && newData.child('status').val() === 'approved' && newData.child('email').val() === auth.token.email && newData.child('autoApproved').val() === true))"
     ") : ("
     "newData.child('createdAt').val() === data.child('createdAt').val() "
     "&& newData.child('email').val() === data.child('email').val() "
     "&& newData.child('name').val() === data.child('name').val() "
+    # autoApproved 는 생성 이후 불변 (있으면 값 유지, 없으면 계속 없음)
+    "&& newData.child('autoApproved').val() === data.child('autoApproved').val() "
     # soft delete 메타: 새로 삭제할 때만 now / auth.uid, 이미 삭제된 항목은 값 유지 또는 restore
     "&& (newData.child('deleted').val() !== true || data.child('deleted').val() === true || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)) "
     # subadmin 은 status 만 변경 가능(삭제 상태/메타 불변)
@@ -225,7 +255,7 @@ users = {
         ".read": "auth != null && (auth.uid === $uid || " + ADMIN + ")",
         ".write": users_uid_write,
         ".validate": users_uid_validate,
-        **lit(USER_FIELDS + ["deletedAt", "deletedBy"]),
+        **lit(USER_FIELDS + ["deletedAt", "deletedBy", "autoApproved"]),
         "$other": {".validate": False},
     },
 }
@@ -451,7 +481,7 @@ quiz_pw_ip_guards = (
 )
 
 quiz_write = (
-    "auth != null && newData.exists() && ("
+    "auth != null && newData.exists() && " + ACTOR_NOT_BLOCKED + " && ("
     # 생성: admin 또는 createQuiz 권한자, ownerUid 는 본인
     f"(data.exists() === false && root.child('roles').child(auth.uid).val() === 'admin' && newData.child('ownerUid').val() === auth.uid) "
     f"|| (data.exists() === false && {can('createQuiz')} && newData.child('ownerUid').val() === auth.uid) "
@@ -556,7 +586,7 @@ qc_read_key = (
     f"|| (auth != null && {APPROVED} && {SHARE_VIEW} && {qc_key_shape_read})"
 )
 qc_write_key = (
-    "newData.exists() && auth != null && "
+    "newData.exists() && auth != null && " + ACTOR_NOT_BLOCKED + " && "
     f"(root.child('roles').child(auth.uid).val() === 'admin' || {qc_editor} || ({APPROVED} && {SHARE_EDIT})) "
     f"&& {qc_key_shape}"
 )
@@ -811,6 +841,9 @@ ip_entry_validate = (
     "&& newData.hasChildren(['ip','deleted','createdAt','updatedAt']) "
     "&& (newData.child('ip').isString() && newData.child('ip').val().length >= 3 && newData.child('ip').val().length <= 64) "
     "&& (!newData.child('note').exists() || (newData.child('note').isString() && newData.child('note').val().length <= 80)) "
+    # 확장 필드(선택): 차단/해제 사유 · 만료 시각(0 = 영구/없음)
+    "&& (!newData.child('reason').exists() || (newData.child('reason').isString() && newData.child('reason').val().length <= 200)) "
+    "&& (!newData.child('expiresAt').exists() || (newData.child('expiresAt').isNumber() && newData.child('expiresAt').val() >= 0)) "
     "&& newData.child('deleted').isBoolean() "
     "&& newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 "
     "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now "
@@ -829,7 +862,7 @@ def ip_list_node():
             ".read": True,
             ".write": ip_entry_write,
             ".validate": ip_entry_validate,
-            **lit(["ip", "note", "deleted", "createdAt", "updatedAt", "deletedAt", "deletedBy"]),
+            **lit(["ip", "note", "reason", "expiresAt", "deleted", "createdAt", "updatedAt", "deletedAt", "deletedBy"]),
             "$other": {".validate": False},
         },
     }
@@ -867,6 +900,13 @@ ipRules = {
 # ── settings/security ──────────────────────────────────────────────────────
 settings = {
     ".read": ADMIN,
+    # 회원가입 자동 승인 토글 — 관리자 전용 쓰기 · boolean · 하드 삭제 불가
+    #  .read: true — 가입 페이지가 가입 직후 승인 상태로 만들지 결정하려고 임기 (비밀 아님)
+    "autoApproveSignup": {
+        ".read": True,
+        ".write": "newData.exists() && auth != null && root.child('roles').child(auth.uid).val() === 'admin'",
+        ".validate": "newData.isBoolean()",
+    },
     "security": {
         ".read": True,
         ".write": IP_WRITE_RULE,
@@ -884,6 +924,161 @@ settings = {
     "$other": {".validate": False},
 }
 
+# ── userPreferences (사용자별 UI 설정 — 슬라이드 순서 변경 모드) ─────────
+# 본인(또는 ADMIN)만 읽고/쓰기 가능. 엄격한 enum 4값 + updatedAt === now.
+# 하드 삭제(null) 불가(newData.exists()), 알 수 없는 필드 불가($other validate:false).
+REORDER_MODES = ["both", "buttons", "drag", "off"]
+REORDER_ENUM = "[" + ",".join("'" + m + "'" for m in REORDER_MODES) + "]"
+REORDER_IS_ENUM = "(" + " || ".join(f"newData.val() === '{m}'" for m in REORDER_MODES) + ")"
+
+userPreferences = {
+    ".read": ADMIN,
+    ".write": False,
+    "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || " + ADMIN + ")",
+        ".write": "newData.exists() && auth != null && (auth.uid === $uid || " + ADMIN + ")",
+        ".validate": (
+            "$uid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+            "&& newData.hasChildren(['slideReorderMode','updatedAt']) "
+            "&& newData.child('slideReorderMode').isString() && "
+            "(" + " || ".join(f"newData.child('slideReorderMode').val() === '{m}'" for m in REORDER_MODES) + ") "
+            "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now"
+        ),
+        "slideReorderMode": {".validate": "newData.isString() && " + REORDER_IS_ENUM},
+        "updatedAt": {".validate": "newData.isNumber() && newData.val() === now"},
+        "$other": {".validate": False},
+    },
+}
+
+# ── userModeration (사용자별 제재 상태: 차단 · 타임아웃) ───────────────
+# · 본인은 자기 기록 읽기만 가능(사유·남은 시간 확인용) — 쓰기는 절대 불가.
+# · ADMIN 만 목록(/userModeration) 읽기 가능.
+# · admin 역할(roles/{uid} === 'admin') 계정은 누구도 차단·타임아웃 불가 (write · validate 모두 차단).
+# · 비관리자(부관리자/위임 사용자)는 timeoutUser / banUser 권한이 있어야 해당 필드만 변경 가능하며,
+#   일반 사용자(user 역할) 계정만 대상으로 합니다 (subadmin·admin 계정 불가).
+# · 하드 삭제(null) 불가 · $other validate:false · 모든 차단 해제도 상태 변경(soft)으로만.
+MOD_FIELDS = [
+    "banned", "banReason", "banBy", "banAt", "banUntil",
+    "timeoutUntil", "timeoutReason", "timeoutBy", "timeoutAt",
+    "updatedAt", "updatedBy",
+]
+TIMEOUT_FIELDS = ["timeoutUntil", "timeoutReason", "timeoutBy", "timeoutAt"]
+BAN_FIELDS = ["banned", "banReason", "banBy", "banAt", "banUntil"]
+
+timeout_same = (
+    "((data.exists() === false && newData.child('timeoutUntil').val() === 0 && newData.child('timeoutReason').val() === '' "
+    "&& newData.child('timeoutBy').val() === '' && newData.child('timeoutAt').val() === 0) "
+    "|| (data.exists() === true && "
+    + " && ".join(f"newData.child('{f}').val() === data.child('{f}').val()" for f in TIMEOUT_FIELDS)
+    + "))"
+)
+ban_same = (
+    "((data.exists() === false && newData.child('banned').val() === false && newData.child('banReason').val() === '' "
+    "&& newData.child('banBy').val() === '' && newData.child('banAt').val() === 0 && newData.child('banUntil').val() === 0) "
+    "|| (data.exists() === true && "
+    + " && ".join(f"newData.child('{f}').val() === data.child('{f}').val()" for f in BAN_FIELDS)
+    + "))"
+)
+mod_write = (
+    "newData.exists() && auth != null "
+    "&& root.child('roles').child($uid).val() !== 'admin' "
+    "&& (" + ADMIN + " "
+    "|| (" + APPROVED + " && root.child('roles').child($uid).val() !== 'subadmin' "
+    "&& (" + perm("timeoutUser") + " || " + perm("banUser") + ")))"
+)
+mod_validate = (
+    "$uid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+    f"&& newData.hasChildren({js_arr(MOD_FIELDS)}) "
+    "&& newData.child('banned').isBoolean() "
+    "&& newData.child('banReason').isString() && newData.child('banReason').val().length <= 200 "
+    "&& newData.child('banBy').isString() && newData.child('banBy').val().length <= 128 "
+    "&& newData.child('banAt').isNumber() && newData.child('banAt').val() >= 0 "
+    "&& newData.child('banUntil').isNumber() && newData.child('banUntil').val() >= 0 "
+    "&& newData.child('timeoutUntil').isNumber() && newData.child('timeoutUntil').val() >= 0 "
+    "&& newData.child('timeoutReason').isString() && newData.child('timeoutReason').val().length <= 200 "
+    "&& newData.child('timeoutBy').isString() && newData.child('timeoutBy').val().length <= 128 "
+    "&& newData.child('timeoutAt').isNumber() && newData.child('timeoutAt').val() >= 0 "
+    "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now "
+    "&& newData.child('updatedBy').isString() && newData.child('updatedBy').val() === auth.uid "
+    # 상태 일관성: 차단 중이면 사유·발급자·시각 필수, 아니면 모두 초기값
+    "&& (newData.child('banned').val() === true ? (newData.child('banReason').val().length >= 1 && newData.child('banBy').val().length >= 1 && newData.child('banAt').val() > 0) : (newData.child('banReason').val() === '' && newData.child('banBy').val() === '' && newData.child('banAt').val() === 0 && newData.child('banUntil').val() === 0)) "
+    # 타임아웃 중이면 사유·발급자·시각 필수, 아니면 모두 초기값
+    "&& (newData.child('timeoutUntil').val() > 0 ? (newData.child('timeoutReason').val().length >= 1 && newData.child('timeoutBy').val().length >= 1 && newData.child('timeoutAt').val() > 0) : (newData.child('timeoutReason').val() === '' && newData.child('timeoutBy').val() === '' && newData.child('timeoutAt').val() === 0)) "
+    # 새로 발급하는 경우 발급자는 항상 auth.uid
+    "&& (newData.child('banned').val() !== true || (data.exists() === true && data.child('banned').val() === true) || newData.child('banBy').val() === auth.uid) "
+    "&& (newData.child('timeoutUntil').val() <= 0 || (data.exists() === true && data.child('timeoutUntil').val() > 0) || newData.child('timeoutBy').val() === auth.uid) "
+    # admin 역할 계정은 차단·타임아웃 불가 (이중 가드)
+    "&& root.child('roles').child($uid).val() !== 'admin' "
+    # 권한 분리: 타임아웃 변경은 timeoutUser, 차단 변경은 banUser (ADMIN 은 전부 가능)
+    "&& (" + timeout_same + " || " + ADMIN + " || " + perm("timeoutUser") + ") "
+    "&& (" + ban_same + " || " + ADMIN + " || " + perm("banUser") + ")"
+)
+
+userModeration = {
+    ".read": ADMIN,
+    ".write": False,
+    "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || " + ADMIN + ")",
+        ".write": mod_write,
+        ".validate": mod_validate,
+        **lit(MOD_FIELDS),
+        "$other": {".validate": False},
+    },
+}
+
+# ── moderationLogs (운영 · 제재 기록: append-only, 생성 후 불변) ──────────
+# · 추가 전용 — data.exists() === false 에서만 생성. 수정·삭제(soft 포함) 불가.
+# · ADMIN 은 모든 이벤트, 비관리자는 자신이 위임받은 권한의 이벤트만 기록 가능.
+# · 읽기: ADMIN 또는 viewLogs 권한.
+MLOG_FIELDS = ["event", "actorUid", "actorEmail", "actorRole", "targetUid", "targetEmail", "targetIp", "outcome", "detail", "ts"]
+MLOG_EVENTS = [
+    "timeout.set", "timeout.clear", "ban.set", "ban.clear",
+    "ipban.set", "ipban.clear", "autoApprove.toggle", "status.flip",
+]
+mlog_target_roles = "root.child('roles').child(newData.child('targetUid').val()).val()"
+mlog_target_ok = f"({mlog_target_roles} !== 'admin' && {mlog_target_roles} !== 'subadmin')"
+mlog_non_admin = (
+    f"({APPROVED} && ("
+    f"((newData.child('event').val() === 'timeout.set' || newData.child('event').val() === 'timeout.clear') && {perm('timeoutUser')} && {mlog_target_ok}) "
+    f"|| ((newData.child('event').val() === 'ban.set' || newData.child('event').val() === 'ban.clear') && {perm('banUser')} && {mlog_target_ok}) "
+    f"|| ((newData.child('event').val() === 'ipban.set' || newData.child('event').val() === 'ipban.clear') && {perm('manageIpRules')})"
+    f"))"
+)
+moderationLogs_validate = (
+    "$logId.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+    f"&& newData.hasChildren({js_arr(MLOG_FIELDS)}) "
+    "&& " + enum_expr("event", MLOG_EVENTS) + " "
+    "&& " + is_str_le(128).replace("newData", "newData.child('actorUid')") + " "
+    "&& " + is_str_le(160).replace("newData", "newData.child('actorEmail')") + " "
+    "&& newData.child('actorRole').isString() && (newData.child('actorRole').val() === 'admin' || newData.child('actorRole').val() === 'subadmin' || newData.child('actorRole').val() === 'user') "
+    "&& " + is_str_le(128).replace("newData", "newData.child('targetUid')") + " "
+    "&& " + is_str_le(160).replace("newData", "newData.child('targetEmail')") + " "
+    "&& " + is_str_le(64).replace("newData", "newData.child('targetIp')") + " "
+    "&& newData.child('outcome').isString() && (newData.child('outcome').val() === 'ok' || newData.child('outcome').val() === 'fail') "
+    "&& " + is_str_le(500).replace("newData", "newData.child('detail')") + " "
+    "&& newData.child('ts').isNumber() && newData.child('ts').val() === now "
+    "&& newData.child('actorUid').val() === auth.uid "
+    # admin 역할 대상은 시간제한/차단 이벤트를 기록할 수 없다 (대상 가드)
+    "&& (newData.child('event').val() === 'ipban.set' || newData.child('event').val() === 'ipban.clear' || newData.child('event').val() === 'autoApprove.toggle' || newData.child('event').val() === 'status.flip' || " + mlog_target_ok + ")"
+    # 상태 이벤트의 대상/만료 기록 일관성: 없음
+    ""
+)
+moderationLogs_write = (
+    "newData.exists() && auth != null && data.exists() === false "
+    "&& newData.child('ts').val() === now && newData.child('actorUid').val() === auth.uid "
+    "&& (" + ADMIN + " || " + mlog_non_admin + ")"
+)
+moderationLogs = {
+    ".read": f"auth != null && (root.child('roles').child(auth.uid).val() === 'admin' || ({APPROVED} && ({perm('viewLogs')})))",
+    ".write": False,
+    "$logId": {
+        ".write": moderationLogs_write,
+        ".validate": moderationLogs_validate,
+        **lit(MLOG_FIELDS),
+        "$other": {".validate": False},
+    },
+}
+
 rules = {
     ".read": False,
     ".write": False,
@@ -899,6 +1094,9 @@ rules = {
     "userQuizzes": userQuizzes,
     "quizShares": quizShares,
     "userSharedQuizzes": userSharedQuizzes,
+    "userPreferences": userPreferences,
+    "userModeration": userModeration,
+    "moderationLogs": moderationLogs,
     "accessLogs": accessLogs,
     "auditLogs": auditLogs,
     "ipRules": ipRules,

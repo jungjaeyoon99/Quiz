@@ -1084,7 +1084,8 @@ def main():
         C.set_group("admin-permissions")
         page.click("#adminTabs .tab[data-tab='permissions']")
         page.wait_for_selector("#permMatrix")
-        C.check("permissions: 10 permission rows + 1 locked export row", page.locator("#permMatrix tbody tr").count() == 11, str(page.locator("#permMatrix tbody tr").count()))
+        C.check("permissions: 12 permission rows + 1 locked export row", page.locator("#permMatrix tbody tr").count() == 13, str(page.locator("#permMatrix tbody tr").count()))
+        C.check("permissions: new delegable moderation perms timeoutUser + banUser rows present (admin locked ON)", page.locator("#permMatrix tr[data-perm='timeoutUser']").count() == 1 and page.locator("#permMatrix tr[data-perm='banUser']").count() == 1)
         C.check("permissions: admin column checkboxes all checked & disabled (locked ON)", page.evaluate("Array.from(document.querySelectorAll('#permMatrix tr:not([data-locked]) td:nth-child(2) input')).every(i => i.checked && i.disabled)"))
         export_row = page.locator("#permMatrix tr[data-perm='export']")
         C.check("permissions: export row is admin-only & NOT delegable (no toggles for subadmin/user)", export_row.locator("input:not([disabled])").count() == 0 and "관리자 전용" in export_row.inner_text())
@@ -1878,6 +1879,9 @@ def main():
         C.check("subadmin ALL ON (viewLogs): access logs readable", page.locator("#logList .log-card").count() >= 2)
         n_before = len(ops(page))
         page.locator("#logList .log-card [data-logact='blockip']").first.click()
+        page.wait_for_selector("#modalBackdrop #ipBanApply", timeout=4000)
+        page.fill("#ipBanReason", "로그에서 차단 테스트")
+        page.click("#ipBanApply")
         wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path.startsWith('ipRules/global/block/'))")
         C.check("subadmin ALL ON (manageIpRules): block IP from log card allowed + audit ip.update", any(o["value"].get("event") == "ip.update" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
         page.wait_for_timeout(300)
@@ -2824,6 +2828,815 @@ def main():
         C.check("engine pending: 3 denied ops recorded", len(denied(page)) == 3, str(denied(page)))
         clear_denied(page)
         no_denied(page, "(pending user negative matrix cleared)")
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # G. 슬라이드 순서 바꾸기 모드 (userPreferences) · 자동 승인 · 제재 도구
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("reorder-mode-admin")
+
+        def ms_now():
+            return int(time.time() * 1000)
+
+        def slide_sids(pg):
+            return pg.evaluate("Array.from(document.querySelectorAll('#edSlideList .slide-row')).map(r => r.dataset.sid)")
+
+        def fire_html5_drag(pg, f, t):
+            pg.evaluate("""([f, t]) => {
+              const rows = document.querySelectorAll('#edSlideList .slide-row');
+              const from = rows[f], to = rows[t];
+              const mk = (type) => new Event(type, { bubbles: true, cancelable: true });
+              from.dispatchEvent(mk('dragstart')); to.dispatchEvent(mk('dragover')); to.dispatchEvent(mk('drop')); from.dispatchEvent(mk('dragend'));
+              return true;
+            }""", [f, t])
+            pg.wait_for_timeout(120)
+
+        def sdk_write_ts(pg, path, base, offsets=None):
+            """현재 서버 시각(Date.now()) 기준으로 updatedAt/ts 등을 채워 직접 쓰기 시도."""
+            return pg.evaluate("""async (a) => {
+              const now = Date.now();
+              const v = Object.assign({}, a.base);
+              for (const k of Object.keys(a.offsets || {})) v[k] = now + a.offsets[k];
+              try { await firebase.database().ref(a.path).set(v); return 'ALLOW'; } catch (e) { return (e && e.code) || ('ERR:' + e.message); }
+            }""", {"path": path, "base": base, "offsets": offsets or {}})
+
+        def reorder_dom(pg):
+            return pg.evaluate("""() => {
+              const rows = Array.from(document.querySelectorAll('#edSlideList .slide-row'));
+              return {
+                mode: document.querySelector('#edReorderMode').value,
+                modeDisabled: document.querySelector('#edReorderMode').disabled,
+                draggable: rows.filter(r => r.getAttribute('draggable') === 'true').length,
+                handles: document.querySelectorAll('#edSlideList .drag-handle').length,
+                ups: document.querySelectorAll("#edSlideList [data-act='up']").length,
+                downs: document.querySelectorAll("#edSlideList [data-act='down']").length,
+                hint: (document.querySelector('#edReorderModeHint') || {}).textContent || '',
+                hostMode: document.querySelector('#edSlideList').dataset.reorderMode,
+              };
+            }""")
+
+        # G1. ADMIN — 4 modes + reload persistence
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-admin", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-charades'] [data-act='edit']")
+        page.locator("#quizList [data-quiz-id='quiz-charades'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        d0 = reorder_dom(page)
+        C.check("reorder admin: selector visible with default 'both' + handle & ↑↓ both shown",
+                d0["mode"] == "both" and d0["draggable"] == 8 and d0["handles"] == 8 and d0["ups"] == 8 and d0["downs"] == 8 and not d0["modeDisabled"], str(d0))
+        C.check("reorder admin: 4 options offered (both/buttons/drag/off)",
+                page.evaluate("Array.from(document.querySelectorAll('#edReorderMode option')).map(o => o.value)") == ["both", "buttons", "drag", "off"])
+        page.locator("#edReorderModeBar").scroll_into_view_if_needed()
+        page.wait_for_timeout(200)
+        page.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-reorder-mode.png"))
+        page.evaluate("document.querySelector('#quizEditorView').scrollIntoView({block:'start'}); 0")
+        page.wait_for_timeout(100)
+
+        # buttons mode
+        n0 = len(ops(page))
+        page.select_option("#edReorderMode", "buttons")
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'userPreferences/uid-admin')")
+        page.wait_for_timeout(200)
+        db_ops = ops_since(page, n0)
+        pref_w = next(o["value"] for o in db_ops if o["path"] == "userPreferences/uid-admin")
+        C.check("reorder admin: choose 'buttons' saves userPreferences/uid-admin {slideReorderMode:'buttons', updatedAt}",
+                pref_w.get("slideReorderMode") == "buttons" and pref_w.get("updatedAt", 0) > 0, str(pref_w))
+        d1 = reorder_dom(page)
+        C.check("reorder admin: 'buttons' hides ⋮⋮ handle, disables dragging (draggable=false), keeps ↑↓",
+                d1["handles"] == 0 and d1["draggable"] == 0 and d1["ups"] == 8 and d1["hostMode"] == "buttons", str(d1))
+        before = slide_sids(page)
+        fire_html5_drag(page, 4, 1)
+        C.check("reorder admin: 'buttons' — drag attempt is ignored (order unchanged)", slide_sids(page) == before, f"{before} -> {slide_sids(page)}")
+        page.locator("#edSlideList .slide-row").nth(2).locator("[data-act='up']").click()
+        page.wait_for_timeout(150)
+        after_btn = slide_sids(page)
+        C.check("reorder admin: 'buttons' — ↑ button still reorders (2↔1 swapped)", after_btn[:4] == [before[0], before[2], before[1], before[3]], f"{before} -> {after_btn}")
+
+        # drag mode
+        n0 = len(ops(page))
+        page.select_option("#edReorderMode", "drag")
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'userPreferences/uid-admin' && o.value.slideReorderMode === 'drag')")
+        page.wait_for_timeout(200)
+        d2 = reorder_dom(page)
+        C.check("reorder admin: 'drag' shows ⋮⋮ handle, draggable=true, hides ↑↓ buttons",
+                d2["handles"] == 8 and d2["draggable"] == 8 and d2["ups"] == 0 and d2["downs"] == 0 and d2["hostMode"] == "drag", str(d2))
+        before = slide_sids(page)
+        fire_html5_drag(page, 5, 1)
+        after_drag = slide_sids(page)
+        C.check("reorder admin: 'drag' — drag-drop moves a row (last → index 1)", after_drag[1] == before[5] and after_drag != before, f"{before} -> {after_drag}")
+
+        # off mode
+        n0 = len(ops(page))
+        page.select_option("#edReorderMode", "off")
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'userPreferences/uid-admin' && o.value.slideReorderMode === 'off')")
+        page.wait_for_timeout(200)
+        d3 = reorder_dom(page)
+        C.check("reorder admin: 'off' hides handle + ↑↓ and disables drag (order locked)",
+                d3["handles"] == 0 and d3["draggable"] == 0 and d3["ups"] == 0 and d3["hostMode"] == "off", str(d3))
+        before = slide_sids(page)
+        fire_html5_drag(page, 4, 0)
+        C.check("reorder admin: 'off' — drag attempt ignored", slide_sids(page) == before, f"{before} -> {slide_sids(page)}")
+
+        # both mode again
+        n0 = len(ops(page))
+        page.select_option("#edReorderMode", "both")
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'userPreferences/uid-admin' && o.value.slideReorderMode === 'both')")
+        page.wait_for_timeout(200)
+        d4 = reorder_dom(page)
+        C.check("reorder admin: 'both' re-enables handle + ↑↓ + draggable", d4["handles"] == 8 and d4["ups"] == 8 and d4["draggable"] == 8, str(d4))
+
+        # reload persistence (saved in RTDB userPreferences, loaded on login/editor open)
+        page.select_option("#edReorderMode", "drag")
+        page.wait_for_timeout(500)
+        page.reload()
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-charades'] [data-act='edit']")
+        page.locator("#quizList [data-quiz-id='quiz-charades'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        d5 = reorder_dom(page)
+        C.check("reorder admin: reload restores saved mode from RTDB (drag: selector=drag, handles shown, ↑↓ hidden)",
+                d5["mode"] == "drag" and d5["handles"] == 8 and d5["ups"] == 0 and not d5["modeDisabled"], str(d5))
+        C.check("reorder admin: reload read userPreferences/uid-admin (no localStorage fallback)", "userPreferences/uid-admin" in page.evaluate("window.__mockReads || []"))
+        C.check("reorder admin: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_hard_delete(page, "(reorder admin)")
+        no_denied(page, "(reorder admin: 4 modes + reload persistence)")
+        ctx.close()
+
+        # G2. APPROVED USER (own quiz) — all 4 modes + reload
+        C.set_group("reorder-mode-user")
+        ctx, _st = make_context(browser, share_seed_json, base, uid="uid-user", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']")
+        page.locator("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("reorder user: default both (6 slides, handles & ↓↑ present)", reorder_dom(page)["mode"] == "both" and reorder_dom(page)["ups"] == 6 and reorder_dom(page)["handles"] == 6)
+        for mode, exp_handles, exp_ups, exp_drag in [("buttons", 0, 6, 0), ("drag", 6, 0, 6), ("off", 0, 0, 0), ("both", 6, 6, 6)]:
+            n0 = len(ops(page))
+            page.select_option("#edReorderMode", mode)
+            wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'userPreferences/uid-user' && o.value.slideReorderMode === '{mode}')")
+            page.wait_for_timeout(180)
+            dd = reorder_dom(page)
+            C.check(f"reorder user: mode '{mode}' → handles {exp_handles}, ↑↓ {exp_ups}, draggable {exp_drag}",
+                    dd["handles"] == exp_handles and dd["ups"] == exp_ups and dd["draggable"] == exp_drag, str(dd))
+        # buttons still work and drag still works in 'both'
+        before = slide_sids(page)
+        page.locator("#edSlideList .slide-row").nth(2).locator("[data-act='down']").click()
+        page.wait_for_timeout(120)
+        C.check("reorder user: ↓ button reorders in 'both' mode (index 2 → 3)", slide_sids(page)[1] == before[1] and slide_sids(page)[2] == before[3] and slide_sids(page)[3] == before[2], f"{before} -> {slide_sids(page)}")
+        before = slide_sids(page)
+        fire_html5_drag(page, 4, 0)
+        C.check("reorder user: drag reorders in 'both' mode", slide_sids(page)[0] == before[4])
+        page.select_option("#edReorderMode", "buttons")
+        page.wait_for_timeout(500)
+        page.reload()
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']")
+        page.locator("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("reorder user: reload restores 'buttons' mode from userPreferences/uid-user", reorder_dom(page)["mode"] == "buttons" and reorder_dom(page)["handles"] == 0 and reorder_dom(page)["ups"] == 6)
+        C.check("reorder user: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_hard_delete(page, "(reorder user)")
+        no_denied(page, "(reorder user: 4 modes + reload)")
+        ctx.close()
+
+        # G3. SUBADMIN — reorder mode on a new quiz they author + reload persistence
+        C.set_group("reorder-mode-subadmin")
+        ctx, _st = make_context(browser, share_seed_json, base, uid="uid-sub", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#newQuizBtn")
+        page.click("#newQuizBtn")
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("reorder subadmin: new-quiz editor has selector (default both)", reorder_dom(page)["mode"] == "both" and not reorder_dom(page)["modeDisabled"])
+        n0 = len(ops(page))
+        page.select_option("#edReorderMode", "drag")
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'userPreferences/uid-sub' && o.value.slideReorderMode === 'drag')")
+        page.wait_for_timeout(200)
+        C.check("reorder subadmin: mode saved to userPreferences/uid-sub + DOM applies drag", reorder_dom(page)["hostMode"] == "drag" and reorder_dom(page)["ups"] == 0 and reorder_dom(page)["handles"] == 3)
+        page.reload()
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#newQuizBtn")
+        page.click("#newQuizBtn")
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("reorder subadmin: reload restores 'drag' mode", reorder_dom(page)["mode"] == "drag" and reorder_dom(page)["ups"] == 0)
+        C.check("reorder subadmin: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_hard_delete(page, "(reorder subadmin)")
+        no_denied(page, "(reorder subadmin: mode save/reload)")
+        ctx.close()
+
+        # G4. SHARED recipients — edit recipient can use modes; view-only stays locked regardless of preference
+        C.set_group("reorder-mode-shared")
+        rs = with_shares(share_seed,
+                         {("quiz-relay", "uid-edit"): share_rec("uid-edit", view=True, edit=True),
+                          ("quiz-relay", "uid-view"): share_rec("uid-view", view=True)},
+                         {("uid-edit", "quiz-relay"): usq_rec("quiz-relay"), ("uid-view", "quiz-relay"): usq_rec("quiz-relay")})
+        ctx, _st = make_context(browser, json.dumps(rs, ensure_ascii=False), base, uid="uid-edit", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']")
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        n0 = len(ops(page))
+        page.select_option("#edReorderMode", "buttons")
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'userPreferences/uid-edit' && o.value.slideReorderMode === 'buttons')")
+        page.wait_for_timeout(200)
+        dd = reorder_dom(page)
+        C.check("reorder shared edit: selector enabled, choice saved to userPreferences/uid-edit, DOM applies 'buttons'",
+                not dd["modeDisabled"] and dd["mode"] == "buttons" and dd["handles"] == 0 and dd["ups"] == 6, str(dd))
+        page.reload()
+        page.wait_for_selector("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']")
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("reorder shared edit: reload restores 'buttons' from userPreferences/uid-edit", reorder_dom(page)["mode"] == "buttons")
+        C.check("reorder shared edit: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_hard_delete(page, "(reorder shared edit)")
+        no_denied(page, "(reorder shared edit: mode save/reload)")
+        ctx.close()
+
+        # view-only: preference 'both' stored but list stays locked & selector disabled
+        vs2 = json.loads(json.dumps(rs))
+        vs2["db"]["userPreferences"] = {"uid-view": {"slideReorderMode": "both", "updatedAt": T0}}
+        ctx, _st = make_context(browser, json.dumps(vs2, ensure_ascii=False), base, uid="uid-view", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']")
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        dd = reorder_dom(page)
+        C.check("reorder shared view-only: selector disabled + locked (no handles, no ↑↓, draggable=false) even with pref both",
+                dd["modeDisabled"] and dd["handles"] == 0 and dd["ups"] == 0 and dd["draggable"] == 0 and dd["hostMode"] == "readonly", str(dd))
+        before = slide_sids(page)
+        fire_html5_drag(page, 4, 1)
+        C.check("reorder shared view-only: drag ignored", slide_sids(page) == before)
+        C.check("reorder shared view-only: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_hard_delete(page, "(reorder shared view-only)")
+        no_denied(page, "(reorder shared view-only: locked, no writes)")
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # H. 회원가입 자동 승인 (admin-only toggle) + 제재 도구 (timeout/ban/IP/운영기록)
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("auto-approve-signup")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-admin", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.click("#adminTabs .tab[data-tab='users']")
+        page.wait_for_selector("#autoApproveToggle", state="attached")
+        C.check("auto-approve: admin sees toggle card (off by default) + 설명",
+                page.locator("#autoApproveToggle").count() == 1 and not page.is_checked("#autoApproveToggle") and "회원가입 자동 승인" in page.inner_text("#autoApproveCard"))
+        n0 = len(ops(page))
+        page.locator("#autoApproveCard .switch .track").click()
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'settings/autoApproveSignup')")
+        page.wait_for_timeout(500)
+        on_ops = ops_since(page, n0)
+        C.check("auto-approve: toggle ON writes settings/autoApproveSignup=true + audit settings.update + moderationLogs autoApprove.toggle",
+                any(o["path"] == "settings/autoApproveSignup" and o["value"] is True for o in on_ops) and
+                any(o["path"].startswith("auditLogs/") and o["value"].get("event") == "settings.update" for o in on_ops) and
+                any(o["path"].startswith("moderationLogs/") and o["value"].get("event") == "autoApprove.toggle" and "켜짐" in o["value"].get("detail", "") for o in on_ops))
+        C.check("auto-approve: state badge now 켜짐", "켜짐" in page.inner_text("#autoApproveState"))
+        no_denied(page, "(auto-approve toggle ON)")
+        # toggle OFF again in the same admin context
+        n0 = len(ops(page))
+        page.locator("#autoApproveCard .switch .track").click()
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'settings/autoApproveSignup' && o.value === false)")
+        page.wait_for_timeout(500)
+        off_ops = ops_since(page, n0)
+        C.check("auto-approve: toggle OFF writes settings/autoApproveSignup=false + audit + moderationLogs autoApprove.toggle (꺼짐)",
+                any(o["path"] == "settings/autoApproveSignup" and o["value"] is False for o in off_ops) and
+                any(o["path"].startswith("auditLogs/") and o["value"].get("event") == "settings.update" for o in off_ops) and
+                any(o["path"].startswith("moderationLogs/") and o["value"].get("event") == "autoApprove.toggle" and "꺼짐" in o["value"].get("detail", "") for o in off_ops))
+        C.check("auto-approve: state badge back to 꺼짐", "꺼짐" in page.inner_text("#autoApproveState"))
+        C.check("auto-approve toggle session: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_hard_delete(page, "(auto-approve toggle)")
+        no_denied(page, "(auto-approve toggle ON then OFF)")
+        ctx.close()
+
+        # fresh context with settings/autoApproveSignup = true (state right after admin toggles ON): signup is auto-approved immediately
+        aa_seed = json.loads(seed_json)
+        aa_seed["db"].setdefault("settings", {})["autoApproveSignup"] = True
+        ctx, _st = make_context(browser, json.dumps(aa_seed, ensure_ascii=False), base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        page.click("#tabSignup")
+        page.fill("#signupEmail", "auto1@quiz.test")
+        page.fill("#signupPassword", "auto1234")
+        page.fill("#signupPassword2", "auto1234")
+        page.click("#signupBtn")
+        page.wait_for_url("**/admin/", timeout=8000)
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_timeout(500)
+        auto1 = page.evaluate("""() => {
+          const db = window.__mockDump();
+          const ent = Object.entries(db.users || {}).find(([, v]) => v.email === 'auto1@quiz.test');
+          if (!ent) return null;
+          return { uid: ent[0], rec: ent[1], sp: (db.signupPending || {})[ent[0]] || null, sq: (db.signupQueue || {})[ent[0]] || null };
+        }""")
+        C.check("auto-approve ON: fresh signup users/{uid} = approved + autoApproved:true + deleted:false",
+                bool(auto1) and auto1["rec"].get("status") == "approved" and auto1["rec"].get("autoApproved") is True and auto1["rec"].get("deleted") is False, str(auto1 and auto1["rec"]))
+        C.check("auto-approve ON: no pending record created (signupPending/signupQueue skipped cleanly)", bool(auto1) and auto1["sp"] is None and auto1["sq"] is None, str(auto1 and (auto1["sp"], auto1["sq"])))
+        C.check("auto-approve ON: user landed straight in the console (not the 승인 대기 screen)",
+                page.is_visible("#console") and not page.is_visible("#stateDenied") and not page.is_visible("#stateNoPerms"))
+        C.check("auto-approve ON: signup flow 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_hard_delete(page, "(auto-approved signup)")
+        no_denied(page, "(auto-approved signup: settings/autoApproveSignup=true)")
+        ctx.close()
+
+        # fresh context with autoApproveSignup OFF (default seed): signup goes to pending again
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        page.click("#tabSignup")
+        page.fill("#signupEmail", "pend2@quiz.test")
+        page.fill("#signupPassword", "pend1234")
+        page.fill("#signupPassword2", "pend1234")
+        page.click("#signupBtn")
+        page.wait_for_selector("#statusPanel", state="visible")
+        page.wait_for_timeout(400)
+        pend2 = page.evaluate("""() => {
+          const db = window.__mockDump();
+          const ent = Object.entries(db.users || {}).find(([, v]) => v.email === 'pend2@quiz.test');
+          if (!ent) return null;
+          return { uid: ent[0], rec: ent[1], sp: (db.signupPending || {})[ent[0]] || null, sq: (db.signupQueue || {})[ent[0]] || null };
+        }""")
+        C.check("auto-approve OFF: fresh signup is pending again (users + signupPending pending, signupQueue marker, status panel)",
+                bool(pend2) and pend2["rec"].get("status") == "pending" and "autoApproved" not in pend2["rec"] and pend2["sp"] and pend2["sp"].get("status") == "pending" and pend2["sq"] is True and "승인 대기" in page.inner_text("#statusTitle"), str(pend2 and pend2["rec"]))
+        C.check("auto-approve OFF: signup flow 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_hard_delete(page, "(pending signup)")
+        no_denied(page, "(pending signup: settings/autoApproveSignup off)")
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # I. ADMIN 제재 도구: 타임아웃 · 차단 · 해제 · 3-way 상태 전환 · 계정 찾기 · IP · 운영 기록
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("admin-moderation")
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-admin", config="mock", viewport={"width": 1440, "height": 1100})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.click("#adminTabs .tab[data-tab='users']")
+        page.wait_for_selector("#acctLookup")
+        C.check("moderation admin: auto-approve card + active list card + account lookup card + user table visible",
+                page.locator("#autoApproveCard").count() == 1 and page.locator("#modActiveCard").count() == 1 and page.locator("#accountLookupCard").count() == 1 and page.locator("#tab-users table.tbl tbody tr").count() == 6)
+        C.check("moderation admin: active list empty note initially", "없어요" in page.inner_text("#modActiveCard"))
+
+        # account lookup by email
+        page.fill("#acctLookup", "user@quiz.test")
+        page.click("#acctLookupBtn")
+        page.wait_for_selector("#acctLookupResult .acct-card")
+        lk = page.inner_text("#acctLookupResult")
+        C.check("account lookup: email finds user@quiz.test with role/status badges + quick status flip & moderation buttons",
+                "user@quiz.test" in lk and "일반 사용자" in lk and "승인됨" in lk and
+                page.locator("#acctLookupResult [data-uact='reject']").count() == 1 and page.locator("#acctLookupResult [data-uact='pending']").count() == 1 and
+                page.locator("#acctLookupResult [data-modact='timeout']").count() == 1 and page.locator("#acctLookupResult [data-modact='ban']").count() == 1, lk[:200])
+        # lookup by UID
+        page.fill("#acctLookup", "uid-pending")
+        page.click("#acctLookupBtn")
+        page.wait_for_selector("#acctLookupResult .acct-card[data-lookup-uid='uid-pending']")
+        C.check("account lookup: UID lookup finds uid-pending (대기 badge + 승인으로 button)",
+                "pending@quiz.test" in page.inner_text("#acctLookupResult") and "대기" in page.inner_text("#acctLookupResult") and page.locator("#acctLookupResult [data-uact='approve']").count() == 1)
+        page.fill("#acctLookup", "nobody@quiz.test")
+        page.click("#acctLookupBtn")
+        C.check("account lookup: unknown email shows not-found message", "찾지 못했어요" in page.inner_text("#acctLookupResult"))
+
+        # admin-role target: lookup shows lock note and NO moderation buttons
+        page.fill("#acctLookup", "admin@quiz.test")
+        page.click("#acctLookupBtn")
+        page.wait_for_selector("#acctLookupResult .acct-card[data-lookup-uid='uid-admin']")
+        C.check("account lookup: admin target shows 🔒 관리자 계정은 잠글 수 없어요 and no timeout/ban/status-flip buttons",
+                "관리자 계정은 잠글 수 없어요" in page.inner_text("#acctLookupResult") and
+                page.locator("#acctLookupResult [data-modact]").count() == 0 and page.locator("#acctLookupResult [data-uact]").count() == 0)
+        # rules: direct attempts to ban/timeout admin-role target are DENIED
+        tsms = ms_now()
+        res_ban_admin = sdk_write(page, "userModeration/uid-admin", {"banned": True, "banReason": "x", "banBy": "uid-admin", "banAt": tsms, "banUntil": 0, "timeoutUntil": 0, "timeoutReason": "", "timeoutBy": "", "timeoutAt": 0, "updatedAt": tsms, "updatedBy": "uid-admin"})
+        res_to_admin = sdk_write(page, "userModeration/uid-admin", {"banned": False, "banReason": "", "banBy": "", "banAt": 0, "banUntil": 0, "timeoutUntil": tsms + 60000, "timeoutReason": "x", "timeoutBy": "uid-admin", "timeoutAt": tsms, "updatedAt": tsms, "updatedBy": "uid-admin"})
+        C.check("rules: admin-role target ban & timeout DENIED even for admin (write)", res_ban_admin == "PERMISSION_DENIED" and res_to_admin == "PERMISSION_DENIED", f"{res_ban_admin}/{res_to_admin}")
+        C.check("rules: admin-role target record was not written", page.evaluate("window.__mockGet('userModeration/uid-admin')") is None)
+        clear_denied(page)
+
+        # timeout uid-user: preset 10 minutes + reason
+        page.fill("#acctLookup", "user@quiz.test")
+        page.click("#acctLookupBtn")
+        page.wait_for_selector("#acctLookupResult .acct-card[data-lookup-uid='uid-user']")
+        n0 = len(ops(page))
+        page.locator("#acctLookupResult [data-modact='timeout']").click()
+        page.wait_for_selector("#modalBackdrop #toPreset")
+        C.check("timeout dialog: presets include 10분/30분/1시간/1일 + direct input option",
+                page.evaluate("Array.from(document.querySelectorAll('#toPreset option')).map(o => o.value)") == ["10", "30", "60", "1440", "custom"])
+        page.select_option("#toPreset", "10")
+        page.click("#toApply")
+        C.check("timeout dialog: empty reason is rejected client-side (no write)", any(o["path"].startswith("userModeration/") for o in ops_since(page, n0)) is False and "사유" in page.inner_text("#toErr"))
+        page.fill("#toReason", "수업 방해")
+        page.click("#toApply")
+        page.wait_for_selector("#modalBackdrop", state="detached", timeout=4000)
+        page.wait_for_timeout(500)
+        to_ops = ops_since(page, n0)
+        to_rec = next((o["value"] for o in to_ops if o["path"] == "userModeration/uid-user"), None)
+        to_log = next((o["value"] for o in to_ops if o["path"].startswith("moderationLogs/") and o["value"].get("event") == "timeout.set"), None)
+        C.check("timeout: writes userModeration/uid-user (timeoutUntil ≈ now+10m, reason, timeoutBy admin, timeoutAt>0, updatedBy admin)",
+                bool(to_rec) and to_rec.get("timeoutUntil", 0) > ms_now() + 9 * 60000 and to_rec.get("timeoutUntil", 0) <= ms_now() + 11 * 60000 and
+                to_rec.get("timeoutReason") == "수업 방해" and to_rec.get("timeoutBy") == "uid-admin" and to_rec.get("timeoutAt", 0) > 0 and
+                to_rec.get("banned") is False and to_rec.get("updatedBy") == "uid-admin", str(to_rec))
+        C.check("timeout: moderationLogs timeout.set appended (actor admin, target uid-user, detail)", bool(to_log) and to_log.get("actorUid") == "uid-admin" and to_log.get("targetUid") == "uid-user" and to_log.get("actorRole") == "admin" and "수업 방해" in to_log.get("detail", ""), str(to_log))
+        C.check("timeout: active list shows remaining time, reason, issuer + 타임아웃 해제 button",
+                "user@quiz.test" in page.inner_text("#modActiveList") and "남은 시간" in page.inner_text("#modActiveList") and "수업 방해" in page.inner_text("#modActiveList") and "admin@quiz.test" in page.inner_text("#modActiveList") and
+                page.locator("#modActiveList [data-modact='clearTimeout']").count() == 1, page.inner_text("#modActiveCard")[:300])
+        # lookup still re-runs after action (result shows timeout active badge + clear button)
+        C.check("timeout: lookup result re-rendered with 타임아웃 중 badge + 해제 button",
+                "타임아웃 중" in page.inner_text("#acctLookupResult") and page.locator("#acctLookupResult [data-modact='clearTimeout']").count() == 1)
+
+        # ban uid-user: permanent + reason
+        n0 = len(ops(page))
+        page.locator("#acctLookupResult [data-modact='ban']").click()
+        page.wait_for_selector("#modalBackdrop #banPreset")
+        C.check("ban dialog: presets 1일/7일/영구 + custom", page.evaluate("Array.from(document.querySelectorAll('#banPreset option')).map(o => o.value)") == ["1440", "10080", "0", "custom"])
+        page.select_option("#banPreset", "0")
+        page.fill("#banReason", "반복 규칙 위반")
+        page.click("#banApply")
+        page.wait_for_selector("#modalBackdrop", state="detached", timeout=4000)
+        page.wait_for_timeout(500)
+        bn_ops = ops_since(page, n0)
+        bn_rec = next((o["value"] for o in bn_ops if o["path"] == "userModeration/uid-user"), None)
+        bn_log = next((o["value"] for o in bn_ops if o["path"].startswith("moderationLogs/") and o["value"].get("event") == "ban.set"), None)
+        C.check("ban: writes banned=true + banReason + banBy admin + banAt>0 + banUntil 0 (permanent), timeout fields preserved",
+                bool(bn_rec) and bn_rec.get("banned") is True and bn_rec.get("banReason") == "반복 규칙 위반" and bn_rec.get("banBy") == "uid-admin" and bn_rec.get("banAt", 0) > 0 and bn_rec.get("banUntil") == 0 and
+                bn_rec.get("timeoutUntil", 0) > ms_now(), str(bn_rec))
+        C.check("ban: moderationLogs ban.set appended + active list shows ⛔ 차단 + 차단 해제",
+                bool(bn_log) and bn_log.get("targetUid") == "uid-user" and "⛔ 차단" in page.inner_text("#modActiveList") and page.locator("#modActiveList [data-modact='unban']").count() == 1)
+        clear_toasts(page)
+        page.wait_for_timeout(200)
+        page.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-moderation.png"))
+
+        # release timeout only
+        n0 = len(ops(page))
+        page.locator("#modActiveList [data-modact='clearTimeout']").first.click()
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'userModeration/uid-user' && o.value && o.value.timeoutUntil === 0)")
+        page.wait_for_timeout(400)
+        ct_ops = ops_since(page, n0)
+        ct_rec = next((o["value"] for o in ct_ops if o["path"] == "userModeration/uid-user"), None)
+        C.check("timeout release: timeoutUntil=0 + cleared reason/by/at, ban stays active + moderationLogs timeout.clear",
+                bool(ct_rec) and ct_rec.get("timeoutUntil") == 0 and ct_rec.get("timeoutReason") == "" and ct_rec.get("timeoutBy") == "" and ct_rec.get("timeoutAt") == 0 and ct_rec.get("banned") is True and
+                any(o["path"].startswith("moderationLogs/") and o["value"].get("event") == "timeout.clear" for o in ct_ops), str(ct_rec))
+
+        # unban
+        n0 = len(ops(page))
+        page.locator("#modActiveList [data-modact='unban']").first.click()
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'userModeration/uid-user' && o.value && o.value.banned === false)")
+        page.wait_for_timeout(400)
+        ub_ops = ops_since(page, n0)
+        ub_rec = next((o["value"] for o in ub_ops if o["path"] == "userModeration/uid-user"), None)
+        C.check("unban: banned=false + ban fields cleared + moderationLogs ban.clear; active list empty again",
+                bool(ub_rec) and ub_rec.get("banned") is False and ub_rec.get("banReason") == "" and ub_rec.get("banBy") == "" and ub_rec.get("banAt") == 0 and ub_rec.get("banUntil") == 0 and
+                any(o["path"].startswith("moderationLogs/") and o["value"].get("event") == "ban.clear" for o in ub_ops) and "없어요" in page.inner_text("#modActiveCard"), str(ub_rec))
+
+        # 3-way status flip via lookup: approved → rejected → pending → approved
+        page.fill("#acctLookup", "user@quiz.test")
+        page.click("#acctLookupBtn")
+        page.wait_for_selector("#acctLookupResult .acct-card[data-lookup-uid='uid-user']")
+        n0 = len(ops(page))
+        page.locator("#acctLookupResult [data-uact='reject']").click()
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'users/uid-user' && o.value && o.value.status === 'rejected')")
+        page.wait_for_timeout(400)
+        rj = ops_since(page, n0)
+        C.check("3-way flip: 승인됨 → 거절 status + audit user.reject + moderationLogs status.flip",
+                any(o["path"] == "users/uid-user" and o["value"].get("status") == "rejected" for o in rj) and
+                any(o["path"].startswith("auditLogs/") and o["value"].get("event") == "user.reject" for o in rj) and
+                any(o["path"].startswith("moderationLogs/") and o["value"].get("event") == "status.flip" for o in rj))
+        page.locator("#acctLookupResult [data-uact='pending']").click()
+        page.wait_for_timeout(500)
+        page.locator("#acctLookupResult [data-uact='approve']").click()
+        page.wait_for_timeout(500)
+        stat_after = page.evaluate("window.__mockGet('users/uid-user')")
+        flip_logs = [o["value"] for o in ops(page) if o["path"].startswith("moderationLogs/") and o["value"].get("event") == "status.flip"]
+        C.check("3-way flip: 거절 → 대기 → 승인 all work via lookup (final approved; 3 status.flip logs)",
+                stat_after and stat_after.get("status") == "approved" and len(flip_logs) == 3, str(stat_after and stat_after.get("status")) + " flips=" + str(len(flip_logs)) + " " + str([f.get("detail") for f in flip_logs]))
+
+        # IP ban with expiry + reason from IP tab, then soft-delete (unban)
+        page.click("#adminTabs .tab[data-tab='ip']")
+        page.wait_for_selector("[data-ipreason='global:block']")
+        page.fill("[data-ipinput='global:block']", "192.0.2.77")
+        page.fill("[data-ipnote='global:block']", "만료 테스트")
+        page.fill("[data-ipreason='global:block']", "자동화 공격")
+        page.select_option("[data-ipexpiry='global:block']", "1440")
+        n0 = len(ops(page))
+        page.locator("[data-ipact='add'][data-scope='global'][data-list='block']").click()
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'ipRules/global/block/ip_192_0_2_77')")
+        page.wait_for_timeout(400)
+        ip_ops = ops_since(page, n0)
+        ip_added = next(o["value"] for o in ip_ops if o["path"] == "ipRules/global/block/ip_192_0_2_77")
+        C.check("IP ban: block entry has reason + expiresAt ≈ now+24h + note + deleted:false",
+                ip_added.get("reason") == "자동화 공격" and ip_added.get("expiresAt", 0) > ms_now() + 23 * 3600000 and ip_added.get("expiresAt", 0) <= ms_now() + 25 * 3600000 and ip_added.get("deleted") is False, str(ip_added))
+        C.check("IP ban: moderationLogs ipban.set appended (targetIp)", any(o["path"].startswith("moderationLogs/") and o["value"].get("event") == "ipban.set" and o["value"].get("targetIp") == "192.0.2.77" for o in ip_ops))
+        C.check("IP tab: entry shows reason + 만료 badge", "자동화 공격" in page.inner_text("#tab-ip") and "만료" in page.inner_text("#tab-ip"))
+        n0 = len(ops(page))
+        page.locator("[data-ipact='softdelete'][data-scope='global'][data-list='block'][data-ipkey='ip_192_0_2_77']").click()
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'ipRules/global/block/ip_192_0_2_77' && o.value && o.value.deleted === true)")
+        page.wait_for_timeout(400)
+        ipd_ops = ops_since(page, n0)
+        ip_del = next(o["value"] for o in ipd_ops if o["path"] == "ipRules/global/block/ip_192_0_2_77")
+        C.check("IP unban (soft delete): deleted:true + deletedAt/By + reason/expiresAt kept + moderationLogs ipban.clear",
+                ip_del.get("deleted") is True and ip_del.get("deletedBy") == "uid-admin" and ip_del.get("reason") == "자동화 공격" and ip_del.get("expiresAt", 0) > 0 and
+                any(o["path"].startswith("moderationLogs/") and o["value"].get("event") == "ipban.clear" and o["value"].get("targetIp") == "192.0.2.77" for o in ipd_ops), str(ip_del))
+
+        # moderation log viewer
+        page.click("#adminTabs .tab[data-tab='logs']")
+        page.wait_for_selector("#logSubSeg [data-logsub='moderation']")
+        page.click("#logSubSeg [data-logsub='moderation']")
+        page.wait_for_selector("#logList .log-card", timeout=8000)
+        mtxt = page.inner_text("#logList")
+        C.check("운영 기록(moderationLogs): viewer lists timeout.set/clear, ban.set/clear, ipban.set/clear, status.flip, autoApprove events",
+                all(lbl in mtxt for lbl in ["타임아웃 적용", "타임아웃 해제", "계정 차단", "차단 해제", "IP 차단", "IP 차단 해제", "가입 상태 전환"]), mtxt[:300])
+        C.check("운영 기록: append-only — no soft delete buttons in moderation tab",
+                page.locator("#logList [data-logact='softdelete']").count() == 0 and "append-only" in page.inner_text("#logList"))
+        page.locator("#logList .log-card [data-logact='toggle']").first.click()
+        page.wait_for_timeout(150)
+        C.check("운영 기록: detail expansion shows actorUid/targetUid/detail", "actorUid" in page.inner_text("#logList") and "detail" in page.inner_text("#logList"))
+        page.select_option("#lfEvent", "ban.set")
+        page.wait_for_timeout(400)
+        C.check("운영 기록: event filter narrows to ban.set only", page.locator("#logList .log-card").count() >= 1 and all("계정 차단" in t for t in page.locator("#logList .log-card").all_inner_texts()))
+        C.check("moderation admin session: 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_hard_delete(page, "(admin moderation)")
+        no_denied(page, "(admin moderation after clearing 2 intentional admin-target denies)")
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # J. TIMED-OUT / BANNED 사용자: 배너 + 저장/게시 차단(PERMISSION_DENIED) + 해제 후 복구
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("moderation-blocked-user")
+
+        def mod_record(state, **kw):
+            rec = {"banned": False, "banReason": "", "banBy": "", "banAt": 0, "banUntil": 0, "timeoutUntil": 0,
+                   "timeoutReason": "", "timeoutBy": "", "timeoutAt": 0, "updatedAt": T0, "updatedBy": "uid-admin"}
+            rec.update(kw)
+            return rec
+
+        t_seed = json.loads(share_seed_json)
+        t_now = ms_now()
+        t_seed["db"]["userModeration"] = {"uid-user": mod_record("t", timeoutUntil=t_now + 15 * 60000, timeoutReason="수업 방해", timeoutBy="uid-admin", timeoutAt=t_now)}
+        ctx, _st = make_context(browser, json.dumps(t_seed, ensure_ascii=False), base, uid="uid-user", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#modBanner", state="visible")
+        btxt = page.inner_text("#modBanner")
+        C.check("timed-out user: banner explains 타임아웃 + remaining time + reason", "타임아웃" in btxt and "남은 시간" in btxt and "수업 방해" in btxt, btxt[:200])
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']")
+        page.locator("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        clear_denied(page)
+        n0 = len(ops(page))
+        page.click("#editorSaveBtn")
+        page.wait_for_timeout(700)
+        d_save = denied(page)
+        C.check("timed-out user: clicking 저장 hits PERMISSION_DENIED from rules (quiz meta write blocked)", any(d.get("op") == "write" and d.get("path") == "quizzes/quiz-relay" for d in d_save), str(d_save[:3]))
+        C.check("timed-out user: no quiz meta/content write succeeded", not any(o["path"].startswith("quizzes/quiz-relay") or o["path"].startswith("quizContent/quiz-relay") for o in ops_since(page, n0)))
+        clear_denied(page)
+        content_v = page.evaluate("window.__mockGet('quizContent/quiz-relay/public')")
+        content_v["updatedAt"] = ms_now(); content_v["updatedBy"] = "uid-user"
+        r_content = sdk_write_ts(page, "quizContent/quiz-relay/public", content_v, {"updatedAt": 0})
+        r_pub = sdk_write_ts(page, "quizzes/quiz-relay", dict(page.evaluate("window.__mockGet('quizzes/quiz-relay')"), published=True), {"updatedAt": 0})
+        C.check("timed-out user: direct write to quizContent & publish attempt both DENIED", r_content == "PERMISSION_DENIED" and r_pub == "PERMISSION_DENIED", f"{r_content}/{r_pub}")
+        # pref save still allowed while timed out
+        r_pref = sdk_write_ts(page, "userPreferences/uid-user", {"slideReorderMode": "off"}, {"updatedAt": 0})
+        C.check("timed-out user: userPreferences save still ALLOWED under timeout", r_pref == "ALLOW", r_pref)
+        clear_denied(page)
+        # timeout expires → banner hides → save works
+        page.evaluate("window.__mockUpdate('userModeration/uid-user', Object.assign(window.__mockGet('userModeration/uid-user'), {timeoutUntil: Date.now() - 1000}))")
+        page.wait_for_timeout(300)
+        C.check("after timeout expiry: banner hidden automatically", not page.is_visible("#modBanner"))
+        n0 = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'quizzes/quiz-relay')")
+        page.wait_for_timeout(400)
+        C.check("after timeout expiry: save succeeds (quiz meta written, 0 denies)", any(o["path"] == "quizzes/quiz-relay" for o in ops_since(page, n0)) and len(denied(page)) == 0, str(denied(page)[:3]))
+        unexpected = [e for e in errs if "PERMISSION_DENIED" not in e and "저장하지 못했어요" not in e and "저장 실패" not in e]
+        C.check("timed-out user session: 0 unexpected console errors (only the intentional blocked-save log)", len(unexpected) == 0, " | ".join(unexpected[:2]))
+        no_hard_delete(page, "(timed-out user)")
+        no_denied(page, "(timed-out user: after expiry save + cleared intentional denies)")
+        ctx.close()
+
+        # banned user
+        b_seed = json.loads(share_seed_json)
+        b_seed["db"]["userModeration"] = {"uid-user": mod_record("b", banned=True, banReason="반복 규칙 위반", banBy="uid-admin", banAt=t_now, banUntil=0)}
+        ctx, _st = make_context(browser, json.dumps(b_seed, ensure_ascii=False), base, uid="uid-user", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#modBanner", state="visible")
+        btxt = page.inner_text("#modBanner")
+        C.check("banned user: banner explains 차단 + reason + 영구 차단", "차단" in btxt and "반복 규칙 위반" in btxt and "영구" in btxt, btxt[:200])
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']")
+        page.locator("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        clear_denied(page)
+        page.click("#editorSaveBtn")
+        page.wait_for_timeout(700)
+        C.check("banned user: save blocked by rules (PERMISSION_DENIED on quizzes/quiz-relay)", any(d.get("op") == "write" and d.get("path") == "quizzes/quiz-relay" for d in denied(page)), str(denied(page)[:3]))
+        clear_denied(page)
+        r_pub2 = sdk_write_ts(page, "quizzes/quiz-relay", dict(page.evaluate("window.__mockGet('quizzes/quiz-relay')"), published=True), {"updatedAt": 0})
+        C.check("banned user: direct publish write DENIED", r_pub2 == "PERMISSION_DENIED", r_pub2)
+        clear_denied(page)
+        # unban live → banner hides → save works
+        page.evaluate("window.__mockUpdate('userModeration/uid-user', Object.assign(window.__mockGet('userModeration/uid-user'), {banned: false, banReason: '', banBy: '', banAt: 0, banUntil: 0}))")
+        page.wait_for_timeout(300)
+        C.check("after unban: banner hidden automatically", not page.is_visible("#modBanner"))
+        n0 = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'quizzes/quiz-relay')")
+        page.wait_for_timeout(400)
+        C.check("after unban: save succeeds (0 denies)", any(o["path"] == "quizzes/quiz-relay" for o in ops_since(page, n0)) and len(denied(page)) == 0, str(denied(page)[:3]))
+        unexpected = [e for e in errs if "PERMISSION_DENIED" not in e and "저장하지 못했어요" not in e and "저장 실패" not in e]
+        C.check("banned user session: 0 unexpected console errors (only the intentional blocked-save log)", len(unexpected) == 0, " | ".join(unexpected[:2]))
+        no_hard_delete(page, "(banned user)")
+        no_denied(page, "(banned user: after unban save + cleared intentional denies)")
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # K. 역할별 기능 사용 가능 여부 (feature-by-feature, harsh rules 그대로)
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("role-feature-matrix")
+
+        # K1. unauth: login page only; no console; self-escalation writes all denied
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock")
+        page = open_page(ctx, [])
+        page.goto(base)
+        page.wait_for_selector("#loginForm", state="visible")
+        clear_denied(page)
+        r1 = sdk_write(page, "userPreferences/uid-guest", {"slideReorderMode": "drag", "updatedAt": ms_now()})
+        r2 = sdk_write(page, "settings/autoApproveSignup", True)
+        r3 = sdk_write(page, "userModeration/uid-user", mod_record("x", updatedAt=ms_now(), updatedBy="uid-guest"))
+        r4 = sdk_write(page, "moderationLogs/m-x", {"event": "autoApprove.toggle", "actorUid": "uid-guest", "actorEmail": "", "actorRole": "user", "targetUid": "", "targetEmail": "", "targetIp": "", "outcome": "ok", "detail": "", "ts": ms_now()})
+        C.check("feat unauth: pref / autoApprove / moderation / moderationLog writes all DENIED; autoApprove public read allowed",
+                r1 == "PERMISSION_DENIED" and r2 == "PERMISSION_DENIED" and r3 == "PERMISSION_DENIED" and r4 == "PERMISSION_DENIED" and sdk_read(page, "settings/autoApproveSignup") == "ALLOW", f"{r1}/{r2}/{r3}/{r4}")
+        C.check("feat unauth: no console visible on /admin/ redirect target (guest)", sdk_read(page, "users") == "PERMISSION_DENIED")
+        clear_denied(page)
+        no_denied(page, "(feat unauth cleared)")
+        ctx.close()
+
+        # K2. user pending: stateDenied screen; only own pref is writable
+        ctx, _st = make_context(browser, seed_json, base, uid="uid-pending", config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "admin/")
+        page.wait_for_selector("#stateDenied", state="visible")
+        clear_denied(page)
+        C.check("feat user(pending): 승인 대기 screen shown (no console)", page.is_visible("#stateDenied") and "승인 대기" in page.inner_text("#deniedTitle"))
+        r_pref_self = sdk_write_ts(page, "userPreferences/uid-pending", {"slideReorderMode": "buttons"}, {"updatedAt": 0})
+        r_quiz = sdk_write(page, "quizzes/q-p", dict(page.evaluate("window.__mockGet('quizzes/quiz-own')"), ownerUid="uid-pending", title="대기자", createdAt=ms_now(), updatedAt=ms_now()))
+        r_mod = sdk_write(page, "userModeration/uid-pending", mod_record("p", updatedAt=ms_now(), updatedBy="uid-pending"))
+        C.check("feat user(pending): own slideReorderMode save ALLOWED; quiz create & moderation write DENIED",
+                r_pref_self == "ALLOW" and r_quiz == "PERMISSION_DENIED" and r_mod == "PERMISSION_DENIED", f"{r_pref_self}/{r_quiz}/{r_mod}")
+        clear_denied(page)
+        no_denied(page, "(feat user pending cleared)")
+        ctx.close()
+
+        # K3. user approved: own quizzes + reorder modes (already G2) + cannot moderate/toggle
+        ctx, _st = make_context(browser, share_seed_json, base, uid="uid-user", config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        clear_denied(page)
+        r_aa = sdk_write(page, "settings/autoApproveSignup", True)
+        r_mod_other = sdk_write(page, "userModeration/uid-pending", mod_record("u", banned=True, banReason="x", banBy="uid-user", banAt=ms_now(), updatedAt=ms_now(), updatedBy="uid-user"))
+        r_log = sdk_write(page, "moderationLogs/m-u", {"event": "timeout.set", "actorUid": "uid-user", "actorEmail": "user@quiz.test", "actorRole": "user", "targetUid": "uid-pending", "targetEmail": "", "targetIp": "", "outcome": "ok", "detail": "", "ts": ms_now()})
+        r_own_content = sdk_write_ts(page, "quizContent/quiz-relay/public", dict(page.evaluate("window.__mockGet('quizContent/quiz-relay/public')"), updatedBy="uid-user"), {"updatedAt": 0})
+        C.check("feat user(approved): own quiz content save ALLOWED; autoApprove toggle / moderation write / moderationLog DENIED",
+                r_own_content == "ALLOW" and r_aa == "PERMISSION_DENIED" and r_mod_other == "PERMISSION_DENIED" and r_log == "PERMISSION_DENIED", f"{r_own_content}/{r_aa}/{r_mod_other}/{r_log}")
+        C.check("feat user(approved): users tab not visible (approveUsers OFF) / auto-approve toggle absent from DOM",
+                page.locator("#adminTabs .tab[data-tab='users']").is_visible() is False and page.locator("#autoApproveToggle").count() == 0)
+        clear_denied(page)
+        no_denied(page, "(feat user approved cleared)")
+        ctx.close()
+
+        # K4. subadmin perms all OFF → no console access
+        sub_off_seed = json.loads(share_seed_json)
+        sub_off_seed["db"]["permissions"]["subadmin"] = {k: False for k in sub_off_seed["db"]["permissions"]["subadmin"].keys()}
+        sub_off_seed["db"]["permissions"]["user"] = {k: False for k in sub_off_seed["db"]["permissions"]["user"].keys()}
+        ctx, _st = make_context(browser, json.dumps(sub_off_seed, ensure_ascii=False), base, uid="uid-sub", config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "admin/")
+        page.wait_for_selector("#stateNoPerms", state="visible")
+        clear_denied(page)
+        r_aa = sdk_write(page, "settings/autoApproveSignup", True)
+        r_mod = sdk_write(page, "userModeration/uid-pending", mod_record("s", timeoutUntil=ms_now() + 60000, timeoutReason="x", timeoutBy="uid-sub", timeoutAt=ms_now(), updatedAt=ms_now(), updatedBy="uid-sub"))
+        r_users = sdk_read(page, "users")
+        C.check("feat subadmin(perms OFF): stateNoPerms; autoApprove / moderation write / users list all DENIED",
+                r_aa == "PERMISSION_DENIED" and r_mod == "PERMISSION_DENIED" and r_users == "PERMISSION_DENIED", f"{r_aa}/{r_mod}/{r_users}")
+        clear_denied(page)
+        no_denied(page, "(feat subadmin OFF cleared)")
+        ctx.close()
+
+        # K5. subadmin base perms ON (no moderation perms): own quiz authoring + reorder; cannot toggle autoApprove; moderation denied
+        ctx, _st = make_context(browser, share_seed_json, base, uid="uid-sub", config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        C.check("feat subadmin(perms ON, moderation OFF): tabs = quizzes/permissions(hidden)/users/ip(hidden)/logs(hidden)/templates",
+                page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)") == ["quizzes", "users", "templates"])
+        page.click("#adminTabs .tab[data-tab='users']")
+        page.wait_for_selector("#tab-users .queue-card")
+        C.check("feat subadmin(perms ON, moderation OFF): users tab shows pending queue only — no auto-approve toggle, no moderation cards",
+                page.locator("#autoApproveToggle").count() == 0 and page.locator("#modActiveCard").count() == 0 and page.locator("#acctLookup").count() == 0)
+        clear_denied(page)
+        r_aa = sdk_write(page, "settings/autoApproveSignup", True)
+        r_mod = sdk_write(page, "userModeration/uid-pending", mod_record("s", timeoutUntil=ms_now() + 60000, timeoutReason="x", timeoutBy="uid-sub", timeoutAt=ms_now(), updatedAt=ms_now(), updatedBy="uid-sub"))
+        r_log = sdk_write(page, "moderationLogs/m-s", {"event": "timeout.set", "actorUid": "uid-sub", "actorEmail": "sub@quiz.test", "actorRole": "subadmin", "targetUid": "uid-pending", "targetEmail": "", "targetIp": "", "outcome": "ok", "detail": "", "ts": ms_now()})
+        r_approve = sdk_write_ts(page, "users/uid-pending", dict(page.evaluate("window.__mockGet('users/uid-pending')"), status="approved"), {"updatedAt": 0})
+        C.check("feat subadmin(perms ON, moderation OFF): autoApprove toggle / timeout write / moderationLog DENIED; approveUsers approve ALLOWED",
+                r_aa == "PERMISSION_DENIED" and r_mod == "PERMISSION_DENIED" and r_log == "PERMISSION_DENIED" and r_approve == "ALLOW", f"{r_aa}/{r_mod}/{r_log}/{r_approve}")
+        clear_denied(page)
+        no_denied(page, "(feat subadmin ON moderation OFF cleared)")
+        ctx.close()
+
+        # K6. subadmin with moderation perms ON (timeoutUser+banUser+manageIpRules+...): rules allow plain-user moderation but NOT admin targets; UI still has no auto-approve toggle
+        sub_mod_seed = json.loads(share_seed_json)
+        for k in ["timeoutUser", "banUser", "manageIpRules", "viewLogs", "editAnyQuiz", "deleteAnyQuiz", "setQuizPassword"]:
+            sub_mod_seed["db"]["permissions"]["subadmin"][k] = True
+        ctx, _st = make_context(browser, json.dumps(sub_mod_seed, ensure_ascii=False), base, uid="uid-sub", config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.click("#adminTabs .tab[data-tab='users']")
+        page.wait_for_selector("#tab-users .queue-card")
+        clear_denied(page)
+        C.check("feat subadmin(moderation perms ON): still no auto-approve toggle in UI (admin-only)", page.locator("#autoApproveToggle").count() == 0 and page.locator("#modActiveCard").count() == 0)
+        r_to = sdk_write_ts(page, "userModeration/uid-pending", mod_record("s", timeoutReason="사유", timeoutBy="uid-sub", updatedBy="uid-sub"), {"updatedAt": 0, "timeoutAt": 0, "timeoutUntil": 60000})
+        r_admin_target = sdk_write(page, "userModeration/uid-admin", mod_record("s", banned=True, banReason="x", banBy="uid-sub", banAt=ms_now(), updatedAt=ms_now(), updatedBy="uid-sub"))
+        r_sub_target = sdk_write(page, "userModeration/uid-teacher", mod_record("s", banned=True, banReason="x", banBy="uid-sub", banAt=ms_now(), updatedAt=ms_now(), updatedBy="uid-sub"))
+        r_log_to = sdk_write_ts(page, "moderationLogs/m-s2", {"event": "timeout.set", "actorUid": "uid-sub", "actorEmail": "sub@quiz.test", "actorRole": "subadmin", "targetUid": "uid-pending", "targetEmail": "", "targetIp": "", "outcome": "ok", "detail": "60s"}, {"ts": 0})
+        r_aa = sdk_write(page, "settings/autoApproveSignup", True)
+        C.check("feat subadmin(moderation perms ON): timeout plain user ALLOWED + moderationLog ALLOWED; admin/subadmin target DENIED; autoApprove toggle DENIED",
+                r_to == "ALLOW" and r_log_to == "ALLOW" and r_admin_target == "PERMISSION_DENIED" and r_sub_target == "PERMISSION_DENIED" and r_aa == "PERMISSION_DENIED", f"{r_to}/{r_log_to}/{r_admin_target}/{r_sub_target}/{r_aa}")
+        # moderation log tab readable with viewLogs
+        page.click("#adminTabs .tab[data-tab='logs']")
+        page.wait_for_selector("#logSubSeg [data-logsub='moderation']")
+        page.click("#logSubSeg [data-logsub='moderation']")
+        page.wait_for_selector("#logList .log-card", timeout=6000)
+        C.check("feat subadmin(moderation perms ON + viewLogs): 제재 기록 tab readable", page.locator("#logList .log-card").count() >= 1)
+        clear_denied(page)
+        no_denied(page, "(feat subadmin moderation ON cleared)")
+        ctx.close()
+
+        # K7. admin WITHOUT users row: console auto-approves itself, ALL features work
+        nopro_seed = json.loads(share_seed_json)
+        nopro_seed["db"]["users"].pop("uid-admin", None)
+        nopro_seed["db"].get("signupPending", {}).pop("uid-admin", None)
+        ctx, _st = make_context(browser, json.dumps(nopro_seed, ensure_ascii=False), base, uid="uid-admin", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        C.check("feat admin(no users row): console opens + admin profile auto-created approved", page.evaluate("(window.__mockGet('users/uid-admin') || {}).status") == "approved")
+        # reorder mode save
+        page.locator("#quizList [data-quiz-id='quiz-charades'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        n0 = len(ops(page))
+        page.select_option("#edReorderMode", "buttons")
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'userPreferences/uid-admin')")
+        page.wait_for_timeout(200)
+        C.check("feat admin(no users row): reorder mode saved", any(o["path"] == "userPreferences/uid-admin" and o["value"].get("slideReorderMode") == "buttons" for o in ops_since(page, n0)))
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        # users tab: auto-approve toggle + moderation + lookup
+        page.click("#adminTabs .tab[data-tab='users']")
+        page.wait_for_selector("#autoApproveToggle", state="attached")
+        n0 = len(ops(page))
+        page.locator("#autoApproveCard .switch .track").click()
+        wait_ops(page, f"window.__mockOps.slice({n0}).some(o => o.path === 'settings/autoApproveSignup' && o.value === true)")
+        page.wait_for_timeout(400)
+        C.check("feat admin(no users row): autoApprove toggle ON allowed", any(o["path"] == "settings/autoApproveSignup" and o["value"] is True for o in ops_since(page, n0)))
+        page.fill("#acctLookup", "uid-user")
+        page.click("#acctLookupBtn")
+        page.wait_for_selector("#acctLookupResult .acct-card[data-lookup-uid='uid-user']")
+        n0 = len(ops(page))
+        page.locator("#acctLookupResult [data-modact='timeout']").click()
+        page.wait_for_selector("#modalBackdrop #toApply")
+        page.select_option("#toPreset", "custom")
+        page.fill("#toCustomValue", "2")
+        page.select_option("#toCustomUnit", "hour")
+        page.fill("#toReason", "임시 제한")
+        page.click("#toApply")
+        page.wait_for_selector("#modalBackdrop", state="detached", timeout=4000)
+        page.wait_for_timeout(400)
+        to2 = next((o["value"] for o in ops_since(page, n0) if o["path"] == "userModeration/uid-user"), None)
+        C.check("feat admin(no users row): custom timeout (2 hours) applied via dialog", bool(to2) and to2.get("timeoutUntil", 0) > ms_now() + 119 * 60000 and to2.get("timeoutReason") == "임시 제한", str(to2))
+        C.check("feat admin(no users row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
+        no_hard_delete(page, "(feat admin no users row)")
+        no_denied(page, "(feat admin no users row: reorder + autoApprove + timeout)")
         ctx.close()
 
         browser.close()

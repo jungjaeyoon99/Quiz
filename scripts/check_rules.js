@@ -54,10 +54,10 @@ check('roles has no write expression anywhere', typeof R.roles['.write'] === 'bo
 check('roles/$uid .validate restricts to admin|subadmin|user', typeof R.roles.$uid['.validate'] === 'string' &&
   R.roles.$uid['.validate'].includes("'admin'") && R.roles.$uid['.validate'].includes("'subadmin'") && R.roles.$uid['.validate'].includes("'user'"));
 
-const PERM_KEYS = ['viewQuizzes', 'createQuiz', 'editOwnQuiz', 'deleteOwnQuiz', 'editAnyQuiz', 'deleteAnyQuiz', 'setQuizPassword', 'manageIpRules', 'approveUsers', 'viewLogs'];
+const PERM_KEYS = ['viewQuizzes', 'createQuiz', 'editOwnQuiz', 'deleteOwnQuiz', 'editAnyQuiz', 'deleteAnyQuiz', 'setQuizPassword', 'manageIpRules', 'approveUsers', 'timeoutUser', 'banUser', 'viewLogs'];
 check('permissions.admin each key locked true via strict literal validate (newData.val() === true)', PERM_KEYS.every((k) => R.permissions.admin[k] && R.permissions.admin[k]['.validate'] === 'newData.val() === true'));
-check('permissions.subadmin has all 10 keys', PERM_KEYS.every((k) => R.permissions.subadmin[k] && R.permissions.subadmin[k]['.validate'] === 'newData.isBoolean()'));
-check('permissions.user has all 10 keys', PERM_KEYS.every((k) => R.permissions.user[k] && R.permissions.user[k]['.validate'] === 'newData.isBoolean()'));
+check('permissions.subadmin has all 12 keys', PERM_KEYS.every((k) => R.permissions.subadmin[k] && R.permissions.subadmin[k]['.validate'] === 'newData.isBoolean()'));
+check('permissions.user has all 12 keys', PERM_KEYS.every((k) => R.permissions.user[k] && R.permissions.user[k]['.validate'] === 'newData.isBoolean()'));
 check('permissions export is NOT in matrix (admin-only, not delegatable)',
   !('export' in R.permissions.subadmin) && !('export' in R.permissions.user) && !('export' in R.permissions.admin) &&
   R.permissions.subadmin.$other && R.permissions.subadmin.$other['.validate'] === false &&
@@ -89,6 +89,9 @@ const DELETABLE_WRITE_PATHS = [
   ['ipRules', 'quizzes', '$quizId', 'allow', '$ipKey', '.write'],
   ['ipRules', 'quizzes', '$quizId', 'block', '$ipKey', '.write'],
   ['settings', 'security', '.write'],
+  ['userPreferences', '$uid', '.write'],
+  ['userModeration', '$uid', '.write'],
+  ['moderationLogs', '$logId', '.write'],
 ];
 for (const p of DELETABLE_WRITE_PATHS) {
   let node = R;
@@ -172,6 +175,60 @@ check('signupPending/$uid .read: self or ADMIN or permitted subadmin (non-admin/
 check('signupQueue: uid index readable by ADMIN + permitted subadmin; write-once true; admin-role uid blocked', R.signupQueue && typeof R.signupQueue['.read'] === 'string' && R.signupQueue['.read'].includes("child('approveUsers').val() === true") && R.signupQueue.$uid['.write'].includes('data.exists() === false') && R.signupQueue.$uid['.write'].includes("root.child('roles').child($uid).val() !== 'admin'") && R.signupQueue.$uid['.validate'] === "$uid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.isBoolean() && newData.val() === true");
 check('users parent .read is admin-only (subadmin uses signupPending index)', R.users['.read'].includes("val() === 'admin'") && !R.users['.read'].includes('subadmin'));
 
+/* ── userPreferences / autoApproveSignup / userModeration / moderationLogs 구조 ── */
+check('root defines userPreferences + userModeration + moderationLogs', !!R.userPreferences && !!R.userModeration && !!R.moderationLogs);
+check('userPreferences parent: .read ADMIN + .write false + $uid read/write self|ADMIN with newData.exists()',
+  R.userPreferences['.read'].includes("val() === 'admin'") && R.userPreferences['.write'] === false &&
+  R.userPreferences.$uid['.read'].includes('auth.uid === $uid') && R.userPreferences.$uid['.read'].includes("val() === 'admin'") &&
+  R.userPreferences.$uid['.write'].includes('newData.exists()') && R.userPreferences.$uid['.write'].includes('auth.uid === $uid') && R.userPreferences.$uid['.write'].includes("val() === 'admin'"));
+check('userPreferences/$uid .validate: strict enum both|buttons|drag|off + updatedAt === now + $other:false', (function () {
+  const v = R.userPreferences.$uid['.validate'];
+  return ['both', 'buttons', 'drag', 'off'].every((m) => v.includes(`val() === '${m}'`)) &&
+    v.includes("newData.child('updatedAt').val() === now") &&
+    R.userPreferences.$uid.$other && R.userPreferences.$uid.$other['.validate'] === false &&
+    !v.includes('buttons2');
+})());
+check('settings/autoApproveSignup: public read, ADMIN-only write with newData.exists(), boolean validate',
+  R.settings.autoApproveSignup['.read'] === true &&
+  typeof R.settings.autoApproveSignup['.write'] === 'string' && R.settings.autoApproveSignup['.write'].includes('newData.exists()') && R.settings.autoApproveSignup['.write'].includes("val() === 'admin'") && !R.settings.autoApproveSignup['.write'].includes('subadmin') &&
+  R.settings.autoApproveSignup['.validate'] === 'newData.isBoolean()');
+check('users/$uid .validate: autoApproved optional but must be literal true; immutable on update',
+  R.users.$uid['.validate'].includes("!newData.child('autoApproved').exists() || newData.child('autoApproved').val() === true") &&
+  R.users.$uid['.validate'].includes("newData.child('autoApproved').val() === data.child('autoApproved').val()"));
+check('userModeration parent .read ADMIN + .write false; $uid .read self|ADMIN; .write newData.exists() + admin-role guard',
+  R.userModeration['.read'].includes("val() === 'admin'") && R.userModeration['.write'] === false &&
+  R.userModeration.$uid['.read'].includes('auth.uid === $uid') && R.userModeration.$uid['.read'].includes("val() === 'admin'") &&
+  R.userModeration.$uid['.write'].includes('newData.exists()') && R.userModeration.$uid['.write'].includes("root.child('roles').child($uid).val() !== 'admin'"));
+check('userModeration/$uid .validate: admin-role target guard + timeoutUser/banUser split + $other:false', (function () {
+  const v = R.userModeration.$uid['.validate'];
+  return v.includes("root.child('roles').child($uid).val() !== 'admin'") && v.includes("child('timeoutUser')") && v.includes("child('banUser')") &&
+    R.userModeration.$uid.$other && R.userModeration.$uid.$other['.validate'] === false &&
+    v.includes("newData.child('updatedAt').val() === now") && v.includes("newData.child('updatedBy').val() === auth.uid");
+})());
+check('moderationLogs: append-only (data.exists() === false + newData.exists()), admin or viewLogs read, $other:false, no deleted field', (function () {
+  const w = R.moderationLogs.$logId['.write'];
+  const v = R.moderationLogs.$logId['.validate'];
+  return R.moderationLogs.$logId['.write'].includes('data.exists() === false') && w.includes('newData.exists()') &&
+    w.includes("newData.child('ts').val() === now") && w.includes("newData.child('actorUid').val() === auth.uid") &&
+    R.moderationLogs['.read'].includes("val() === 'admin'") && R.moderationLogs['.read'].includes("child('viewLogs')") &&
+    R.moderationLogs.$logId.$other && R.moderationLogs.$logId.$other['.validate'] === false &&
+    ['timeout.set', 'timeout.clear', 'ban.set', 'ban.clear', 'ipban.set', 'ipban.clear', 'autoApprove.toggle', 'status.flip'].every((e) => v.includes(`val() === '${e}'`)) &&
+    !('deleted' in R.moderationLogs.$logId);
+})());
+check('quizzes + quizContent writes require ACTOR_NOT_BLOCKED (userModeration banned/timeout guard)',
+  R.quizzes.$quizId['.write'].includes("root.child('userModeration').child(auth.uid)") &&
+  R.quizzes.$quizId['.write'].includes("child('timeoutUntil').val() <= now") &&
+  R.quizContent.$quizId.$contentKey['.write'].includes("root.child('userModeration').child(auth.uid)") &&
+  R.quizContent.$quizId.$contentKey['.write'].includes("child('banned').val() !== true"));
+check('ipRules entries accept optional reason + expiresAt (schema + lit)', (function () {
+  const v = R.ipRules.global.block.$ipKey['.validate'];
+  return v.includes("newData.child('reason')") && v.includes("newData.child('expiresAt')") && ('reason' in R.ipRules.global.block.$ipKey) && ('expiresAt' in R.ipRules.global.block.$ipKey);
+})());
+check('permissions matrix includes delegable timeoutUser + banUser (admin locked true)',
+  R.permissions.admin.timeoutUser && R.permissions.admin.timeoutUser['.validate'] === 'newData.val() === true' &&
+  R.permissions.admin.banUser && R.permissions.admin.banUser['.validate'] === 'newData.val() === true' &&
+  R.permissions.subadmin.timeoutUser && R.permissions.subadmin.banUser && R.permissions.user.timeoutUser && R.permissions.user.banUser);
+
 /* ── admin 격리 + 자가 잠금 방지 + 외부 경로 차단 ── */
 check('quizzes parent .read is ADMIN only (non-admin cannot list admin-owned quiz rows)', typeof R.quizzes['.read'] === 'string' && R.quizzes['.read'].includes("val() === 'admin'") && !R.quizzes['.read'].includes('editAnyQuiz') && !R.quizzes['.read'].includes('manageIpRules'));
 check('quizzes/$quizId .write non-admin branch excludes admin-owned quizzes', R.quizzes.$quizId['.write'].includes("root.child('roles').child(data.child('ownerUid').val()).val() !== 'admin'"));
@@ -190,8 +247,8 @@ const ADMIN_EXPR = "auth != null && root.child('roles').child(auth.uid).val() ==
 check('quizContent root .read grants ADMIN (can list/read all content incl. password-gated paths)', typeof R.quizContent['.read'] === 'string' && R.quizContent['.read'].includes("val() === 'admin'"));
 check('userQuizzes root .read grants ADMIN', typeof R.userQuizzes['.read'] === 'string' && R.userQuizzes['.read'].includes("val() === 'admin'"));
 check('settings root .read grants ADMIN', typeof R.settings['.read'] === 'string' && R.settings['.read'].includes("val() === 'admin'"));
-check('users/$uid .validate creation branch: ADMIN allowed directly; non-admin still forced status=pending + own email',
-  R.users.$uid['.validate'].includes('(' + ADMIN_EXPR + " || (newData.child('status').val() === 'pending' && newData.child('email').val() === auth.token.email))"));
+check('users/$uid .validate creation branch: ADMIN allowed directly; non-admin pending (no autoApproved) or auto-approve ON + approved + autoApproved',
+  R.users.$uid['.validate'].includes('(' + ADMIN_EXPR + " || (newData.child('status').val() === 'pending' && newData.child('email').val() === auth.token.email && newData.child('autoApproved').val() !== true) || (root.child('settings').child('autoApproveSignup').val() === true && newData.child('status').val() === 'approved' && newData.child('email').val() === auth.token.email && newData.child('autoApproved').val() === true))"));
 check('signupPending/$uid .validate creation branch: ADMIN allowed directly; non-admin still forced status=pending + own email',
   R.signupPending.$uid['.validate'].includes('(' + ADMIN_EXPR + " || (newData.child('status').val() === 'pending' && newData.child('email').val() === auth.token.email))"));
 check('INVARIANT roles stays console-only: roles .write === false && roles/$uid .write === false (even for ADMIN)', R.roles['.write'] === false && R.roles.$uid['.write'] === false);
@@ -831,7 +888,10 @@ function makeRoot(opts) {
         'quiz-admin': { allow: { [IP_KEY]: clone(IP_ENTRY) }, block: {} },
       },
     },
-    settings: { security: { maxFailedPasswordAttempts: 5, failedWindowMinutes: 10, updatedAt: NOW - 10000 } },
+    settings: { autoApproveSignup: false, security: { maxFailedPasswordAttempts: 5, failedWindowMinutes: 10, updatedAt: NOW - 10000 } },
+    userPreferences: {},
+    userModeration: {},
+    moderationLogs: {},
   };
   if (opts.mutate) opts.mutate(root);
   return root;
@@ -877,6 +937,16 @@ const mkSp = (over) => Object.assign(clone(SP_PENDING), { updatedAt: NOW }, over
 const mkLog = (over) => Object.assign(clone(ACCESS_LOG), { ts: NOW, deleted: false }, over || {});
 const mkAudit = (over) => Object.assign(clone(AUDIT_LOG), { ts: NOW, deleted: false }, over || {});
 const mkIp = (over) => Object.assign({ ip: '192.0.2.44', note: '', deleted: false, createdAt: NOW, updatedAt: NOW }, over || {});
+const mkPref = (mode, over) => Object.assign({ slideReorderMode: mode, updatedAt: NOW }, over || {});
+function mkModRec(over) {
+  return Object.assign({ banned: false, banReason: '', banBy: '', banAt: 0, banUntil: 0, timeoutUntil: 0, timeoutReason: '', timeoutBy: '', timeoutAt: 0, updatedAt: NOW, updatedBy: 'uid-admin' }, over || {});
+}
+function mkModRoot() { return mkModRec(); }
+const MOD_BAN = mkModRec({ banned: true, banReason: '욕설', banBy: 'uid-admin', banAt: NOW, banUntil: 0 });
+const MOD_TIMEOUT = mkModRec({ timeoutUntil: NOW + 600000, timeoutReason: '정리 시간', timeoutBy: 'uid-admin', timeoutAt: NOW });
+function mkMLog(over) {
+  return Object.assign({ event: 'timeout.set', actorUid: 'uid-admin', actorEmail: 'admin@quiz.test', actorRole: 'admin', targetUid: 'uid-user', targetEmail: 'user@quiz.test', targetIp: '', outcome: 'ok', detail: '10분 타임아웃', ts: NOW }, over || {});
+}
 const hash2 = (pw, salt) => crypto.createHash('sha256').update('quiz-content:' + salt + ':' + pw).digest('hex');
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -1404,7 +1474,8 @@ function adminEverywhereChecks(root, label) {
     'signupQueue', 'quizzes', 'quizzes/quiz-admin', 'quizzes/quiz-user', 'quizzes/quiz-deleted',
     'quizContent', 'quizContent/quiz-pw', 'quizContent/quiz-pw/' + PW_HASH, 'quizContent/quiz-user/public',
     'userQuizzes', 'userQuizzes/uid-user', 'quizShares', 'userSharedQuizzes',
-    'accessLogs', 'auditLogs', 'ipRules', 'ipRules/global/block', 'settings', 'settings/security',
+    'userPreferences', 'userPreferences/uid-user', 'userModeration', 'userModeration/uid-user', 'moderationLogs',
+    'accessLogs', 'auditLogs', 'ipRules', 'ipRules/global/block', 'settings', 'settings/security', 'settings/autoApproveSignup',
   ];
   const deniedReads = adminReadPaths.filter((p) => canReadPath(root, 'uid-admin', p) !== true);
   check(`${label}: ADMIN reads every defined internal node (${adminReadPaths.length} paths incl. quizContent parent + password hash + signupQueue + settings root)`, deniedReads.length === 0, deniedReads.join(', '));
@@ -1414,6 +1485,7 @@ function adminEverywhereChecks(root, label) {
   r.quizzes['quiz-user-2'] = mkQuiz({ ownerUid: 'uid-user', createdAt: T0, published: false, slideCount: 0 });
   r.accessLogs['log-admin-del'] = Object.assign(clone(ACCESS_LOG), { deleted: true, deletedAt: T0, deletedBy: 'uid-admin' });
   r.auditLogs['aud-admin-del'] = Object.assign(clone(AUDIT_LOG), { deleted: true, deletedAt: T0, deletedBy: 'uid-admin' });
+  r.moderationLogs['ml-admin-existing'] = Object.assign({}, mkMLog({ ts: T0 + 500 }), {});
   r.ipRules.global.allow[IP_KEY] = Object.assign({}, IP_ENTRY, { deleted: true, deletedAt: T0, deletedBy: 'uid-admin', updatedAt: T0 });
   const hasAdminProfile = !!(root.users && root.users['uid-admin']);
   const hasSpAdmin = !!(root.signupPending && root.signupPending['uid-admin']);
@@ -1447,6 +1519,11 @@ function adminEverywhereChecks(root, label) {
     'ipRules restore entry': tryWrite(r, 'uid-admin', 'ipRules/global/allow/' + IP_KEY, Object.assign({}, IP_ENTRY, { deleted: false, updatedAt: NOW })),
     'ipRules global mode': tryWrite(r, 'uid-admin', 'ipRules/global/mode', 'allow'),
     'settings/security write': tryWrite(r, 'uid-admin', 'settings/security', SEC),
+    'settings/autoApproveSignup toggle': tryWrite(r, 'uid-admin', 'settings/autoApproveSignup', true),
+    'userPreferences write any': tryWrite(r, 'uid-admin', 'userPreferences/uid-user', { slideReorderMode: 'buttons', updatedAt: NOW }),
+    'userModeration timeout user': tryWrite(r, 'uid-admin', 'userModeration/uid-user', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: 'uid-admin', updatedBy: 'uid-admin' })),
+    'userModeration ban user': tryWrite(r, 'uid-admin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { banBy: 'uid-admin', updatedBy: 'uid-admin' })),
+    'moderationLogs append': tryWrite(r, 'uid-admin', 'moderationLogs/ml-admin-new', mkMLog({ actorUid: 'uid-admin' })),
   };
   const deniedWrites = Object.keys(writes).filter((k) => writes[k] !== true);
   check(`${label}: ADMIN can write/soft-delete/restore every defined internal node (${Object.keys(writes).length} write paths)`, deniedWrites.length === 0, deniedWrites.join(', '));
@@ -1455,6 +1532,7 @@ function adminEverywhereChecks(root, label) {
     ['users/uid-user', 'users'], ['signupPending/uid-pending', 'signupPending'], ['quizzes/quiz-user', 'quizzes'],
     ['quizContent/quiz-user/public', 'quizContent'], ['quizShares/quiz-user/uid-user2', 'quizShares'], ['userSharedQuizzes/uid-user2/quiz-user', 'userSharedQuizzes'], ['accessLogs/log-existing', 'accessLogs'], ['auditLogs/audit-existing', 'auditLogs'],
     ['ipRules/global/block/' + IP_KEY, 'ipRules'], ['settings/security', 'settings'], ['permissions', 'permissions'],
+    ['settings/autoApproveSignup', 'autoApproveSignup'], ['userPreferences/uid-user', 'userPreferences'], ['userModeration/uid-user', 'userModeration'], ['moderationLogs/ml-admin-existing', 'moderationLogs'],
   ];
   const hardDenied = hardDeletes.filter(([p]) => tryWrite(root, 'uid-admin', p, null) !== false);
   check(`${label}: HARD delete (null) DENIED on every record path (${hardDeletes.length}) — soft delete only`, hardDenied.length === 0, hardDenied.map((x) => x[1]).join(', '));
@@ -1734,6 +1812,228 @@ check('shared edit (password quiz): reads/writes exact hash path, cannot list qu
 check('shared edit (password quiz): can edit meta keeping password fields unchanged; changing salt DENIED', tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-pw', Object.assign(clone(QUIZ_PW), { title: '비번 퀴즈 공유 수정', updatedAt: NOW })) === true && tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-pw', Object.assign(clone(QUIZ_PW), { passwordSalt: 'zzzzzzzzzzzz1111', updatedAt: NOW })) === false);
 check('shared view (password quiz): reads exact hash path only; cannot write content', canReadPath(RS_OFF, 'uid-user2', 'quizContent/quiz-pw/' + PW_HASH) === true && canReadPath(RS_OFF, 'uid-user2', 'quizContent/quiz-pw') === false && tryWrite(RS_OFF, 'uid-user2', 'quizContent/quiz-pw/' + PW_HASH, Object.assign(clone(CONTENT_PW), { updatedAt: NOW, updatedBy: 'uid-user2' })) === false);
 check('shared recipient cannot read /quizzes list or /users', canReadPath(RS_OFF, 'uid-edit', 'quizzes') === false && canReadPath(RS_OFF, 'uid-edit', 'users') === false && canReadPath(RS_OFF, 'uid-edit', 'userQuizzes/uid-user') === false);
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   5.13 userPreferences — 사용자별 슬라이드 순서 모드 (both|buttons|drag|off)
+   ═══════════════════════════════════════════════════════════════════════════ */
+group('userPreferences');
+check('userPreferences: self writes each of 4 modes (both/buttons/drag/off) + updatedAt=now', ['both', 'buttons', 'drag', 'off'].every((m) => tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', mkPref(m)) === true));
+check('userPreferences: self reads own preference; other user / subadmin cannot read it; parent list is ADMIN only', canReadPath(R_U_OFF, 'uid-user', 'userPreferences/uid-user') === true && canReadPath(R_U_OFF, 'uid-user2', 'userPreferences/uid-user') === false && canReadPath(R_SUB_ON, 'uid-subadmin', 'userPreferences/uid-user') === false && canReadPath(R_U_OFF, 'uid-user', 'userPreferences') === false && canReadPath(R_U_OFF, 'uid-admin', 'userPreferences') === true);
+check('userPreferences: admin can read + write any user preference', canReadPath(R_U_OFF, 'uid-admin', 'userPreferences/uid-user') === true && tryWrite(R_U_OFF, 'uid-admin', 'userPreferences/uid-user', mkPref('drag')) === true);
+check('userPreferences: writing another user preference DENIED (user/subadmin)', tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user2', mkPref('off')) === false && tryWrite(R_SUB_ON, 'uid-subadmin', 'userPreferences/uid-user', mkPref('off')) === false);
+check('userPreferences: invalid enum / typo / case rejected', tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', mkPref('Buttons')) === false && tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', mkPref('nope')) === false && tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', mkPref('')) === false && tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', mkPref(1)) === false);
+check('userPreferences: missing updatedAt / updatedAt !== now / non-number rejected', tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', { slideReorderMode: 'both' }) === false && tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', mkPref('both', { updatedAt: T0 })) === false && tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', mkPref('both', { updatedAt: 'now' })) === false);
+check('userPreferences: unknown extra field rejected ($other validate:false); missing mode rejected', tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', mkPref('both', { evil: 1 })) === false && tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', { updatedAt: NOW }) === false);
+check('userPreferences: hard delete (null) DENIED for user & admin', tryWrite(R_U_OFF, 'uid-user', 'userPreferences/uid-user', null) === false && tryWrite(R_U_OFF, 'uid-admin', 'userPreferences/uid-user', null) === false);
+check('userPreferences: unauth denied; pending user may only write self preference, not others', tryWrite(R_U_OFF, null, 'userPreferences/uid-user', mkPref('both')) === false && tryWrite(R_U_OFF, 'uid-pending', 'userPreferences/uid-pending', mkPref('drag')) === true && tryWrite(R_U_OFF, 'uid-pending', 'userPreferences/uid-user', mkPref('drag')) === false);
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   5.14 autoApproveSignup — 회원가입 자동 승인 토글 (관리자 전용)
+   ═══════════════════════════════════════════════════════════════════════════ */
+group('autoApproveSignup');
+const R_AA_ON = makeRoot({ mutate: (r) => { r.settings.autoApproveSignup = true; } });
+const P_BASIC_USER_ON = Object.assign({}, P_OFF, { viewQuizzes: true, createQuiz: true, editOwnQuiz: true, deleteOwnQuiz: true, setQuizPassword: true });
+const R_AA_ON_BASIC = makeRoot({ perms: MATRIX(P_OFF, P_BASIC_USER_ON), mutate: (r) => { r.settings.autoApproveSignup = true; } });
+check('autoApproveSignup: public read (signup page), non-admin cannot read whole settings parent', canReadPath(R_U_OFF, null, 'settings/autoApproveSignup') === true && canReadPath(R_U_OFF, 'uid-user', 'settings') === false && canReadPath(R_U_OFF, 'uid-subadmin', 'settings') === false);
+check('autoApproveSignup: admin toggles ON / OFF (boolean) ALLOWED', tryWrite(R_U_OFF, 'uid-admin', 'settings/autoApproveSignup', true) === true && tryWrite(R_AA_ON, 'uid-admin', 'settings/autoApproveSignup', false) === true);
+check('autoApproveSignup: ADMIN without users row also allowed', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'settings/autoApproveSignup', true) === true);
+check('autoApproveSignup: subadmin (ALL ON) / user (ALL ON) / pending / unauth DENIED', tryWrite(R_ALL_ON, 'uid-subadmin', 'settings/autoApproveSignup', true) === false && tryWrite(R_ALL_ON, 'uid-user', 'settings/autoApproveSignup', true) === false && tryWrite(R_ALL_ON, 'uid-pending', 'settings/autoApproveSignup', true) === false && tryWrite(R_U_OFF, null, 'settings/autoApproveSignup', true) === false);
+check('autoApproveSignup: non-boolean values rejected (string/number/object)', tryWrite(R_U_OFF, 'uid-admin', 'settings/autoApproveSignup', 'true') === false && tryWrite(R_U_OFF, 'uid-admin', 'settings/autoApproveSignup', 1) === false && tryWrite(R_U_OFF, 'uid-admin', 'settings/autoApproveSignup', { on: true }) === false);
+check('autoApproveSignup: hard delete (null) DENIED even for admin', tryWrite(R_AA_ON, 'uid-admin', 'settings/autoApproveSignup', null) === false);
+check('signup OFF: self signup status=approved DENIED (pending stays the only self choice)', tryWrite(R_U_OFF, NEW_UID, 'users/' + NEW_UID, mkUser({ email: NEW_EMAIL, createdAt: NOW, status: 'approved' })) === false && tryWrite(R_U_OFF, NEW_UID, 'users/' + NEW_UID, mkUser({ email: NEW_EMAIL, createdAt: NOW, status: 'approved', autoApproved: true })) === false);
+check('signup ON: self signup creates approved + autoApproved:true ALLOWED', tryWrite(R_AA_ON, NEW_UID, 'users/' + NEW_UID, mkUser({ email: NEW_EMAIL, createdAt: NOW, status: 'approved', autoApproved: true })) === true);
+check('signup ON: approved WITHOUT autoApproved:true DENIED; autoApproved false DENIED', tryWrite(R_AA_ON, NEW_UID, 'users/' + NEW_UID, mkUser({ email: NEW_EMAIL, createdAt: NOW, status: 'approved' })) === false && tryWrite(R_AA_ON, NEW_UID, 'users/' + NEW_UID, mkUser({ email: NEW_EMAIL, createdAt: NOW, status: 'approved', autoApproved: false })) === false);
+check('signup ON: pending + autoApproved:true (mixed) DENIED; rejected DENIED', tryWrite(R_AA_ON, NEW_UID, 'users/' + NEW_UID, mkUser({ email: NEW_EMAIL, createdAt: NOW, status: 'pending', autoApproved: true })) === false && tryWrite(R_AA_ON, NEW_UID, 'users/' + NEW_UID, mkUser({ email: NEW_EMAIL, createdAt: NOW, status: 'rejected', autoApproved: true })) === false);
+check('signup ON: cannot spoof another email / other uid', tryWrite(R_AA_ON, NEW_UID, 'users/' + NEW_UID, mkUser({ email: 'other@quiz.test', createdAt: NOW, status: 'approved', autoApproved: true })) === false && tryWrite(R_AA_ON, NEW_UID, 'users/uid-other-new', mkUser({ email: 'uid-other-new@quiz.test', createdAt: NOW, status: 'approved', autoApproved: true })) === false);
+check('signup ON: autoApproved is immutable on update (admin cannot stamp autoApproved:true on an existing pending user)', tryWrite(R_AA_ON, 'uid-admin', 'users/uid-pending', Object.assign(clone(USER_PENDING), { status: 'approved', autoApproved: true, updatedAt: NOW })) === false);
+check('signup ON: auto-approved row keeps autoApproved through admin status flip; subadmin cannot touch it', (function () {
+  const r = clone(R_AA_ON);
+  r.users['uid-auto'] = Object.assign(clone(USER_U), { email: 'uid-auto@quiz.test', autoApproved: true });
+  r.roles['uid-auto'] = 'user';
+  const keep = tryWrite(r, 'uid-admin', 'users/uid-auto', Object.assign(clone(USER_U), { email: 'uid-auto@quiz.test', autoApproved: true, status: 'pending', updatedAt: NOW })) === true;
+  const drop = tryWrite(r, 'uid-admin', 'users/uid-auto', Object.assign(clone(USER_U), { email: 'uid-auto@quiz.test', status: 'pending', updatedAt: NOW })) === false;
+  return keep && drop;
+})());
+check('signup ON: auto-approved fresh user can immediately create own quiz (perms ON) — no pending block', (function () {
+  const r = clone(R_AA_ON_BASIC);
+  r.users[NEW_UID] = mkUser({ email: NEW_EMAIL, status: 'approved', autoApproved: true, createdAt: NOW });
+  const autoQuiz = mkQuiz({ ownerUid: NEW_UID, createdAt: NOW, published: false, slideCount: 2 });
+  r.quizzes['quiz-auto-new'] = clone(autoQuiz);
+  return tryWrite(r, NEW_UID, 'quizzes/quiz-auto-new-2', mkQuiz({ ownerUid: NEW_UID, createdAt: NOW, published: false, slideCount: 0 })) === true &&
+    tryWrite(r, NEW_UID, 'quizzes/quiz-auto-new', Object.assign(clone(autoQuiz), { title: '자동 승인 퀴즈', updatedAt: NOW })) === true &&
+    tryWrite(r, NEW_UID, 'quizContent/quiz-auto-new/public', Object.assign(clone(CONTENT_PW), { updatedAt: NOW, updatedBy: NEW_UID })) === true &&
+    tryWrite(r, NEW_UID, 'userPreferences/' + NEW_UID, mkPref('buttons')) === true;
+})());
+check('signup ON: auto-approved user still cannot self-escalate role/permissions or write moderation', tryWrite(R_AA_ON, NEW_UID, 'roles/' + NEW_UID, 'admin') === false && tryWrite(R_AA_ON, NEW_UID, 'permissions', MATRIX(P_ALL, P_ALL)) === false && tryWrite(R_AA_ON, NEW_UID, 'userModeration/uid-user', mkModRoot(NOW)) === false);
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   5.15 userModeration — 차단 · 타임아웃 (admin 역할 계정은 절대 불가)
+   ═══════════════════════════════════════════════════════════════════════════ */
+group('userModeration');
+const R_ADMIN_TIMEOUT = makeRoot();
+check('userModeration: admin bans plain user (flag + reason + issuer + at) ALLOWED', tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', MOD_BAN) === true);
+check('userModeration: admin times out plain user (timeoutUntil + reason + issuer) ALLOWED', tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', MOD_TIMEOUT) === true);
+check('userModeration: admin releases timeout (back to zeros) ALLOWED', tryWrite(makeRoot({ mutate: (r) => { r.userModeration['uid-user'] = clone(MOD_TIMEOUT); } }), 'uid-admin', 'userModeration/uid-user', mkModRec()) === true);
+check('userModeration: admin unbans (banned:false + cleared fields) ALLOWED', tryWrite(makeRoot({ mutate: (r) => { r.userModeration['uid-user'] = clone(MOD_BAN); } }), 'uid-admin', 'userModeration/uid-user', mkModRec()) === true);
+check('userModeration: admin can also ban/timeout a subadmin target', tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-subadmin2', Object.assign(clone(MOD_BAN), { updatedBy: 'uid-admin' })) === true);
+check('userModeration: admin-role target ALWAYS denied — admin cannot ban or timeout an admin account (write level)', tryWrite(R_ADMIN_TIMEOUT, 'uid-admin', 'userModeration/uid-admin', MOD_BAN) === false && tryWrite(R_ADMIN2, 'uid-admin', 'userModeration/uid-admin2', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: 'uid-admin' })) === false);
+check('userModeration: admin-role target denied at validate level too (no banned record can satisfy validate)', validateOnly(R_ADMIN_TIMEOUT, 'uid-admin', 'userModeration/uid-admin', MOD_BAN) === false && validateOnly(R_ADMIN_TIMEOUT, 'uid-admin', 'userModeration/uid-admin', mkModRec()) === false);
+check('userModeration: self reads own record; other user/subadmin cannot read it; parent read ADMIN only', canReadPath(makeRoot({ mutate: (r) => { r.userModeration['uid-user'] = clone(MOD_BAN); } }), 'uid-user', 'userModeration/uid-user') === true && canReadPath(makeRoot({ mutate: (r) => { r.userModeration['uid-user'] = clone(MOD_BAN); } }), 'uid-user2', 'userModeration/uid-user') === false && canReadPath(R_ALL_ON, 'uid-subadmin', 'userModeration/uid-user') === false && canReadPath(R_U_OFF, 'uid-user', 'userModeration') === false && canReadPath(R_U_OFF, 'uid-admin', 'userModeration') === true && canReadPath(R_ADMIN_NO_PROFILE, 'uid-admin', 'userModeration/uid-user') === true);
+check('userModeration: user cannot write own record (self-escalation/self-unban DENIED); nobody can hard delete (null)', tryWrite(makeRoot({ mutate: (r) => { r.userModeration['uid-user'] = clone(MOD_BAN); } }), 'uid-user', 'userModeration/uid-user', mkModRec({ updatedBy: 'uid-user' })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', null) === false);
+check('userModeration: subadmin/user without perms (OFF) DENIED writing moderation (even ALL other perms ON)', tryWrite(R_BASIC_USER, 'uid-user', 'userModeration/uid-user2', Object.assign(clone(MOD_BAN), { updatedBy: 'uid-user' })) === false && tryWrite(makeRoot({ perms: MATRIX(Object.assign({}, P_OFF, { approveUsers: true, viewLogs: true }), P_OFF) }), 'uid-subadmin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { banBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === false);
+const R_SUB_MOD_BOTH = makeRoot({ perms: MATRIX(Object.assign({}, P_OFF, { timeoutUser: true, banUser: true }), P_OFF) });
+const R_SUB_MOD_TIMEOUT = makeRoot({ perms: MATRIX(Object.assign({}, P_OFF, { timeoutUser: true }), P_OFF) });
+const R_SUB_MOD_BAN = makeRoot({ perms: MATRIX(Object.assign({}, P_OFF, { banUser: true }), P_OFF) });
+check('userModeration: subadmin with timeoutUser+banUser can timeout AND ban a plain user (issuer=self)', tryWrite(R_SUB_MOD_BOTH, 'uid-subadmin', 'userModeration/uid-user', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === true && tryWrite(R_SUB_MOD_BOTH, 'uid-subadmin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { banBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === true);
+check('userModeration: subadmin with only timeoutUser can timeout but CANNOT ban; only banUser can ban but CANNOT timeout', tryWrite(R_SUB_MOD_TIMEOUT, 'uid-subadmin', 'userModeration/uid-user', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === true && tryWrite(R_SUB_MOD_TIMEOUT, 'uid-subadmin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { banBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === false && tryWrite(R_SUB_MOD_BAN, 'uid-subadmin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { banBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === true && tryWrite(R_SUB_MOD_BAN, 'uid-subadmin', 'userModeration/uid-user', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === false);
+check('userModeration: subadmin (even timeoutUser+banUser) CANNOT touch admin-role or subadmin targets', tryWrite(R_SUB_MOD_BOTH, 'uid-subadmin', 'userModeration/uid-admin', Object.assign(clone(MOD_BAN), { banBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === false && tryWrite(R_SUB_MOD_BOTH, 'uid-subadmin', 'userModeration/uid-subadmin2', Object.assign(clone(MOD_BAN), { banBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === false && tryWrite(R_SUB_MOD_BOTH, 'uid-subadmin', 'userModeration/uid-subadmin', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === false);
+const R_USER_MOD_TIMEOUT = makeRoot({ perms: MATRIX(P_OFF, Object.assign({}, P_OFF, { timeoutUser: true })) });
+check('userModeration: delegated plain user (timeoutUser ON) can timeout another plain user but not admin/subadmin', tryWrite(R_USER_MOD_TIMEOUT, 'uid-user', 'userModeration/uid-user2', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: 'uid-user', updatedBy: 'uid-user' })) === true && tryWrite(R_USER_MOD_TIMEOUT, 'uid-user', 'userModeration/uid-admin', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: 'uid-user', updatedBy: 'uid-user' })) === false && tryWrite(R_USER_MOD_TIMEOUT, 'uid-user', 'userModeration/uid-subadmin', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: 'uid-user', updatedBy: 'uid-user' })) === false);
+check('userModeration: subadmin timeoutUser cannot change ban fields of an existing banned record (ban_same split)', (function () {
+  const r = clone(R_SUB_MOD_TIMEOUT);
+  r.userModeration['uid-user'] = Object.assign(clone(MOD_BAN), { banBy: 'uid-admin', updatedBy: 'uid-admin' });
+  return tryWrite(r, 'uid-subadmin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { timeoutUntil: NOW + 60000, timeoutReason: '추가', timeoutBy: 'uid-subadmin', timeoutAt: NOW, updatedBy: 'uid-subadmin' })) === true &&
+    tryWrite(r, 'uid-subadmin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { banned: false, banReason: '', banBy: '', banAt: 0, banUntil: 0, updatedBy: 'uid-subadmin' })) === false;
+})());
+check('userModeration: pending / rejected / deleted users cannot write moderation even with perms ON', tryWrite(R_ALL_ON, 'uid-pending', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { banBy: 'uid-pending', updatedBy: 'uid-pending' })) === false && tryWrite(R_ALL_ON, 'uid-rejected', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { banBy: 'uid-rejected', updatedBy: 'uid-rejected' })) === false);
+check('userModeration: schema — banned true without reason/issuer/at DENIED; banned false with leftover reason DENIED', tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', mkModRec({ banned: true, banBy: 'uid-admin', banAt: NOW })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', mkModRec({ banned: true, banReason: '사유', banAt: NOW })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', mkModRec({ banned: false, banReason: '남음' })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', mkModRec({ banned: false, banUntil: NOW + 1000 })) === false);
+check('userModeration: schema — timeoutUntil>0 without reason/issuer DENIED; timeoutUntil 0 with leftover reason DENIED; negative numbers DENIED', tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', mkModRec({ timeoutUntil: NOW + 1000, timeoutBy: 'uid-admin', timeoutAt: NOW })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', mkModRec({ timeoutUntil: NOW + 1000, timeoutReason: '사유', timeoutAt: NOW })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', mkModRec({ timeoutReason: '남음' })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', mkModRec({ timeoutUntil: -1 })) === false);
+check('userModeration: schema — updatedAt !== now, updatedBy !== auth.uid, banBy spoof on new ban, unknown field, missing field DENIED', tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { updatedAt: T0 })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { updatedBy: 'uid-user' })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { banBy: 'uid-subadmin' })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { evil: 1 })) === false && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', (() => { const r = clone(MOD_BAN); delete r.banUntil; return r; })()) === false);
+check('userModeration: expiry values accepted (banUntil in future, timeoutUntil in future)', tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', mkModRec({ banned: true, banReason: '기간 차단', banBy: 'uid-admin', banAt: NOW, banUntil: NOW + 3600000 })) === true && tryWrite(R_U_OFF, 'uid-admin', 'userModeration/uid-user', Object.assign(clone(MOD_TIMEOUT), { timeoutUntil: NOW + 86400000 })) === true);
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   5.16 moderationBlock — 차단/타임아웃 사용자는 quizzes · quizContent 쓰기 차단
+   ═══════════════════════════════════════════════════════════════════════════ */
+group('moderationBlock');
+const R_TIMED_OUT = makeRoot({ perms: MATRIX(P_OFF, P_BASIC_USER_ON), mutate: (r) => { r.userModeration['uid-user'] = clone(MOD_TIMEOUT); } });
+const R_BANNED = makeRoot({ perms: MATRIX(P_OFF, P_BASIC_USER_ON), mutate: (r) => { r.userModeration['uid-user'] = clone(MOD_BAN); } });
+const R_TIMEOUT_EXPIRED = makeRoot({ perms: MATRIX(P_OFF, P_BASIC_USER_ON), mutate: (r) => { r.userModeration['uid-user'] = Object.assign(clone(MOD_TIMEOUT), { timeoutUntil: NOW - 1000 }); } });
+const R_BAN_EXPIRED = makeRoot({ perms: MATRIX(P_OFF, P_BASIC_USER_ON), mutate: (r) => { r.userModeration['uid-user'] = Object.assign(clone(MOD_BAN), { banUntil: NOW - 1000 }); } });
+const R_UNBANNED = makeRoot({ perms: MATRIX(P_OFF, P_BASIC_USER_ON), mutate: (r) => { r.userModeration['uid-user'] = Object.assign(clone(MOD_BAN), { banned: false, banReason: '', banBy: '', banAt: 0, banUntil: 0 }); } });
+check('moderationBlock: actively timed-out user BLOCKED from creating/editing own quiz & writing quizContent', tryWrite(R_TIMED_OUT, 'uid-user', 'quizzes/quiz-new-t', mkQuiz({ ownerUid: 'uid-user', createdAt: NOW, published: false, slideCount: 0 })) === false && tryWrite(R_TIMED_OUT, 'uid-user', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === false && tryWrite(R_TIMED_OUT, 'uid-user', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-user' })) === false);
+check('moderationBlock: banned user BLOCKED from creating/editing own quiz & writing quizContent (& soft delete)', tryWrite(R_BANNED, 'uid-user', 'quizzes/quiz-new-b', mkQuiz({ ownerUid: 'uid-user', createdAt: NOW, published: false, slideCount: 0 })) === false && tryWrite(R_BANNED, 'uid-user', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === false && tryWrite(R_BANNED, 'uid-user', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-user' })) === false && tryWrite(R_BANNED, 'uid-user', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { deleted: true, deletedAt: NOW, deletedBy: 'uid-user', updatedAt: NOW })) === false);
+check('moderationBlock: after timeout expiry the same user can save again', tryWrite(R_TIMEOUT_EXPIRED, 'uid-user', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === true && tryWrite(R_TIMEOUT_EXPIRED, 'uid-user', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-user' })) === true);
+check('moderationBlock: after ban expiry (banUntil past) or unban the user can save again', tryWrite(R_BAN_EXPIRED, 'uid-user', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === true && tryWrite(R_UNBANNED, 'uid-user', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === true && tryWrite(R_UNBANNED, 'uid-user', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-user' })) === true);
+check('moderationBlock: timeout does not block userPreferences save (UI preference still allowed)', tryWrite(R_TIMED_OUT, 'uid-user', 'userPreferences/uid-user', mkPref('drag')) === true && tryWrite(R_BANNED, 'uid-user', 'userPreferences/uid-user', mkPref('drag')) === true);
+check('moderationBlock: subadmin timed out / banned is also blocked from quiz writes; after expiry allowed', (function () {
+  const r = makeRoot({ perms: MATRIX(P_ALL, P_OFF), mutate: (rr) => { rr.userModeration['uid-subadmin'] = clone(MOD_TIMEOUT); } });
+  const blocked = tryWrite(r, 'uid-subadmin', 'quizzes/quiz-sub', Object.assign(clone(QUIZ_SUB), { title: '차단 중', updatedAt: NOW })) === false && tryWrite(r, 'uid-subadmin', 'quizContent/quiz-sub/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-subadmin' })) === false;
+  const r2 = clone(r); r2.userModeration['uid-subadmin'].timeoutUntil = NOW - 1;
+  const allowed = tryWrite(r2, 'uid-subadmin', 'quizzes/quiz-sub', Object.assign(clone(QUIZ_SUB), { title: '해제 후', updatedAt: NOW })) === true;
+  return blocked && allowed;
+})());
+check('moderationBlock: admin-role is never blocked even if a stray moderation record exists (defense in depth)', (function () {
+  const r = makeRoot({ mutate: (rr) => { rr.userModeration['uid-admin'] = clone(MOD_BAN); } });
+  return tryWrite(r, 'uid-admin', 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { title: '관리자', updatedAt: NOW })) === true && tryWrite(r, 'uid-admin', 'quizContent/quiz-admin/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-admin' })) === true;
+})());
+check('moderationBlock: shared-edit recipient who is timed out is blocked from shared content write; view-only still read-only', (function () {
+  const r = makeShareRoot(MATRIX(P_OFF, P_OFF));
+  r.userModeration['uid-edit'] = clone(MOD_BAN);
+  return tryWrite(r, 'uid-edit', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-edit' })) === false && tryWrite(r, 'uid-edit', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { title: '차단 중', updatedAt: NOW })) === false;
+})());
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   5.17 moderationLogs — append-only 운영/제재 기록
+   ═══════════════════════════════════════════════════════════════════════════ */
+group('moderationLogs');
+const ML_ID = 'ml-new-1';
+check('moderationLogs: admin appends timeout/ban/ipban/autoApprove/status events ALLOWED', tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/ml-1', mkMLog({ event: 'timeout.set' })) === true && tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/ml-2', mkMLog({ event: 'ban.set' })) === true && tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/ml-3', mkMLog({ event: 'ipban.set', targetUid: '', targetEmail: '', targetIp: '203.0.113.9' })) === true && tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/ml-4', mkMLog({ event: 'autoApprove.toggle', targetUid: '', targetEmail: '', detail: 'ON' })) === true && tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/ml-5', mkMLog({ event: 'status.flip', detail: '승인 → 거부' })) === true);
+check('moderationLogs: admin without users row can append', tryWrite(R_ADMIN_NO_PROFILE, 'uid-admin', 'moderationLogs/ml-6', mkMLog()) === true);
+check('moderationLogs: APPEND-ONLY — update/overwrite existing entry DENIED even for admin (immutable)', (function () {
+  const r = makeRoot({ mutate: (rr) => { rr.moderationLogs['ml-existing'] = mkMLog({ ts: NOW - 1000 }); } });
+  return tryWrite(r, 'uid-admin', 'moderationLogs/ml-existing', mkMLog({ detail: '변조' })) === false && tryWrite(r, 'uid-admin', 'moderationLogs/' + ML_ID, mkMLog()) === true;
+})());
+check('moderationLogs: hard delete (null) DENIED for admin & non-admin', (function () {
+  const r = makeRoot({ perms: MATRIX(P_ALL, P_ALL), mutate: (rr) => { rr.moderationLogs['ml-existing'] = mkMLog({ ts: NOW - 1000 }); } });
+  return tryWrite(r, 'uid-admin', 'moderationLogs/ml-existing', null) === false && tryWrite(r, 'uid-user', 'moderationLogs/ml-existing', null) === false;
+})());
+check('moderationLogs: unknown field / deleted flag rejected ($other validate:false)', tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/' + ML_ID, mkMLog({ deleted: false })) === false && tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/' + ML_ID, mkMLog({ evil: 1 })) === false);
+check('moderationLogs: invalid event / ts !== now / actorUid !== auth.uid / bad outcome / unknown target field sizes rejected', tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'hack.event' })) === false && tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/' + ML_ID, mkMLog({ ts: T0 })) === false && tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/' + ML_ID, mkMLog({ actorUid: 'uid-user' })) === false && tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/' + ML_ID, mkMLog({ outcome: 'maybe' })) === false && tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/' + ML_ID, mkMLog({ detail: 'x'.repeat(501) })) === false && tryWrite(R_U_OFF, 'uid-admin', 'moderationLogs/' + ML_ID, mkMLog({ targetIp: '1'.repeat(65) })) === false);
+check('moderationLogs: non-admin without perms (user/subadmin OFF) DENIED; pending/unauth DENIED', tryWrite(R_BASIC_USER, 'uid-user', 'moderationLogs/' + ML_ID, mkMLog({ event: 'timeout.set', actorUid: 'uid-user', actorEmail: 'user@quiz.test', actorRole: 'user' })) === false && tryWrite(R_U_OFF, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'timeout.set', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin' })) === false && tryWrite(R_U_OFF, null, 'moderationLogs/' + ML_ID, mkMLog()) === false && tryWrite(R_ALL_ON, 'uid-pending', 'moderationLogs/' + ML_ID, mkMLog({ actorUid: 'uid-pending', actorRole: 'user' })) === false);
+check('moderationLogs: subadmin with timeoutUser logs timeout.set for plain user ALLOWED; ban.set / autoApprove.toggle / status.flip DENIED', tryWrite(R_SUB_MOD_TIMEOUT, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'timeout.set', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin' })) === true && tryWrite(R_SUB_MOD_TIMEOUT, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'timeout.clear', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin' })) === true && tryWrite(R_SUB_MOD_TIMEOUT, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'ban.set', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin' })) === false && tryWrite(R_SUB_MOD_TIMEOUT, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'autoApprove.toggle', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin' })) === false && tryWrite(R_SUB_MOD_TIMEOUT, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'status.flip', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin' })) === false);
+check('moderationLogs: subadmin with banUser logs ban.set ALLOWED; manageIpRules logs ipban.set ALLOWED; subadmin ALL ON cannot log autoApprove.toggle', tryWrite(R_SUB_MOD_BAN, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'ban.set', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin' })) === true && tryWrite(R_SUB_ON, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'ipban.set', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin', targetUid: '', targetEmail: '', targetIp: '203.0.113.9' })) === true && tryWrite(R_SUB_ON, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'autoApprove.toggle', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin' })) === false);
+check('moderationLogs: non-admin timeout/ban events targeting admin or subadmin are DENIED', tryWrite(R_SUB_MOD_BOTH, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'timeout.set', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin', targetUid: 'uid-admin', targetEmail: 'admin@quiz.test' })) === false && tryWrite(R_SUB_MOD_BOTH, 'uid-subadmin', 'moderationLogs/' + ML_ID, mkMLog({ event: 'ban.set', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin', targetUid: 'uid-subadmin2', targetEmail: 'sub2@quiz.test' })) === false);
+check('moderationLogs: read — admin & viewLogs allowed; plain user / subadmin without viewLogs / unauth DENIED', canReadPath(makeRoot({ mutate: (rr) => { rr.moderationLogs['ml-existing'] = mkMLog({ ts: NOW - 1000 }); } }), 'uid-admin', 'moderationLogs') === true && canReadPath(makeRoot({ perms: MATRIX(Object.assign({}, P_OFF, { viewLogs: true }), P_OFF), mutate: (rr) => { rr.moderationLogs['ml-existing'] = mkMLog({ ts: NOW - 1000 }); } }), 'uid-subadmin', 'moderationLogs') === true && canReadPath(R_U_OFF, 'uid-user', 'moderationLogs') === false && canReadPath(R_U_OFF, 'uid-subadmin', 'moderationLogs') === false && canReadPath(R_U_OFF, null, 'moderationLogs') === false);
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   5.18 ipRules 확장 — reason · expiresAt (만료) + soft delete 유지
+   ═══════════════════════════════════════════════════════════════════════════ */
+group('ipRulesExt');
+check('ipRulesExt: admin adds block entry with reason + future expiresAt ALLOWED', tryWrite(R_U_OFF, 'uid-admin', 'ipRules/global/block/' + IP_KEY_NEW, Object.assign({}, mkIp(), { reason: '공격 시도', expiresAt: NOW + 3600000 })) === true);
+check('ipRulesExt: expiresAt 0 (permanent) accepted; subadmin with manageIpRules accepted', tryWrite(R_U_OFF, 'uid-admin', 'ipRules/global/block/' + IP_KEY_NEW, Object.assign({}, mkIp(), { reason: '영구', expiresAt: 0 })) === true && tryWrite(R_SUB_ON, 'uid-subadmin', 'ipRules/global/block/' + IP_KEY_NEW, Object.assign({}, mkIp(), { reason: '부관리자', expiresAt: NOW + 60000 })) === true);
+check('ipRulesExt: reason > 200 / non-string / expiresAt negative / non-number rejected', tryWrite(R_U_OFF, 'uid-admin', 'ipRules/global/block/' + IP_KEY_NEW, Object.assign({}, mkIp(), { reason: 'x'.repeat(201) })) === false && tryWrite(R_U_OFF, 'uid-admin', 'ipRules/global/block/' + IP_KEY_NEW, Object.assign({}, mkIp(), { reason: 5 })) === false && tryWrite(R_U_OFF, 'uid-admin', 'ipRules/global/block/' + IP_KEY_NEW, Object.assign({}, mkIp(), { expiresAt: -1 })) === false && tryWrite(R_U_OFF, 'uid-admin', 'ipRules/global/block/' + IP_KEY_NEW, Object.assign({}, mkIp(), { expiresAt: 'tomorrow' })) === false);
+check('ipRulesExt: soft delete keeps reason/expiresAt; unknown field still rejected; hard delete denied', tryWrite(R_U_OFF, 'uid-admin', 'ipRules/global/block/' + IP_KEY, Object.assign({}, IP_ENTRY, { reason: '사유', expiresAt: NOW + 1000, deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })) === true && tryWrite(R_U_OFF, 'uid-admin', 'ipRules/global/block/' + IP_KEY_NEW, Object.assign({}, mkIp(), { evil: 1 })) === false && tryWrite(R_U_OFF, 'uid-admin', 'ipRules/global/block/' + IP_KEY, null) === false);
+check('ipRulesExt: per-quiz block entry with reason/expiresAt accepted + soft delete', (function () {
+  const rec = Object.assign({}, mkIp(), { reason: '퀴즈 차단', expiresAt: NOW + 1000 });
+  if (tryWrite(R_U_OFF, 'uid-admin', 'ipRules/quizzes/quiz-admin/block/' + IP_KEY_NEW, rec) !== true) return false;
+  const r1 = code_setAtPath(R_U_OFF, 'ipRules/quizzes/quiz-admin/block/' + IP_KEY_NEW, rec);
+  return tryWrite(r1, 'uid-admin', 'ipRules/quizzes/quiz-admin/block/' + IP_KEY_NEW, Object.assign({}, rec, { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin' })) === true;
+})());
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   5.19 역할별 기능 사용 가능 여부 (feature-by-feature) — harsh rules 그대로
+   ═══════════════════════════════════════════════════════════════════════════ */
+group('role-features');
+function featureRoot(perms, opts) {
+  opts = opts || {};
+  const r = makeRoot({ perms: perms });
+  if (opts.autoApprove) r.settings.autoApproveSignup = true;
+  if (opts.mod) r.userModeration['uid-user'] = clone(opts.mod);
+  if (opts.noAdminProfile) { delete r.users['uid-admin']; delete r.signupPending['uid-admin']; }
+  return r;
+}
+function featureProbe(root, uid) {
+  const acting = uid || 'nobody';
+  const roleVal = (uid && root.roles && root.roles[uid]) || 'user';
+  const actorEmail = uid === 'uid-admin' ? 'admin@quiz.test' : uid === 'uid-subadmin' ? 'sub@quiz.test' : uid === 'uid-user' ? 'user@quiz.test' : (uid ? uid + '@quiz.test' : '');
+  const newPref = { slideReorderMode: 'drag', updatedAt: NOW };
+  return {
+    // 모든 로그인 사용자 (본인 설정·자기 제재 확인)
+    prefSaveSelf: uid ? tryWrite(root, uid, 'userPreferences/' + uid, newPref) : false,
+    prefReadSelf: uid ? canReadPath(root, uid, 'userPreferences/' + uid) : false,
+    moderationReadSelf: uid ? canReadPath(root, uid, 'userModeration/' + uid) : false,
+    // admin 전용
+    toggleAutoApprove: tryWrite(root, uid, 'settings/autoApproveSignup', true),
+    readModerationList: canReadPath(root, uid, 'userModeration'),
+    readPrefsList: canReadPath(root, uid, 'userPreferences'),
+    writeModLogAutoApprove: tryWrite(root, uid, 'moderationLogs/ml-probe-a', mkMLog({ event: 'autoApprove.toggle', actorUid: acting, actorEmail: actorEmail, actorRole: roleVal === 'admin' ? 'admin' : roleVal === 'subadmin' ? 'subadmin' : 'user', targetUid: '', targetEmail: '' })),
+    writeModLogStatusFlip: tryWrite(root, uid, 'moderationLogs/ml-probe-s', mkMLog({ event: 'status.flip', actorUid: acting, actorEmail: actorEmail, actorRole: roleVal === 'admin' ? 'admin' : roleVal === 'subadmin' ? 'subadmin' : 'user' })),
+    readModerationLog: canReadPath(root, uid, 'moderationLogs') || Object.keys(root.moderationLogs || {}).length === 0 && false,
+    // 제재 (플레인 유저 대상)
+    timeoutPlainUser: tryWrite(root, uid, 'userModeration/uid-user2', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: acting, timeoutReason: '사유', updatedBy: acting })),
+    banPlainUser: tryWrite(root, uid, 'userModeration/uid-user2', Object.assign(clone(MOD_BAN), { banBy: acting, banReason: '사유', updatedBy: acting })),
+    timeoutAdminTarget: tryWrite(root, uid, 'userModeration/uid-admin', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: acting, timeoutReason: '사유', updatedBy: acting })),
+    banAdminTarget: tryWrite(root, uid, 'userModeration/uid-admin', Object.assign(clone(MOD_BAN), { banBy: acting, banReason: '사유', updatedBy: acting })),
+    timeoutSubadminTarget: tryWrite(root, uid, 'userModeration/uid-subadmin2', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: acting, timeoutReason: '사유', updatedBy: acting })),
+    // IP 차단/해제
+    ipBanWithExpiry: tryWrite(root, uid, 'ipRules/global/block/' + IP_KEY_NEW, Object.assign({}, mkIp(), { reason: '사유', expiresAt: NOW + 3600000 })),
+    // 퀴즈
+    quizCreate: tryWrite(root, uid, 'quizzes/quiz-feat-new', mkQuiz({ ownerUid: acting, createdAt: NOW, published: false, slideCount: 0 })),
+    quizEditOwn: uid ? tryWrite(root, uid, 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) : false,
+    quizContentWrite: uid ? tryWrite(root, uid, 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: acting })) : false,
+    quizToggleAutoApproveStruct: canReadPath(root, uid, 'settings/autoApproveSignup'),
+  };
+}
+const FEAT_BASIC = Object.assign({}, P_OFF, { viewQuizzes: true, createQuiz: true, editOwnQuiz: true, deleteOwnQuiz: true });
+const FEAT_R_BASIC = featureRoot(MATRIX(P_OFF, FEAT_BASIC));
+const FEAT_R_SUB_OFF = featureRoot(MATRIX(P_OFF, P_OFF));
+const FEAT_R_SUB_ON = featureRoot(MATRIX(Object.assign({}, FEAT_BASIC, { timeoutUser: true, banUser: true, manageIpRules: true, approveUsers: true, viewLogs: true }), P_OFF));
+const FEAT_R_ADMIN = featureRoot(MATRIX(P_OFF, P_OFF));
+const FEAT_R_ADMIN_NOPROFILE = featureRoot(MATRIX(P_OFF, P_OFF), { noAdminProfile: true });
+function runFeatureMatrix(label, root, uid, exp) {
+  const actual = featureProbe(root, uid);
+  for (const k of Object.keys(exp)) check(`${label}: ${k} → ${exp[k] ? 'ALLOW' : 'DENY'}`, actual[k] === exp[k], 'got ' + actual[k]);
+}
+runFeatureMatrix('feat-unauth', FEAT_R_BASIC, null, { prefSaveSelf: false, prefReadSelf: false, moderationReadSelf: false, toggleAutoApprove: false, readModerationList: false, readPrefsList: false, writeModLogAutoApprove: false, writeModLogStatusFlip: false, timeoutPlainUser: false, banPlainUser: false, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: false, ipBanWithExpiry: false, quizCreate: false, quizEditOwn: false, quizContentWrite: false, quizToggleAutoApproveStruct: true });
+runFeatureMatrix('feat-user-pending', FEAT_R_BASIC, 'uid-pending', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: false, readModerationList: false, readPrefsList: false, writeModLogAutoApprove: false, writeModLogStatusFlip: false, timeoutPlainUser: false, banPlainUser: false, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: false, ipBanWithExpiry: false, quizCreate: false, quizEditOwn: false, quizContentWrite: false, quizToggleAutoApproveStruct: true });
+runFeatureMatrix('feat-user-approved', FEAT_R_BASIC, 'uid-user', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: false, readModerationList: false, readPrefsList: false, writeModLogAutoApprove: false, writeModLogStatusFlip: false, timeoutPlainUser: false, banPlainUser: false, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: false, ipBanWithExpiry: false, quizCreate: true, quizEditOwn: true, quizContentWrite: true, quizToggleAutoApproveStruct: true });
+runFeatureMatrix('feat-user-timedout', featureRoot(MATRIX(P_OFF, FEAT_BASIC), { mod: MOD_TIMEOUT }), 'uid-user', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: false, readModerationList: false, readPrefsList: false, writeModLogAutoApprove: false, writeModLogStatusFlip: false, timeoutPlainUser: false, banPlainUser: false, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: false, ipBanWithExpiry: false, quizCreate: false, quizEditOwn: false, quizContentWrite: false, quizToggleAutoApproveStruct: true });
+runFeatureMatrix('feat-user-banned', featureRoot(MATRIX(P_OFF, FEAT_BASIC), { mod: MOD_BAN }), 'uid-user', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: false, readModerationList: false, readPrefsList: false, writeModLogAutoApprove: false, writeModLogStatusFlip: false, timeoutPlainUser: false, banPlainUser: false, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: false, ipBanWithExpiry: false, quizCreate: false, quizEditOwn: false, quizContentWrite: false, quizToggleAutoApproveStruct: true });
+runFeatureMatrix('feat-user-after-expiry', featureRoot(MATRIX(P_OFF, FEAT_BASIC), { mod: Object.assign(clone(MOD_TIMEOUT), { timeoutUntil: NOW - 1 }) }), 'uid-user', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: false, readModerationList: false, readPrefsList: false, writeModLogAutoApprove: false, writeModLogStatusFlip: false, timeoutPlainUser: false, banPlainUser: false, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: false, ipBanWithExpiry: false, quizCreate: true, quizEditOwn: true, quizContentWrite: true, quizToggleAutoApproveStruct: true });
+runFeatureMatrix('feat-subadmin-OFF', FEAT_R_SUB_OFF, 'uid-subadmin', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: false, readModerationList: false, readPrefsList: false, writeModLogAutoApprove: false, writeModLogStatusFlip: false, timeoutPlainUser: false, banPlainUser: false, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: false, ipBanWithExpiry: false, quizCreate: false, quizEditOwn: false, quizContentWrite: false, quizToggleAutoApproveStruct: true });
+runFeatureMatrix('feat-subadmin-ON', FEAT_R_SUB_ON, 'uid-subadmin', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: false, readModerationList: false, readPrefsList: false, writeModLogAutoApprove: false, writeModLogStatusFlip: false, timeoutPlainUser: true, banPlainUser: true, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: false, ipBanWithExpiry: true, quizCreate: true, quizEditOwn: false, quizContentWrite: false, quizToggleAutoApproveStruct: true });
+runFeatureMatrix('feat-admin-approved', FEAT_R_ADMIN, 'uid-admin', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: true, readModerationList: true, readPrefsList: true, writeModLogAutoApprove: true, writeModLogStatusFlip: true, timeoutPlainUser: true, banPlainUser: true, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: true, ipBanWithExpiry: true, quizCreate: true, quizEditOwn: true, quizContentWrite: true, quizToggleAutoApproveStruct: true });
+runFeatureMatrix('feat-admin-no-profile', FEAT_R_ADMIN_NOPROFILE, 'uid-admin', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: true, readModerationList: true, readPrefsList: true, writeModLogAutoApprove: true, writeModLogStatusFlip: true, timeoutPlainUser: true, banPlainUser: true, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: true, ipBanWithExpiry: true, quizCreate: true, quizEditOwn: true, quizContentWrite: true, quizToggleAutoApproveStruct: true });
 
 /* ═══════════════════════════════════════════════════════════════════════════
    6. 요약

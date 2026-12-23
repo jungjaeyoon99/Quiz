@@ -75,6 +75,12 @@
   }
 
   /* ── IP 접근 제어 ────────────────────────────────────────────────────── */
+  /* ipRules 항목이 지금 유효한지: 삭제되지 않았고(soft delete 아님), expiresAt 이 0(무기한)이거나 미래 */
+  function ipEntryActive(e) {
+    if (!e || e.deleted === true) return false;
+    const exp = Number(e.expiresAt || 0);
+    return exp === 0 || exp > Date.now();
+  }
   async function checkIpBlocked(quiz) {
     const ipKey = ST.ipInfo && ST.ipInfo.ipKey ? ST.ipInfo.ipKey : '';
     try {
@@ -82,18 +88,18 @@
       if (ipKey) {
         if (mode === 'block') {
           const e = (await Q.fb.db.ref('ipRules/global/block/' + ipKey).once('value')).val();
-          if (e && e.deleted !== true) return '전역 차단 목록에 있는 IP예요';
+          if (ipEntryActive(e)) return '전역 차단 목록에 있는 IP예요';
         } else if (mode === 'allow') {
           const e = (await Q.fb.db.ref('ipRules/global/allow/' + ipKey).once('value')).val();
-          if (!e || e.deleted === true) return '전역 허용 목록에 없는 IP예요';
+          if (!ipEntryActive(e)) return '전역 허용 목록에 없는 IP예요';
         }
         const qmode = quiz.ipMode || 'global';
         if (qmode === 'allow') {
           const e = (await Q.fb.db.ref('ipRules/quizzes/' + ST.quizId + '/allow/' + ipKey).once('value')).val();
-          if (!e || e.deleted === true) return '이 퀴즈의 허용 목록에 없는 IP예요';
+          if (!ipEntryActive(e)) return '이 퀴즈의 허용 목록에 없는 IP예요';
         } else if (qmode === 'block') {
           const e = (await Q.fb.db.ref('ipRules/quizzes/' + ST.quizId + '/block/' + ipKey).once('value')).val();
-          if (e && e.deleted !== true) return '이 퀴즈의 차단 목록에 있는 IP예요';
+          if (ipEntryActive(e)) return '이 퀴즈의 차단 목록에 있는 IP예요';
         }
       } else if (mode === 'allow' || quiz.ipMode === 'allow') {
         return 'IP를 확인하지 못해 허용 목록을 검사할 수 없어요';

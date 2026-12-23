@@ -19,18 +19,106 @@
     quizScope: 'mine', quizAll: [], usersMap: {}, rolesMap: {},
     sharesByQuiz: {}, sharedList: [], shareMap: {}, hasShares: false,
     permDirty: false, logSub: 'access', logFilter: { event: '', ip: '', quizId: '', includeDeleted: false },
+    reorderMode: 'both', myModeration: null, usersById: {}, moderationMap: {}, autoApproveSignup: false,
   };
   let E = null; // 편집기 상태
   let profileWatcherAttached = false;
   let permWatchAttached = false;
   let shareIndexWatcherAttached = false;
+  let modWatchAttached = false;
   let profileRef = null, profileHandler = null, permRef = null, permHandler = null;
   let shareIndexRef = null, shareIndexHandler = null;
+  let modSelfRef = null, modSelfHandler = null;
   let logRef = null, logHandler = null;
   let shareModal = null; // 공유 모달 상태 (관리자 전용)
   let slideDragSid = null, slideTouchDrag = null;
+  let lookupQuery = '';
 
   function hasConsoleAccess() { return Q.hasAnyAdminAccess(S.perms) || S.hasShares === true; }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     슬라이드 순서 바꾸기 모드 (userPreferences/{uid}/slideReorderMode)
+     both · buttons · drag · off — 본인 설정은 로그인/콘솔 열기 때 RTDB 에서 불러온다.
+     ═══════════════════════════════════════════════════════════════════════ */
+  function reorderMode() { return Q.normalizeReorderMode(S.reorderMode); }
+  function reorderButtonsOn() { const m = reorderMode(); return m === 'both' || m === 'buttons'; }
+  function reorderDragOn() { const m = reorderMode(); return m === 'both' || m === 'drag'; }
+
+  async function persistReorderMode(mode) {
+    mode = Q.normalizeReorderMode(mode);
+    S.reorderMode = mode;
+    if (!S.user) return;
+    try {
+      await Q.fb.db.ref('userPreferences/' + S.user.uid).set({ slideReorderMode: mode, updatedAt: Q.serverTs() });
+    } catch (e) {
+      toastErr('순서 바꾸기 설정을 저장하지 못했어요', e);
+    }
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     제재(차단 · 타임아웃) 도우미
+     ═══════════════════════════════════════════════════════════════════════ */
+  function blankModeration() {
+    return { banned: false, banReason: '', banBy: '', banAt: 0, banUntil: 0, timeoutUntil: 0, timeoutReason: '', timeoutBy: '', timeoutAt: 0, updatedAt: 0, updatedBy: '' };
+  }
+  function modOf(uid) {
+    const m = (S.moderationMap && S.moderationMap[uid]) || null;
+    return Object.assign(blankModeration(), m || {});
+  }
+  function isBanActive(m, now) {
+    now = now || Date.now();
+    if (!m || m.banned !== true) return false;
+    const until = Number(m.banUntil || 0);
+    return until === 0 || until > now;
+  }
+  function isTimeoutActive(m, now) {
+    now = now || Date.now();
+    return !!(m && Number(m.timeoutUntil || 0) > now);
+  }
+  function issuerLabel(uid) {
+    if (!uid) return '—';
+    const u = S.usersById && S.usersById[uid];
+    return (u && u.email) || uid;
+  }
+  function modBadgesHtml(uid) {
+    const m = modOf(uid); const now = Date.now(); let out = '';
+    if (isBanActive(m, now)) out += ' <span class="badge danger" title="' + Q.esc(m.banReason || '') + '">⛔ 차단됨</span>';
+    else if (m.banned === true) out += ' <span class="badge">차단 만료</span>';
+    if (isTimeoutActive(m, now)) out += ' <span class="badge danger" title="' + Q.esc(m.timeoutReason || '') + '">⏳ 시간제한 ~' + Q.esc(Q.fmtTs(m.timeoutUntil)) + '</span>';
+    return out;
+  }
+
+  /* 내 계정에 차단/타임아웃이 적용 중이면 콘솔 상단 배너로 안내 */
+  function applyModerationBanner() {
+    const node = $('#modBanner');
+    if (!node) return;
+    const m = S.myModeration;
+    const now = Date.now();
+    const banned = isBanActive(m, now);
+    const timed = isTimeoutActive(m, now);
+    if (!m || (!banned && !timed)) { node.hidden = true; node.innerHTML = ''; return; }
+    let html = '';
+    if (banned) {
+      const until = Number(m.banUntil || 0);
+      html += '⛔ <strong>계정이 차단되어 퀴즈 저장·게시가 막혀 있어요.</strong> 사유: ' + Q.esc(m.banReason || '—') +
+        (until > 0 ? ' · 해제 예정 ' + Q.esc(Q.fmtTsFull(until)) : ' · 영구 차단');
+    }
+    if (timed) {
+      if (html) html += '<br />';
+      html += '⏳ <strong>이용이 제한(타임아웃)되어 퀴즈 저장·게시가 막혀 있어요.</strong> 남은 시간: ' +
+        Q.esc(Q.fmtRemaining(Number(m.timeoutUntil || 0) - now)) + ' (~' + Q.esc(Q.fmtTsFull(Number(m.timeoutUntil || 0))) + ') · 사유: ' + Q.esc(m.timeoutReason || '—');
+    }
+    node.innerHTML = html;
+    node.hidden = false;
+  }
+
+  async function commitModeration(uid, email, rec, logEvent, detail) {
+    const ts = Q.serverTs();
+    const out = Object.assign(blankModeration(), rec, { updatedAt: ts, updatedBy: S.user.uid });
+    await Q.fb.db.ref('userModeration/' + uid).set(out);
+    await Q.logModeration(logEvent, { actorRole: S.role, targetUid: uid, targetEmail: email || '', detail: detail || '' });
+    S.moderationMap = Object.assign({}, S.moderationMap || {}, { [uid]: Object.assign({}, out, { updatedAt: Date.now() }) });
+  }
 
   /* ═══════════════════════════════════════════════════════════════════════
      상태 화면 / 초기화
@@ -83,6 +171,11 @@
       S.user = user; S.role = role; S.profile = profile; S.permissionsRaw = permissions;
       S.isAdmin = isAdminRole;
       S.perms = Q.computePerms(role, profile, permissions);
+      // 사용자별 슬라이드 순서 모드(userPreferences/{uid}/slideReorderMode) — 로그인/콘솔 열기 때 불러온다.
+      try {
+        const prefVal = (await Q.fb.db.ref('userPreferences/' + user.uid).once('value')).val();
+        S.reorderMode = Q.normalizeReorderMode(prefVal && prefVal.slideReorderMode);
+      } catch (_) { S.reorderMode = 'both'; }
       // 승인 대기/권한 없음 화면에서도 실시간으로 반영되도록 먼저 감시를 붙인다.
       attachWatchers(user);
 
@@ -169,6 +262,16 @@
       };
       permRef.on('value', permHandler);
     }
+    if (!modWatchAttached) {
+      // 내 제재 상태(차단·타임아웃) 실시간 감시 — 본인 기록 읽기만 허용(규칙)
+      modWatchAttached = true;
+      modSelfRef = Q.fb.db.ref('userModeration/' + user.uid);
+      modSelfHandler = (snap) => {
+        S.myModeration = snap.val() || null;
+        applyModerationBanner();
+      };
+      modSelfRef.on('value', modSelfHandler);
+    }
   }
   function attachShareIndexWatcher(user) {
     if (shareIndexWatcherAttached) return;
@@ -194,9 +297,11 @@
     if (profileRef && profileHandler) { try { profileRef.off('value', profileHandler); } catch (_) {} }
     if (permRef && permHandler) { try { permRef.off('value', permHandler); } catch (_) {} }
     if (shareIndexRef && shareIndexHandler) { try { shareIndexRef.off('value', shareIndexHandler); } catch (_) {} }
+    if (modSelfRef && modSelfHandler) { try { modSelfRef.off('value', modSelfHandler); } catch (_) {} }
     profileRef = null; profileHandler = null; permRef = null; permHandler = null;
     shareIndexRef = null; shareIndexHandler = null;
-    profileWatcherAttached = false; permWatchAttached = false; shareIndexWatcherAttached = false;
+    modSelfRef = null; modSelfHandler = null;
+    profileWatcherAttached = false; permWatchAttached = false; shareIndexWatcherAttached = false; modWatchAttached = false;
   }
 
   function tabAccess() {
@@ -1192,6 +1297,7 @@
     $('#edAddSlideBtn').disabled = ro;
     $('#edReadOnlyBadge').hidden = !ro;
     $('#edOrderHint').hidden = ro;
+    updateReorderModeUi(ro);
     // 내보내기 (관리자 전용)
     $('#edExportAdmin').hidden = !S.isAdmin;
     $('#edExportLocked').hidden = S.isAdmin;
@@ -1231,10 +1337,26 @@
     }
   }
 
+  function updateReorderModeUi(ro) {
+    const sel = $('#edReorderMode');
+    const hint = $('#edReorderModeHint');
+    if (!sel) return;
+    const mode = reorderMode();
+    sel.value = mode;
+    sel.disabled = ro === true;
+    if (hint) hint.textContent = ro ? '읽기 전용(공유 보기)에서는 순서 바꾸기가 잠겨 있어요.' : Q.reorderModeInfo(mode).desc;
+  }
+
   function renderSlideList() {
     const host = $('#edSlideList');
     const ro = !E || E.readOnly === true;
+    const mode = reorderMode();
+    const dragOn = !ro && reorderDragOn();
+    const btnOn = !ro && reorderButtonsOn();
     host.classList.toggle('readonly', ro);
+    host.dataset.reorderMode = ro ? 'readonly' : mode;
+    host.classList.toggle('reorder-no-buttons', !ro && !btnOn);
+    host.classList.toggle('reorder-no-drag', !ro && !dragOn);
     const act = activeSlides();
     const { total } = promptStats();
     $('#edSlideCount').textContent = act.length + '장' + (deletedSlidesCount() ? ' · 휴지통 ' + deletedSlidesCount() + '장 보관' : '');
@@ -1248,14 +1370,15 @@
       else if (s.kind === 'rules') { kindBadge = '<span class="badge">규칙</span>'; title = s.prompt || '게임 규칙'; sub = (s.body || '').split('\n')[0] || ''; }
       else if (s.kind === 'cover') { kindBadge = '<span class="badge ok">표지</span>'; title = '표지 — ' + (E.meta.title || '(제목 없음)'); sub = E.meta.subtitle || ''; }
       else if (s.kind === 'end') { kindBadge = '<span class="badge ok">엔딩</span>'; title = s.prompt ? '엔딩 — ' + s.prompt.replace(/\n/g, ' ') : '엔딩'; sub = E.meta.title || ''; }
-      return '<div class="slide-row' + (i === E.previewIdx ? ' selected' : '') + '" data-sid="' + Q.esc(s.id) + '" draggable="' + (ro ? 'false' : 'true') + '">' +
+      const handleHtml = dragOn ? '<span class="drag-handle" aria-hidden="true" title="드래그해서 순서 바꾸기">⋮⋮</span>' : '';
+      return '<div class="slide-row' + (i === E.previewIdx ? ' selected' : '') + '" data-sid="' + Q.esc(s.id) + '" draggable="' + (dragOn ? 'true' : 'false') + '">' +
         '<span class="idx">' + (i + 1) + '</span>' +
         '<button class="grip" data-act="select" type="button">' +
-        '<span class="drag-handle" aria-hidden="true" title="드래그해서 순서 바꾸기">⋮⋮</span>' + kindBadge +
+        handleHtml + kindBadge +
         '<span class="info"><span class="t">' + Q.esc(title) + '</span>' + (sub ? '<span class="s">' + Q.esc(sub) + '</span>' : '') + '</span></button>' +
         '<span class="ops">' +
-        '<button class="btn btn-ghost" data-act="up" type="button" title="위로" ' + (ro || i === 0 ? 'disabled' : '') + '>↑</button>' +
-        '<button class="btn btn-ghost" data-act="down" type="button" title="아래로" ' + (ro || i === act.length - 1 ? 'disabled' : '') + '>↓</button>' +
+        (btnOn ? '<button class="btn btn-ghost" data-act="up" type="button" title="위로" ' + (i === 0 ? 'disabled' : '') + '>↑</button>' +
+          '<button class="btn btn-ghost" data-act="down" type="button" title="아래로" ' + (i === act.length - 1 ? 'disabled' : '') + '>↓</button>' : '') +
         '<button class="btn btn-ghost" data-act="edit" type="button" title="수정" ' + (ro ? 'disabled' : '') + '>✏️</button>' +
         '<button class="btn btn-ghost" data-act="delete" type="button" title="휴지통으로 (soft delete)" ' + (ro ? 'disabled' : '') + '>🗑</button>' +
         '</span></div>';
@@ -1352,6 +1475,15 @@
     });
     $('#edAddSlideBtn').addEventListener('click', () => addSlide($('#edAddKind').value));
     $('#edSlideList').addEventListener('click', onSlideListClick);
+    $('#edReorderMode').addEventListener('change', async (e) => {
+      const mode = Q.normalizeReorderMode(e.target.value);
+      await persistReorderMode(mode);
+      if (E) {
+        updateReorderModeUi(E.readOnly === true);
+        renderSlideList();
+      }
+      Q.toast('순서 바꾸기 방식: ' + Q.reorderModeInfo(mode).label);
+    });
     bindSlideReorderDrag();
     const shareAdminBtn = $('#editorShareAdminBtn');
     if (shareAdminBtn) shareAdminBtn.addEventListener('click', () => { if (S.isAdmin && E) openShareModal(E.id, E.meta); });
@@ -1389,8 +1521,9 @@
   function bindSlideReorderDrag() {
     const slideHost = $('#edSlideList');
     if (!slideHost) return;
+    const dragAllowed = () => !!(E && E.readOnly !== true && reorderDragOn());
     slideHost.addEventListener('dragstart', (e) => {
-      if (!E || E.readOnly === true) { e.preventDefault(); return; }
+      if (!dragAllowed()) { try { e.preventDefault(); } catch (_) {} return; }
       const row = e.target.closest && e.target.closest('.slide-row');
       if (!row) return;
       slideDragSid = row.dataset.sid;
@@ -1398,7 +1531,7 @@
       try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', slideDragSid); } catch (_) {}
     });
     slideHost.addEventListener('dragover', (e) => {
-      if (!E || E.readOnly === true || !slideDragSid) return;
+      if (!dragAllowed() || !slideDragSid) return;
       const row = e.target.closest && e.target.closest('.slide-row');
       if (!row) return;
       e.preventDefault();
@@ -1407,7 +1540,7 @@
       if (row.dataset.sid !== slideDragSid) row.classList.add('drop-target');
     });
     slideHost.addEventListener('drop', (e) => {
-      if (!E || E.readOnly === true) return;
+      if (!dragAllowed()) return;
       const row = e.target.closest && e.target.closest('.slide-row');
       let fromSid = slideDragSid;
       try { if (!fromSid && e.dataTransfer) fromSid = e.dataTransfer.getData('text/plain'); } catch (_) {}
@@ -1423,7 +1556,7 @@
     slideHost.addEventListener('dragend', () => { slideDragSid = null; clearSlideDragMarks(); });
     // 모바일/터치: ⋮⋮ 핸들에서만 드래그 시작해 목록 스크롤과 충돌하지 않는다.
     slideHost.addEventListener('touchstart', (e) => {
-      if (!E || E.readOnly === true) return;
+      if (!dragAllowed()) return;
       const handle = e.target.closest && e.target.closest('.drag-handle');
       if (!handle || e.touches.length !== 1) return;
       const row = handle.closest('.slide-row');
@@ -1431,7 +1564,7 @@
       slideTouchDrag = { sid: row.dataset.sid, y: e.touches[0].clientY, active: false };
     }, { passive: true });
     slideHost.addEventListener('touchmove', (e) => {
-      if (!slideTouchDrag || !E || E.readOnly === true || e.touches.length !== 1) return;
+      if (!slideTouchDrag || !dragAllowed() || e.touches.length !== 1) return;
       const t = e.touches[0];
       if (!slideTouchDrag.active && Math.abs(t.clientY - slideTouchDrag.y) > 8) {
         slideTouchDrag.active = true;
@@ -1454,7 +1587,7 @@
       const row = el && el.closest ? el.closest('.slide-row') : null;
       const targetSid = row ? row.dataset.sid : null;
       clearSlideDragMarks();
-      if (!E || E.readOnly === true || !targetSid) return;
+      if (!dragAllowed() || !targetSid) return;
       const act = activeSlides();
       const fromIdx = act.findIndex((s) => s.id === td.sid);
       const toIdx = act.findIndex((s) => s.id === targetSid);
@@ -1518,8 +1651,8 @@
     const actType = btn.dataset.act;
     if (actType === 'select') { selectSlide(idx); return; }
     if (E.readOnly === true) return;
-    if (actType === 'up' && idx > 0) { swapOrder(idx, idx - 1); return; }
-    if (actType === 'down' && idx < act.length - 1) { swapOrder(idx, idx + 1); return; }
+    if (actType === 'up' && idx > 0) { if (!reorderButtonsOn()) return; swapOrder(idx, idx - 1); return; }
+    if (actType === 'down' && idx < act.length - 1) { if (!reorderButtonsOn()) return; swapOrder(idx, idx + 1); return; }
     if (actType === 'edit') { editSlide(sid); return; }
     if (actType === 'delete') { softDeleteSlide(sid); return; }
   }
@@ -1960,7 +2093,7 @@
     }).join('');
 
     host.innerHTML =
-      '<div class="panel-head"><div><h1>🛡️ 권한 관리</h1><p class="muted small">역할 계층은 <strong>관리자 &gt; 부관리자 &gt; 일반 사용자</strong> 예요. 부모 역할이 끈 권한은 자식 역할이 절대 가질 수 없어요(자동 연쇄 OFF). 관리자 권한은 끌 수 없고, 내보내기는 관리자 전용이에요.<br />중요 권한(모든 퀴즈 편집·삭제, 퀴즈 비밀번호 설정, IP 접근 제어, 회원가입 승인, 로그 보기)을 바꾸면 저장할 때 <strong>관리자 비밀번호로 한 번 더 확인</strong>해요.</p></div>' +
+      '<div class="panel-head"><div><h1>🛡️ 권한 관리</h1><p class="muted small">역할 계층은 <strong>관리자 &gt; 부관리자 &gt; 일반 사용자</strong> 예요. 부모 역할이 끈 권한은 자식 역할이 절대 가질 수 없어요(자동 연쇄 OFF). 관리자 권한은 끌 수 없고, 내보내기는 관리자 전용이에요.<br />중요 권한(모든 퀴즈 편집·삭제, 퀴즈 비밀번호 설정, IP 접근 제어, 회원가입 승인, 이용 제한·차단, 로그 보기)을 바꾸면 저장할 때 <strong>관리자 비밀번호로 한 번 더 확인</strong>해요.</p></div>' +
       '<div class="row-wrap"><button class="btn btn-sm btn-ghost" id="permReloadBtn" type="button">DB에서 다시 불러오기</button><button class="btn btn-sm btn-primary" id="permSaveBtn" type="button">권한 저장</button></div></div>' +
       '<div class="card pad"><div class="matrix-wrap"><table class="matrix" id="permMatrix"><thead><tr><th>권한</th><th>관리자 (최상위 · 고정 ON)</th><th>부관리자 (subadmin)</th><th>일반 사용자 (user)</th></tr></thead>' +
       '<tbody>' + rows + exportRow + '</tbody></table></div>' +
@@ -2009,7 +2142,7 @@
   }
 
   /* 중요 권한: 바뀌면(ON/OFF) 저장 전에 관리자 비밀번호 재인증을 요구한다. */
-  const CRITICAL_PERMS = ['editAnyQuiz', 'deleteAnyQuiz', 'setQuizPassword', 'manageIpRules', 'approveUsers', 'viewLogs'];
+  const CRITICAL_PERMS = ['editAnyQuiz', 'deleteAnyQuiz', 'setQuizPassword', 'manageIpRules', 'approveUsers', 'timeoutUser', 'banUser', 'viewLogs'];
   let permSaving = false;
 
   function criticalPermChanges(out) {
@@ -2132,11 +2265,212 @@
      ═══════════════════════════════════════════════════════════════════════ */
   let userFilter = 'all';
 
+  /* ── 회원가입 자동 승인 (관리자 전용 토글, settings/autoApproveSignup) ── */
+  function autoApproveCardHtml(on) {
+    return '<div class="card pad mod-card" id="autoApproveCard">' +
+      '<div class="sec-head" style="margin-bottom:4px;">' +
+        '<h2 class="sec-title" style="margin-bottom:0;">⚡ 회원가입 자동 승인 <span class="badge ' + (on ? 'ok' : '') + '" id="autoApproveState">' + (on ? '켜짐 · 가입 즉시 승인' : '꺼짐 · 관리자 승인 후 이용') + '</span></h2>' +
+        '<label class="switch" title="회원가입 자동 승인 켜기·끄기"><input type="checkbox" id="autoApproveToggle" aria-label="회원가입 자동 승인"' + (on ? ' checked' : '') + ' /><span class="track"></span></label>' +
+      '</div>' +
+      '<p class="small muted">켜면 새로 가입한 계정이 <strong>승인 없이 바로</strong> <code>status: approved · autoApproved: true</code> 로 만들어져요. 끄면 지금처럼 승인 대기로 들어와요. 이 스위치는 <strong>관리자 전용</strong>이에요.</p>' +
+    '</div>';
+  }
+
+  /* ── 활성 타임아웃 · 차단 목록 ─────────────────────────────────────────── */
+  function modActiveCardHtml(now) {
+    const entries = Object.entries(S.moderationMap || {}).map(([uid, m]) => Object.assign({ uid }, m || {}));
+    const timeouts = entries.filter((m) => Number(m.timeoutUntil || 0) > now).sort((a, b) => Number(a.timeoutUntil) - Number(b.timeoutUntil));
+    const bans = entries.filter((m) => m.banned === true && (Number(m.banUntil || 0) === 0 || Number(m.banUntil) > now)).sort((a, b) => Number(a.banUntil || 0) - Number(b.banUntil || 0));
+    const row = (m, kind) => {
+      const u = (S.usersById || {})[m.uid] || {};
+      const email = u.email || '';
+      const isT = kind === 'timeout';
+      const until = isT ? Number(m.timeoutUntil || 0) : Number(m.banUntil || 0);
+      const reason = isT ? (m.timeoutReason || '사유 없음') : (m.banReason || '사유 없음');
+      const by = issuerLabel(isT ? m.timeoutBy : m.banBy);
+      const remain = isT ? Q.fmtRemaining(until - now) : (until > 0 ? Q.fmtRemaining(until - now) : '영구');
+      return '<div class="list-item mod-row" data-mod-kind="' + kind + '" data-uid="' + Q.esc(m.uid) + '">' +
+        '<span class="badge ' + (isT ? 'warn' : 'danger') + '">' + (isT ? '⏳ 타임아웃' : '⛔ 차단') + '</span>' +
+        '<strong>' + Q.esc(email || m.uid) + '</strong>' +
+        '<span class="small">남은 시간 · ' + Q.esc(remain) + (until > 0 ? ' (~' + Q.esc(Q.fmtTsFull(until)) + ')' : '') + '</span>' +
+        '<span class="note">사유 · ' + Q.esc(reason) + '</span>' +
+        '<span class="note">발급 · ' + Q.esc(by) + '</span>' +
+        '<span class="grow"></span>' +
+        '<button class="btn btn-xs btn-ghost" data-modact="' + (isT ? 'clearTimeout' : 'unban') + '" data-uid="' + Q.esc(m.uid) + '" data-email="' + Q.esc(email) + '" type="button">' + (isT ? '타임아웃 해제' : '차단 해제') + '</button>' +
+        '</div>';
+    };
+    return '<div class="card pad mod-card" id="modActiveCard">' +
+      '<h2 class="sec-title">⏳ 활성 타임아웃 · 차단 목록 <span class="badge">' + (timeouts.length + bans.length) + '명</span></h2>' +
+      ((timeouts.length + bans.length)
+        ? '<div class="list-box" id="modActiveList">' + timeouts.map((m) => row(m, 'timeout')).join('') + bans.map((m) => row(m, 'ban')).join('') + '</div>'
+        : '<p class="small muted" id="modActiveList">지금 타임아웃이나 차단 중인 계정이 없어요.</p>') +
+      '<p class="small muted" style="margin-top:8px;">관리자 계정은 차단·타임아웃할 수 없어요. 적용 중인 사용자는 퀴즈 저장·게시가 규칙에서 막혀요.</p>' +
+    '</div>';
+  }
+
+  /* ── 계정 찾기 (이메일 · UID) ──────────────────────────────────────────── */
+  function acctCardHtml(uid) {
+    const u = (S.usersById || {})[uid] || {};
+    const role = Q.roleOf((S.rolesMap || {})[uid]);
+    const m = modOf(uid); const now = Date.now();
+    const isAdminTarget = role === 'admin';
+    const isDeleted = u.deleted === true;
+    const stBadge = isDeleted ? '<span class="badge danger">휴지통</span>' : u.status === 'approved' ? '<span class="badge ok">승인됨</span>' : u.status === 'rejected' ? '<span class="badge danger">거부됨</span>' : '<span class="badge warn">대기</span>';
+    const roleBadge = '<span class="badge ' + (role === 'admin' ? 'accent' : role === 'subadmin' ? 'warn' : '') + '">' + Q.esc(Q.ROLE_LABEL[role]) + '</span>';
+    const autoBadge = (u.status === 'approved' && u.autoApproved === true) ? ' <span class="badge ok">자동 승인</span>' : '';
+    const email = u.email || '';
+    let ops = '';
+    if (isAdminTarget) {
+      ops += '<span class="badge locked">🔒 관리자 계정은 잠글 수 없어요</span>';
+    } else {
+      if (!isDeleted) {
+        if (u.status !== 'approved') ops += '<button class="btn btn-xs btn-ok" data-uact="approve" data-uid="' + Q.esc(uid) + '" type="button">승인으로</button>';
+        if (u.status !== 'rejected') ops += '<button class="btn btn-xs btn-danger" data-uact="reject" data-uid="' + Q.esc(uid) + '" type="button">거절로</button>';
+        if (u.status !== 'pending') ops += '<button class="btn btn-xs" data-uact="pending" data-uid="' + Q.esc(uid) + '" type="button">대기로</button>';
+      } else {
+        ops += '<button class="btn btn-xs btn-ok" data-uact="restore" data-uid="' + Q.esc(uid) + '" type="button">복구</button>';
+      }
+      if (isBanActive(m, now)) ops += '<button class="btn btn-xs btn-ghost" data-modact="unban" data-uid="' + Q.esc(uid) + '" data-email="' + Q.esc(email) + '" type="button">차단 해제</button>';
+      else ops += '<button class="btn btn-xs btn-danger" data-modact="ban" data-uid="' + Q.esc(uid) + '" data-email="' + Q.esc(email) + '" type="button">⛔ 계정 차단</button>';
+      if (isTimeoutActive(m, now)) ops += '<button class="btn btn-xs btn-ghost" data-modact="clearTimeout" data-uid="' + Q.esc(uid) + '" data-email="' + Q.esc(email) + '" type="button">타임아웃 해제</button>';
+      ops += '<button class="btn btn-xs" data-modact="timeout" data-uid="' + Q.esc(uid) + '" data-email="' + Q.esc(email) + '" type="button">⏳ 타임아웃</button>';
+    }
+    let modLine = '';
+    if (isBanActive(m, now)) modLine += '<div class="small" style="color:var(--danger);font-weight:700;">⛔ 차단 중 · 사유: ' + Q.esc(m.banReason || '—') + ' · 발급: ' + Q.esc(issuerLabel(m.banBy)) + (Number(m.banUntil || 0) > 0 ? ' · ~' + Q.esc(Q.fmtTsFull(Number(m.banUntil))) : ' · 영구') + '</div>';
+    if (isTimeoutActive(m, now)) modLine += '<div class="small" style="color:var(--warn);font-weight:700;">⏳ 타임아웃 중 · 남은 ' + Q.esc(Q.fmtRemaining(Number(m.timeoutUntil) - now)) + ' (~' + Q.esc(Q.fmtTsFull(Number(m.timeoutUntil))) + ') · 사유: ' + Q.esc(m.timeoutReason || '—') + ' · 발급: ' + Q.esc(issuerLabel(m.timeoutBy)) + '</div>';
+    return '<div class="acct-card card pad" data-lookup-uid="' + Q.esc(uid) + '">' +
+      '<div class="row-wrap"><strong>' + Q.esc(email || '(이메일 없음)') + '</strong>' + stBadge + roleBadge + autoBadge +
+        '<span class="small muted">' + Q.esc(u.name || '—') + ' · UID <code>' + Q.esc(uid) + '</code></span></div>' +
+      modLine +
+      '<div class="row-wrap" style="margin-top:8px;">' + ops + '</div>' +
+      '</div>';
+  }
+
+  function findUserUid(raw) {
+    const q = String(raw || '').trim();
+    if (!q) return '';
+    if ((S.usersById || {})[q]) return q;
+    const lower = q.toLowerCase();
+    const hit = Object.entries(S.usersById || {}).find(([, u]) => u && String(u.email || '').toLowerCase() === lower);
+    return hit ? hit[0] : '';
+  }
+
+  async function timeoutDialog(uid, email, after) {
+    const label = email || uid;
+    const m = Q.openModal(
+      '<div class="modal-head"><h2>⏳ 이용 제한(타임아웃) · ' + Q.esc(label) + '</h2></div>' +
+      '<p class="small muted">지정한 시간 동안 이 사용자는 퀴즈 저장·게시가 막혀요.</p>' +
+      '<label class="field"><span>기간</span><select id="toPreset" class="input">' +
+        '<option value="10">10분</option><option value="30" selected>30분</option><option value="60">1시간</option><option value="1440">1일 (24시간)</option><option value="custom">직접 입력 (분 / 시간)</option>' +
+      '</select></label>' +
+      '<div class="field-row" id="toCustomRow" hidden>' +
+        '<label class="field"><span>직접 입력</span><input type="number" id="toCustomValue" min="1" max="43200" step="1" value="30" /></label>' +
+        '<label class="field"><span>단위</span><select id="toCustomUnit" class="input"><option value="min">분</option><option value="hour">시간</option></select></label>' +
+      '</div>' +
+      '<label class="field"><span>사유 (필수)</span><input type="text" id="toReason" maxlength="200" placeholder="예) 수업 시간 중 부적절한 퀴즈 생성" /></label>' +
+      '<p class="mod-err" id="toErr" role="alert"></p>' +
+      '<div class="modal-foot"><button class="btn btn-sm btn-ghost" id="toCancel" type="button">취소</button><button class="btn btn-sm btn-primary" id="toApply" type="button">적용</button></div>'
+    );
+    const presetEl = $('#toPreset', m), customRow = $('#toCustomRow', m);
+    presetEl.addEventListener('change', () => { customRow.hidden = presetEl.value !== 'custom'; });
+    $('#toCancel', m).addEventListener('click', Q.closeModal);
+    $('#toApply', m).addEventListener('click', async () => {
+      let minutes = 0;
+      if (presetEl.value === 'custom') {
+        const v = clampInt($('#toCustomValue', m).value, 1, 43200);
+        minutes = $('#toCustomUnit', m).value === 'hour' ? v * 60 : v;
+      } else minutes = Number(presetEl.value);
+      const reason = String($('#toReason', m).value || '').trim().slice(0, 200);
+      if (!reason) { $('#toErr', m).textContent = '사유를 입력해 주세요'; return; }
+      if (!(minutes > 0)) { $('#toErr', m).textContent = '기간을 확인해 주세요'; return; }
+      try {
+        const now = Date.now();
+        const rec = Object.assign(modOf(uid), {
+          timeoutUntil: now + minutes * 60000, timeoutReason: reason, timeoutBy: S.user.uid, timeoutAt: now,
+        });
+        await commitModeration(uid, email, rec, 'timeout.set', Q.fmtRemaining(minutes * 60000) + ' · ' + reason);
+        Q.closeModal();
+        Q.toast('이용 제한(타임아웃)을 적용했어요', 'ok');
+        if (after) await after(); else await renderUsers();
+      } catch (e) { $('#toErr', m).textContent = '적용하지 못했어요: ' + ((e && e.message) || e); }
+    });
+  }
+
+  async function banDialog(uid, email, after) {
+    const label = email || uid;
+    const m = Q.openModal(
+      '<div class="modal-head"><h2>⛔ 계정 차단 · ' + Q.esc(label) + '</h2></div>' +
+      '<p class="small muted">차단된 계정은 퀴즈 저장·게시가 막혀요. 기간이 지나면 자동으로 풀려요.</p>' +
+      '<label class="field"><span>기간</span><select id="banPreset" class="input">' +
+        '<option value="1440">1일 (24시간)</option><option value="10080">7일</option><option value="0" selected>영구</option><option value="custom">직접 입력 (분 / 시간)</option>' +
+      '</select></label>' +
+      '<div class="field-row" id="banCustomRow" hidden>' +
+        '<label class="field"><span>직접 입력</span><input type="number" id="banCustomValue" min="1" max="43200" step="1" value="60" /></label>' +
+        '<label class="field"><span>단위</span><select id="banCustomUnit" class="input"><option value="min">분</option><option value="hour">시간</option></select></label>' +
+      '</div>' +
+      '<label class="field"><span>사유 (필수)</span><input type="text" id="banReason" maxlength="200" placeholder="예) 반복적인 부적절한 퀴즈 게시" /></label>' +
+      '<p class="mod-err" id="banErr" role="alert"></p>' +
+      '<div class="modal-foot"><button class="btn btn-sm btn-ghost" id="banCancel" type="button">취소</button><button class="btn btn-sm btn-danger" id="banApply" type="button">차단</button></div>'
+    );
+    const presetEl = $('#banPreset', m), customRow = $('#banCustomRow', m);
+    presetEl.addEventListener('change', () => { customRow.hidden = presetEl.value !== 'custom'; });
+    $('#banCancel', m).addEventListener('click', Q.closeModal);
+    $('#banApply', m).addEventListener('click', async () => {
+      let minutes = 0;
+      if (presetEl.value === 'custom') {
+        const v = clampInt($('#banCustomValue', m).value, 1, 43200);
+        minutes = $('#banCustomUnit', m).value === 'hour' ? v * 60 : v;
+      } else minutes = Number(presetEl.value);
+      const reason = String($('#banReason', m).value || '').trim().slice(0, 200);
+      if (!reason) { $('#banErr', m).textContent = '사유를 입력해 주세요'; return; }
+      try {
+        const now = Date.now();
+        const rec = Object.assign(modOf(uid), {
+          banned: true, banReason: reason, banBy: S.user.uid, banAt: now,
+          banUntil: minutes > 0 ? now + minutes * 60000 : 0,
+        });
+        await commitModeration(uid, email, rec, 'ban.set', (minutes > 0 ? Q.fmtRemaining(minutes * 60000) : '영구') + ' · ' + reason);
+        Q.closeModal();
+        Q.toast('계정을 차단했어요', 'ok');
+        if (after) await after(); else await renderUsers();
+      } catch (e) { $('#banErr', m).textContent = '차단하지 못했어요: ' + ((e && e.message) || e); }
+    });
+  }
+
+  async function clearTimeoutAction(uid, email) {
+    try {
+      await commitModeration(uid, email, Object.assign(modOf(uid), { timeoutUntil: 0, timeoutReason: '', timeoutBy: '', timeoutAt: 0 }), 'timeout.clear', '타임아웃 해제');
+      Q.toast('타임아웃을 해제했어요', 'ok');
+      await renderUsers();
+    } catch (e) { toastErr('타임아웃 해제 실패', e); }
+  }
+
+  async function unbanAction(uid, email) {
+    try {
+      await commitModeration(uid, email, Object.assign(modOf(uid), { banned: false, banReason: '', banBy: '', banAt: 0, banUntil: 0 }), 'ban.clear', '차단 해제');
+      Q.toast('차단을 해제했어요', 'ok');
+      await renderUsers();
+    } catch (e) { toastErr('차단 해제 실패', e); }
+  }
+
+  function onModAction(btn, sp, users) {
+    const act = btn.dataset.modact;
+    const uid = btn.dataset.uid;
+    const email = btn.dataset.email || ((S.usersById || {})[uid] || {}).email || '';
+    if (!uid) return;
+    const after = async () => { await renderUsers(); };
+    if (act === 'timeout') return timeoutDialog(uid, email, after);
+    if (act === 'ban') return banDialog(uid, email, after);
+    if (act === 'clearTimeout') return clearTimeoutAction(uid, email);
+    if (act === 'unban') return unbanAction(uid, email);
+  }
+
   async function renderUsers() {
     const host = $('#tab-users');
     if (!S.isAdmin && !(S.perms && S.perms.approveUsers)) { host.innerHTML = '<div class="empty-note">권한이 없어요</div>'; return; }
     host.innerHTML = '<div class="panel-head"><div><h1>✅ 회원가입 승인</h1><p class="muted small">가입하면 <strong>승인 대기</strong> 상태가 돼요. 승인해야 퀴즈를 만들거나 콘솔을 쓸 수 있어요.</p></div></div><div class="state-card" style="width:auto;padding:24px;"><span class="spinner"></span></div>';
     let sp = {}, users = {}, roles = {};
+    let autoOn = false; let modVal = {};
     try {
       let spP;
       if (S.isAdmin) {
@@ -2162,14 +2496,31 @@
       ]);
       sp = spVal || {};
       if (rolesSnap) roles = rolesSnap.val() || {};
-      if (S.isAdmin) users = (await Q.fb.db.ref('users').once('value')).val() || {};
+      if (S.isAdmin) {
+        users = (await Q.fb.db.ref('users').once('value')).val() || {};
+        try { autoOn = (await Q.fb.db.ref('settings/autoApproveSignup').once('value')).val() === true; } catch (_) { autoOn = false; }
+        try { modVal = (await Q.fb.db.ref('userModeration').once('value')).val() || {}; } catch (_) { modVal = {}; }
+      }
     } catch (e) { toastErr('사용자 정보를 불러오지 못했어요', e); return; }
-    S.rolesMap = roles; S.usersMap = users;
+    S.rolesMap = roles; S.usersMap = users; S.usersById = users;
+    S.autoApproveSignup = autoOn; S.moderationMap = modVal || {};
 
     const pendingList = Object.entries(sp).filter(([, v]) => v && v.status === 'pending' && v.deleted !== true).map(([uid, v]) => Object.assign({ uid }, v)).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
     const isSubOnly = !S.isAdmin;
     let html = '<div class="panel-head"><div><h1>✅ 회원가입 승인' + (isSubOnly ? '' : ' · 사용자 관리') + '</h1><p class="muted small">' +
-      (isSubOnly ? '승인 권한을 받은 부관리자예요. 대기 중인 일반 사용자 가입만 승인/거부할 수 있어요 (관리자·부관리자 계정은 불가).' : '관리자는 승인/거부/대기 3단계 전환과 휴지통(soft delete)·복구를 할 수 있어요.') + '</p></div></div>';
+      (isSubOnly ? '승인 권한을 받은 부관리자예요. 대기 중인 일반 사용자 가입만 승인/거부할 수 있어요 (관리자·부관리자 계정은 불가).' : '관리자는 승인/거부/대기 3단계 전환, 휴지통(soft delete)·복구, 타임아웃·차단을 다룰 수 있어요.') + '</p></div></div>';
+
+    if (S.isAdmin) {
+      html += autoApproveCardHtml(autoOn);
+      html += modActiveCardHtml(Date.now());
+      html += '<div class="card pad mod-card" id="accountLookupCard">' +
+        '<h2 class="sec-title">🔎 계정 찾기 <span class="badge">이메일 · UID</span></h2>' +
+        '<div class="row-wrap"><input type="text" id="acctLookup" class="input input-sm" placeholder="이메일 또는 UID" style="flex:1;min-width:220px;" aria-label="계정 찾기 이메일 또는 UID" />' +
+        '<button class="btn btn-sm btn-primary" id="acctLookupBtn" type="button">찾기</button></div>' +
+        '<div id="acctLookupResult" style="margin-top:10px;"></div>' +
+      '</div>';
+    }
+
     html += '<div class="card pad" style="margin-bottom:14px;"><h2 class="sec-title">⏳ 승인 대기 <span class="badge ' + (pendingList.length ? 'warn' : '') + '">' + pendingList.length + '명</span></h2>';
     if (!pendingList.length) html += '<p class="small muted">대기 중인 가입 신청이 없어요.</p>';
     else html += '<div class="queue-grid">' + pendingList.map((u) => {
@@ -2201,6 +2552,7 @@
           const role = Q.roleOf(roles[u.uid]);
           const isDeleted = u.deleted === true;
           const stBadge = isDeleted ? '<span class="badge danger">휴지통</span>' : u.status === 'approved' ? '<span class="badge ok">승인됨</span>' : u.status === 'rejected' ? '<span class="badge danger">거부됨</span>' : '<span class="badge warn">대기</span>';
+          const autoBadge = (!isDeleted && u.status === 'approved' && u.autoApproved === true) ? ' <span class="badge ok">자동 승인</span>' : '';
           const roleBadge = '<span class="badge ' + (role === 'admin' ? 'accent' : role === 'subadmin' ? 'warn' : '') + '">' + Q.esc(Q.ROLE_LABEL[role]) + '</span>';
           const isSelf = u.uid === S.user.uid;
           const isAdminTarget = role === 'admin';
@@ -2215,21 +2567,72 @@
             if (u.status !== 'rejected') ops.push('<button class="btn btn-xs btn-danger" data-uact="reject" data-uid="' + Q.esc(u.uid) + '" type="button">거부</button>');
             if (u.status !== 'pending') ops.push('<button class="btn btn-xs" data-uact="pending" data-uid="' + Q.esc(u.uid) + '" type="button">대기로</button>');
             if (!isSelf) ops.push('<button class="btn btn-xs btn-ghost" data-uact="softdelete" data-uid="' + Q.esc(u.uid) + '" type="button">휴지통</button>');
+            if (isBanActive(modOf(u.uid), Date.now())) ops.push('<button class="btn btn-xs btn-ghost" data-modact="unban" data-uid="' + Q.esc(u.uid) + '" data-email="' + Q.esc(u.email || '') + '" type="button">차단 해제</button>');
+            else ops.push('<button class="btn btn-xs btn-danger" data-modact="ban" data-uid="' + Q.esc(u.uid) + '" data-email="' + Q.esc(u.email || '') + '" type="button">⛔ 차단</button>');
+            if (isTimeoutActive(modOf(u.uid), Date.now())) ops.push('<button class="btn btn-xs btn-ghost" data-modact="clearTimeout" data-uid="' + Q.esc(u.uid) + '" data-email="' + Q.esc(u.email || '') + '" type="button">타임아웃 해제</button>');
+            else ops.push('<button class="btn btn-xs" data-modact="timeout" data-uid="' + Q.esc(u.uid) + '" data-email="' + Q.esc(u.email || '') + '" type="button">⏳ 타임아웃</button>');
           } else {
             ops.push('<button class="btn btn-xs btn-ok" data-uact="restore" data-uid="' + Q.esc(u.uid) + '" type="button">복구</button>');
           }
           return '<tr class="' + (isDeleted ? 'deleted-row' : '') + '"><td><strong>' + Q.esc(u.email || '—') + '</strong>' + (u.name ? '<div class="small muted">' + Q.esc(u.name) + '</div>' : '') + '</td>' +
-            '<td>' + stBadge + '</td><td>' + roleBadge + '</td><td class="small muted">' + Q.fmtTs(u.createdAt) + '</td>' +
+            '<td>' + stBadge + autoBadge + modBadgesHtml(u.uid) + '</td><td>' + roleBadge + '</td><td class="small muted">' + Q.fmtTs(u.createdAt) + '</td>' +
             '<td><div class="row-wrap">' + ops.join('') + '</div></td></tr>';
         }).join('') + '</tbody></table></div>' +
-        '<p class="small muted" style="margin-top:10px;">🔒 역할 변경은 Firebase Console 에서만 가능해요. 삭제는 모두 soft delete라서 [휴지통] 필터에서 복구할 수 있어요.</p></div>';
+        '<p class="small muted" style="margin-top:10px;">🔒 역할 변경은 Firebase Console 에서만 가능해요. 삭제는 모두 soft delete라서 [휴지통] 필터에서 복구할 수 있어요. 관리자 계정은 차단·타임아웃할 수 없어요.</p></div>';
     } else {
       html += '<div class="notice small">승인이 반영되면 사용자의 승인 대기 화면이 자동으로 콘솔로 넘어가요. 이미 가입된 계정의 역할/삭제는 관리자만 다룰 수 있어요.</div>';
     }
     host.innerHTML = html;
 
+    /* ── 자동 승인 토글 ── */
+    const autoInput = $('#autoApproveToggle', host);
+    if (autoInput) {
+      autoInput.addEventListener('change', async () => {
+        if (!S.isAdmin) { autoInput.checked = !autoInput.checked; return; }
+        const next = autoInput.checked;
+        autoInput.disabled = true;
+        try {
+          await Q.fb.db.ref('settings/autoApproveSignup').set(next);
+          await Q.logAudit('settings.update', { actorRole: 'admin', detail: '회원가입 자동 승인 ' + (next ? 'ON' : 'OFF') });
+          await Q.logModeration('autoApprove.toggle', { actorRole: S.role, detail: '회원가입 자동 승인 ' + (next ? '켜짐' : '꺼짐') });
+          Q.toast(next ? '회원가입 자동 승인을 켰어요. 새 가입은 승인 없이 바로 이용해요.' : '회원가입 자동 승인을 껐어요. 이제 승인 후 이용해요.', 'ok');
+          await renderUsers();
+        } catch (e) {
+          autoInput.checked = !next;
+          autoInput.disabled = false;
+          toastErr('자동 승인 설정을 저장하지 못했어요', e);
+        }
+      });
+    }
+
+    /* ── 계정 찾기 ── */
+    const runLookup = (raw) => {
+      const box = $('#acctLookupResult', host);
+      if (!box) return;
+      const q = String(raw === undefined ? ($('#acctLookup', host) ? $('#acctLookup', host).value : '') : raw).trim();
+      lookupQuery = q;
+      if (!q) { box.innerHTML = '<p class="small muted">이메일 또는 UID를 입력해 주세요.</p>'; return; }
+      const uid = findUserUid(q);
+      if (!uid) { box.innerHTML = '<p class="small muted">계정을 찾지 못했어요: <strong>' + Q.esc(q) + '</strong></p>'; return; }
+      box.innerHTML = acctCardHtml(uid);
+      box.querySelectorAll('[data-uact]').forEach((btn) => {
+        btn.addEventListener('click', () => handleUserAction(btn.dataset.uact, btn.dataset.uid || (btn.closest('.queue-card') && btn.closest('.queue-card').dataset.uid), sp, users));
+      });
+      box.querySelectorAll('[data-modact]').forEach((btn) => btn.addEventListener('click', () => onModAction(btn, sp, users)));
+    };
+    const lookupBtn = $('#acctLookupBtn', host);
+    if (lookupBtn) lookupBtn.addEventListener('click', () => runLookup());
+    const lookupInp = $('#acctLookup', host);
+    if (lookupInp) lookupInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); runLookup(); } });
+    if (lookupQuery) runLookup(lookupQuery);
+
     host.querySelectorAll('[data-uact]').forEach((btn) => {
+      if (btn.closest('#acctLookupResult')) return; // lookup 결과는 runLookup 이 직접 바인딩한다(중복 방지)
       btn.addEventListener('click', () => handleUserAction(btn.dataset.uact, btn.dataset.uid || (btn.closest('.queue-card') && btn.closest('.queue-card').dataset.uid), sp, users));
+    });
+    host.querySelectorAll('[data-modact]').forEach((btn) => {
+      if (btn.closest('#acctLookupResult')) return;
+      btn.addEventListener('click', () => onModAction(btn, sp, users));
     });
     const seg = $('#userFilterSeg');
     if (seg) seg.addEventListener('click', (e) => { const b = e.target.closest('[data-ufilter]'); if (!b) return; userFilter = b.dataset.ufilter; renderUsers(); });
@@ -2279,8 +2682,9 @@
         } else {
           rec = Object.assign({}, freshUser, { status: action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'pending', updatedAt: ts });
         }
-        // 스키마에 필요한 필드만 남기기 (email/name/status/createdAt/updatedAt/deleted + 선택 deletedAt/By)
+        // 스키마에 필요한 필드만 남기기 (email/name/status/createdAt/updatedAt/deleted + 선택 deletedAt/By/autoApproved)
         const clean = { email: String(rec.email || '').slice(0, 160), name: String(rec.name || '').slice(0, 60), status: rec.status, createdAt: rec.createdAt || ts, updatedAt: ts, deleted: rec.deleted === true };
+        if (rec.autoApproved === true) clean.autoApproved = true;
         if (clean.deleted) { clean.deletedAt = rec.deletedAt || ts; clean.deletedBy = rec.deletedBy || S.user.uid; }
         else if (rec.deletedAt && rec.deletedBy) { clean.deletedAt = rec.deletedAt; clean.deletedBy = rec.deletedBy; }
         await Q.fb.db.ref('users/' + uid).set(clean);
@@ -2292,12 +2696,14 @@
         }
         const ev = action === 'approve' ? 'user.approve' : action === 'reject' ? 'user.reject' : action === 'pending' ? 'user.pending' : action === 'softdelete' ? 'user.softdelete' : 'user.restore';
         await Q.logAudit(ev, { actorRole: 'admin', targetUid: uid, targetEmail: clean.email || '', detail: label });
+        if (action === 'approve' || action === 'reject' || action === 'pending') {
+          await Q.logModeration('status.flip', { actorRole: 'admin', targetUid: uid, targetEmail: clean.email || '', detail: label + ' (' + clean.status + ')' });
+        }
       }
       Q.toast(label + ' 완료');
       await renderUsers();
     } catch (e) { toastErr(label + ' 실패', e); }
   }
-
   /* ═══════════════════════════════════════════════════════════════════════
      IP 접근 제어
      ═══════════════════════════════════════════════════════════════════════ */
@@ -2307,9 +2713,18 @@
     if (!s || s.length < 3 || s.length > 64) return false;
     return /^[0-9a-fA-F:.]+$/.test(s) && /[0-9]/.test(s) && (s.indexOf('.') >= 0 || s.indexOf(':') >= 0);
   }
-  function ipEntryForWrite(existing, ip, note, ts) {
-    const rec = { ip: String(ip).slice(0, 64), note: String(note || '').slice(0, 80), deleted: false, createdAt: existing && existing.createdAt ? existing.createdAt : ts, updatedAt: ts };
+  function ipEntryForWrite(existing, ip, note, ts, reason, expiresAt) {
+    const rec = {
+      ip: String(ip).slice(0, 64), note: String(note || '').slice(0, 80),
+      reason: String(reason || '').slice(0, 200), expiresAt: Math.max(0, Number(expiresAt) || 0),
+      deleted: false, createdAt: existing && existing.createdAt ? existing.createdAt : ts, updatedAt: ts,
+    };
     return rec;
+  }
+  function ipExpiredLabel(en) {
+    const until = Number(en.expiresAt || 0);
+    if (!until) return '';
+    return until > Date.now() ? '만료 ' + Q.fmtTsFull(until) : '만료됨 (' + Q.fmtTsFull(until) + ')';
   }
 
   async function renderIp() {
@@ -2349,12 +2764,17 @@
         (entries.length ? entries.map((en) =>
           '<div class="list-item" data-ipkey="' + Q.esc(en.key) + '"><span class="ip">' + Q.esc(en.ip) + '</span>' +
           (en.note ? '<span class="note">' + Q.esc(en.note) + '</span>' : '') +
+          (en.reason ? '<span class="note">사유 · ' + Q.esc(en.reason) + '</span>' : '') +
+          (Number(en.expiresAt || 0) > 0 ? '<span class="badge ' + (Number(en.expiresAt) > Date.now() ? 'warn' : '') + '">' + Q.esc(ipExpiredLabel(en)) + '</span>' : '') +
           '<span class="grow"></span><span class="small muted">' + Q.fmtTs(en.createdAt) + '</span>' +
           '<button class="btn btn-xs btn-danger" data-ipact="softdelete" data-scope="' + scope + '" data-list="' + listName + '" data-ipkey="' + Q.esc(en.key) + '" type="button">목록에서 빼기</button></div>'
         ).join('') : '<p class="small muted">비어 있어요.</p>') + '</div>' +
         '<div class="row-wrap" style="margin-top:10px;">' +
         '<input type="text" class="input input-sm" data-ipinput="' + scope + ':' + listName + '" placeholder="IP 주소 (예: 203.0.113.7)" style="flex:1;min-width:150px;" />' +
         '<input type="text" class="input input-sm" data-ipnote="' + scope + ':' + listName + '" placeholder="메모 (선택)" style="flex:1;min-width:110px;" />' +
+        '<input type="text" class="input input-sm" data-ipreason="' + scope + ':' + listName + '" placeholder="사유 (선택)" style="flex:1;min-width:110px;" />' +
+        '<select class="input input-sm" data-ipexpiry="' + scope + ':' + listName + '" aria-label="차단 만료 기간">' +
+          '<option value="0">영구 / 만료 없음</option><option value="60">1시간</option><option value="1440">24시간</option><option value="10080">7일</option></select>' +
         '<button class="btn btn-sm" data-ipact="add" data-scope="' + scope + '" data-list="' + listName + '" type="button">+ 추가</button></div></div>';
     };
 
@@ -2425,27 +2845,32 @@
             if (act === 'add') {
               const ip = ($('[data-ipinput="' + scope + ':' + list + '"]') || {}).value || '';
               const note = ($('[data-ipnote="' + scope + ':' + list + '"]') || {}).value || '';
+              const reason = ($('[data-ipreason="' + scope + ':' + list + '"]') || {}).value || '';
+              const expMin = Number(($('[data-ipexpiry="' + scope + ':' + list + '"]') || {}).value || 0);
               if (!validIpInput(ip)) { Q.toast('IP 주소 형식을 확인해 주세요 (예: 203.0.113.7 / 2001:db8::1)', 'err'); return; }
               const key = Q.ipKey(ip);
               if (!key) { Q.toast('IP 를 해석하지 못했어요', 'err'); return; }
               const existing = (await Q.fb.db.ref(basePath + '/' + key).once('value')).val();
               if (existing && existing.deleted !== true) { Q.toast('이미 목록에 있어요', 'err'); return; }
+              const expiresAt = expMin > 0 ? (Number(ts) || Date.now()) + expMin * 60000 : 0;
               if (existing && existing.deleted === true) {
                 // soft delete 되었던 항목은 되살리기(restore)로 처리
-                await Q.fb.db.ref(basePath + '/' + key).set(ipEntryForWrite(existing, ip, note, ts));
+                await Q.fb.db.ref(basePath + '/' + key).set(ipEntryForWrite(existing, ip, note, ts, reason, expiresAt));
               } else {
-                await Q.fb.db.ref(basePath + '/' + key).set(ipEntryForWrite(null, ip, note, ts));
+                await Q.fb.db.ref(basePath + '/' + key).set(ipEntryForWrite(null, ip, note, ts, reason, expiresAt));
               }
-              await Q.logAudit('ip.update', { actorRole: S.role, detail: list + ' 목록에 ' + ip + ' 추가' });
+              await Q.logAudit('ip.update', { actorRole: S.role, detail: list + ' 목록에 ' + ip + ' 추가' + (expMin > 0 ? ' (' + expMin + '분 만료)' : '') });
+              if (list === 'block') await Q.logModeration('ipban.set', { actorRole: S.role, targetIp: ip, detail: (expMin > 0 ? Q.fmtRemaining(expMin * 60000) + ' · ' : '영구 · ') + (reason || '사유 없음') });
               Q.toast('추가했어요');
             } else if (act === 'softdelete') {
               const key = btn.dataset.ipkey;
               const cur = (await Q.fb.db.ref(basePath + '/' + key).once('value')).val();
               if (!cur) return;
               if (!confirm('이 IP를 ' + (list === 'allow' ? '허용' : '차단') + ' 목록에서 뺄까요? (soft delete — 기록은 남아요)')) return;
-              const rec = { ip: cur.ip, note: cur.note || '', deleted: true, createdAt: cur.createdAt, updatedAt: ts, deletedAt: ts, deletedBy: S.user.uid };
+              const rec = { ip: cur.ip, note: cur.note || '', reason: cur.reason || '', expiresAt: Number(cur.expiresAt || 0), deleted: true, createdAt: cur.createdAt, updatedAt: ts, deletedAt: ts, deletedBy: S.user.uid };
               await Q.fb.db.ref(basePath + '/' + key).set(rec);
               await Q.logAudit('ip.update', { actorRole: S.role, detail: list + ' 목록에서 ' + cur.ip + ' soft delete' });
+              if (list === 'block') await Q.logModeration('ipban.clear', { actorRole: S.role, targetIp: cur.ip, detail: 'IP 차단 해제' });
               Q.toast('목록에서 뺐어요 (soft delete)');
             }
           } else if (scope.indexOf('quiz:') === 0) {
@@ -2454,11 +2879,14 @@
             if (act === 'add') {
               const ip = ($('[data-ipinput="' + scope + ':' + list + '"]') || {}).value || '';
               const note = ($('[data-ipnote="' + scope + ':' + list + '"]') || {}).value || '';
+              const reason = ($('[data-ipreason="' + scope + ':' + list + '"]') || {}).value || '';
+              const expMin = Number(($('[data-ipexpiry="' + scope + ':' + list + '"]') || {}).value || 0);
               if (!validIpInput(ip)) { Q.toast('IP 주소 형식을 확인해 주세요', 'err'); return; }
               const key = Q.ipKey(ip);
               const existing = (await Q.fb.db.ref(basePath + '/' + key).once('value')).val();
               if (existing && existing.deleted !== true) { Q.toast('이미 목록에 있어요', 'err'); return; }
-              await Q.fb.db.ref(basePath + '/' + key).set(ipEntryForWrite(existing || null, ip, note, ts));
+              const expiresAt = expMin > 0 ? (Number(ts) || Date.now()) + expMin * 60000 : 0;
+              await Q.fb.db.ref(basePath + '/' + key).set(ipEntryForWrite(existing || null, ip, note, ts, reason, expiresAt));
               await Q.logAudit('ip.update', { actorRole: S.role, quizId: quizId, detail: '퀴즈 ' + list + ' 목록에 ' + ip + ' 추가' });
               Q.toast('추가했어요');
             } else if (act === 'softdelete') {
@@ -2466,7 +2894,7 @@
               const cur = (await Q.fb.db.ref(basePath + '/' + key).once('value')).val();
               if (!cur) return;
               if (!confirm('이 IP를 퀴즈 목록에서 뺄까요? (soft delete)')) return;
-              await Q.fb.db.ref(basePath + '/' + key).set({ ip: cur.ip, note: cur.note || '', deleted: true, createdAt: cur.createdAt, updatedAt: ts, deletedAt: ts, deletedBy: S.user.uid });
+              await Q.fb.db.ref(basePath + '/' + key).set({ ip: cur.ip, note: cur.note || '', reason: cur.reason || '', expiresAt: Number(cur.expiresAt || 0), deleted: true, createdAt: cur.createdAt, updatedAt: ts, deletedAt: ts, deletedBy: S.user.uid });
               await Q.logAudit('ip.update', { actorRole: S.role, quizId: quizId, detail: '퀴즈 ' + list + ' 목록에서 ' + cur.ip + ' soft delete' });
               Q.toast('목록에서 뺐어요 (soft delete)');
             }
@@ -2482,6 +2910,7 @@
      ═══════════════════════════════════════════════════════════════════════ */
   const ACCESS_ORDER = Object.keys(Q.ACCESS_EVENTS);
   const AUDIT_ORDER = Object.keys(Q.AUDIT_EVENTS);
+  const MOD_ORDER = Object.keys(Q.MOD_EVENTS);
 
   function stopLogListener() {
     if (logRef && logHandler) { try { logRef.off('value', logHandler); } catch (_) {} }
@@ -2491,38 +2920,42 @@
   async function renderLogs() {
     const host = $('#tab-logs');
     if (!(S.isAdmin || (S.perms && S.perms.viewLogs))) { host.innerHTML = '<div class="empty-note">권한이 없어요</div>'; return; }
-    const isAccess = S.logSub === 'access';
-    const events = isAccess ? Q.ACCESS_EVENTS : Q.AUDIT_EVENTS;
-    host.innerHTML = '<div class="panel-head"><div><h1>📜 접속 · 운영 로그</h1><p class="muted small">접속/비밀번호/로그인 기록(accessLogs)과 운영 기록(auditLogs). 로그는 생성 후 바꿀 수 없고, 관리자만 soft delete 할 수 있어요.</p></div>' +
-      '<div class="seg" id="logSubSeg"><button class="seg-btn' + (isAccess ? ' active' : '') + '" data-logsub="access" type="button">접속 로그</button><button class="seg-btn' + (isAccess ? '' : ' active') + '" data-logsub="audit" type="button">운영 기록</button></div></div>' +
+    const sub = (S.logSub === 'audit' || S.logSub === 'moderation') ? S.logSub : 'access';
+    S.logSub = sub;
+    const isAccess = sub === 'access';
+    const isMod = sub === 'moderation';
+    const events = isAccess ? Q.ACCESS_EVENTS : (isMod ? Q.MOD_EVENTS : Q.AUDIT_EVENTS);
+    const segBtn = (key, label) => '<button class="seg-btn' + (sub === key ? ' active' : '') + '" data-logsub="' + key + '" type="button">' + label + '</button>';
+    host.innerHTML = '<div class="panel-head"><div><h1>📜 접속 · 운영 로그</h1><p class="muted small">접속/비밀번호/로그인 기록(accessLogs) · 운영 기록(auditLogs) · 제재 기록(moderationLogs — append-only, 수정·삭제 불가). 접속·운영 로그는 관리자만 soft delete 할 수 있어요.</p></div>' +
+      '<div class="seg" id="logSubSeg">' + segBtn('access', '접속 로그') + segBtn('audit', '운영 기록') + segBtn('moderation', '제재 기록') + '</div></div>' +
       '<div class="card pad"><div class="filter-bar">' +
       '<label class="field"><span>이벤트</span><select id="lfEvent" class="input input-sm"><option value="">전체</option>' + Object.keys(events).map((k) => '<option value="' + k + '"' + (S.logFilter.event === k ? ' selected' : '') + '>' + Q.esc(events[k]) + ' (' + k + ')</option>').join('') + '</select></label>' +
-      (isAccess ? '<label class="field"><span>IP</span><input id="lfIp" class="input input-sm" value="' + Q.esc(S.logFilter.ip) + '" placeholder="예: 203.0.113" /></label>' : '') +
-      '<label class="field"><span>퀴즈 ID</span><input id="lfQuiz" class="input input-sm" value="' + Q.esc(S.logFilter.quizId) + '" placeholder="quizId" /></label>' +
-      '<label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="lfDel"' + (S.logFilter.includeDeleted ? ' checked' : '') + ' /> 삭제된 항목 포함</label>' +
+      ((isAccess || isMod) ? '<label class="field"><span>IP</span><input id="lfIp" class="input input-sm" value="' + Q.esc(S.logFilter.ip) + '" placeholder="예: 203.0.113" /></label>' : '') +
+      (!isMod ? '<label class="field"><span>퀴즈 ID</span><input id="lfQuiz" class="input input-sm" value="' + Q.esc(S.logFilter.quizId) + '" placeholder="quizId" /></label>' +
+        '<label class="check-row" style="margin-bottom:8px;"><input type="checkbox" id="lfDel"' + (S.logFilter.includeDeleted ? ' checked' : '') + ' /> 삭제된 항목 포함</label>' : '') +
       '<button class="btn btn-sm" id="lfApply" type="button">필터 적용</button>' +
       '<button class="btn btn-sm btn-ghost" id="lfReload" type="button">새로고침</button></div>' +
       '<div id="logList" class="list-box"><span class="spinner"></span> <span class="small muted">로그를 불러오는 중…</span></div>' +
-      '<p class="small muted" style="margin-top:10px;">최근 300개까지 실시간으로 표시해요. 행을 클릭하면 전체 상세(화면 크기 · 새로고침 Hz · UA · 시간대 등)가 펼쳐져요.</p></div>';
+      '<p class="small muted" style="margin-top:10px;">최근 300개까지 실시간으로 표시해요. 행을 클릭하면 전체 상세가 펼쳐져요.' + (isMod ? ' 제재 기록은 추가 전용(append-only)이라 어떤 항목도 수정·삭제할 수 없어요.' : '') + '</p></div>';
 
     $$('#logSubSeg .seg-btn', host).forEach((b) => b.addEventListener('click', () => { S.logSub = b.dataset.logsub; S.logFilter.event = ''; renderLogs(); }));
     $('#lfApply').addEventListener('click', () => {
       S.logFilter.event = $('#lfEvent').value;
       const ipEl = $('#lfIp'); if (ipEl) S.logFilter.ip = ipEl.value.trim();
-      S.logFilter.quizId = $('#lfQuiz').value.trim();
-      S.logFilter.includeDeleted = $('#lfDel').checked;
+      const qEl = $('#lfQuiz'); if (qEl) S.logFilter.quizId = qEl.value.trim();
+      const dEl = $('#lfDel'); if (dEl) S.logFilter.includeDeleted = dEl.checked;
       renderLogs();
     });
     $('#lfReload').addEventListener('click', () => renderLogs());
-    ['lfEvent', 'lfDel'].forEach((id) => $('#' + id).addEventListener('change', () => $('#lfApply').click()));
+    ['lfEvent', 'lfDel'].filter((id) => $('#' + id)).forEach((id) => $('#' + id).addEventListener('change', () => $('#lfApply').click()));
 
     stopLogListener();
-    const path = isAccess ? 'accessLogs' : 'auditLogs';
+    const path = isAccess ? 'accessLogs' : (isMod ? 'moderationLogs' : 'auditLogs');
     logRef = Q.fb.db.ref(path).orderByKey().limitToLast(300);
     logHandler = (snap) => {
       const val = snap.val() || {};
       const rows = Object.entries(val).map(([id, v]) => Object.assign({ id }, v)).sort((a, b) => (b.ts || 0) - (a.ts || 0));
-      drawLogs(rows, isAccess, events);
+      drawLogs(rows, sub, events);
     };
     logRef.on('value', logHandler, (err) => {
       console.error('로그 구독 오류', err);
@@ -2531,15 +2964,48 @@
     });
   }
 
-  function drawLogs(rows, isAccess, events) {
+  function openIpBanDialog(ip, key, after) {
+    const m = Q.openModal(
+      '<div class="modal-head"><h2>⛔ IP 차단 · ' + Q.esc(ip) + '</h2></div>' +
+      '<p class="small muted">지정한 기간 동안 이 IP는 /play/ 접속이 차단돼요. 만료 시각이 지나면 자동으로 풀려요.</p>' +
+      '<label class="field"><span>기간</span><select id="ipBanMin" class="input">' +
+        '<option value="60">1시간</option><option value="1440" selected>24시간</option><option value="10080">7일</option><option value="0">영구</option>' +
+      '</select></label>' +
+      '<label class="field"><span>사유 (선택)</span><input type="text" id="ipBanReason" maxlength="200" placeholder="예) 비밀번호 반복 시도" /></label>' +
+      '<p class="mod-err" id="ipBanErr" role="alert"></p>' +
+      '<div class="modal-foot"><button class="btn btn-sm btn-ghost" id="ipBanCancel" type="button">취소</button><button class="btn btn-sm btn-danger" id="ipBanApply" type="button">IP 차단</button></div>'
+    );
+    $('#ipBanCancel', m).addEventListener('click', Q.closeModal);
+    $('#ipBanApply', m).addEventListener('click', async () => {
+      try {
+        const ts = Q.serverTs();
+        const expMin = Number($('#ipBanMin', m).value || 0);
+        const reason = String($('#ipBanReason', m).value || '').trim().slice(0, 200);
+        const existing = (await Q.fb.db.ref('ipRules/global/block/' + key).once('value')).val();
+        if (existing && existing.deleted !== true) { Q.closeModal(); Q.toast('이미 차단 목록에 있어요'); return; }
+        const expiresAt = expMin > 0 ? (Number(ts) || Date.now()) + expMin * 60000 : 0;
+        await Q.fb.db.ref('ipRules/global/block/' + key).set(ipEntryForWrite(existing || null, ip, '로그에서 차단', ts, reason, expiresAt));
+        await Q.logAudit('ip.update', { actorRole: S.role, detail: '로그에서 ' + ip + ' 차단 목록 추가' });
+        await Q.logModeration('ipban.set', { actorRole: S.role, targetIp: ip, detail: (expMin > 0 ? Q.fmtRemaining(expMin * 60000) + ' · ' : '영구 · ') + (reason || '사유 없음') });
+        Q.closeModal();
+        Q.toast('IP를 차단 목록에 추가했어요');
+        if (after) await after();
+      } catch (err) { const e = $('#ipBanErr', m); if (e) e.textContent = 'IP 차단 실패: ' + ((err && err.message) || err); }
+    });
+  }
+
+  function drawLogs(rows, sub, events) {
     const host = $('#logList');
     if (!host) return;
+    const isAccess = sub === 'access';
+    const isMod = sub === 'moderation';
     const f = S.logFilter;
     let list = rows.filter((r) => {
       if (f.event && r.event !== f.event) return false;
-      if (f.quizId && String(r.quizId || '').indexOf(f.quizId) < 0) return false;
+      if (!isMod && f.quizId && String(r.quizId || '').indexOf(f.quizId) < 0) return false;
       if (isAccess && f.ip && String(r.ip || '').indexOf(f.ip) < 0 && String(r.ip6 || '').indexOf(f.ip) < 0) return false;
-      if (!f.includeDeleted && r.deleted === true) return false;
+      if (isMod && f.ip && String(r.targetIp || '').indexOf(f.ip) < 0) return false;
+      if (!isMod && !f.includeDeleted && r.deleted === true) return false;
       return true;
     });
     if (!list.length) { host.innerHTML = '<p class="small muted">조건에 맞는 로그가 없어요.</p>'; return; }
@@ -2575,6 +3041,22 @@
           (S.isAdmin && !del ? '<button class="btn btn-xs btn-danger" data-logact="softdelete" data-log-kind="access" type="button">soft 삭제</button>' : '') +
           (canIpManage && r.ip && !del ? '<button class="btn btn-xs" data-logact="blockip" data-ip="' + Q.esc(r.ip) + '" data-ipkey="' + Q.esc(r.ipKey || '') + '" type="button">이 IP 차단</button>' : '') +
           '</div></div>';
+      }
+      if (isMod) {
+        const detail = '<div class="log-detail" hidden>' +
+          '<span><b>actorUid</b>' + Q.esc(r.actorUid || '—') + '</span><span><b>actorRole</b>' + Q.esc(Q.ROLE_LABEL[r.actorRole] || r.actorRole || '—') + '</span>' +
+          '<span><b>targetUid</b>' + Q.esc(r.targetUid || '—') + '</span><span><b>targetEmail</b>' + Q.esc(r.targetEmail || '—') + '</span>' +
+          '<span><b>targetIp</b>' + Q.esc(r.targetIp || '—') + '</span>' +
+          '<span style="grid-column:1/-1;"><b>detail</b>' + Q.esc(r.detail || '—') + '</span></div>';
+        return '<div class="log-card" data-log-id="' + Q.esc(r.id) + '" data-log-kind="moderation">' +
+          '<div class="log-card-head"><span class="badge ' + (r.event === 'ban.set' || r.event === 'ipban.set' || r.event === 'autoApprove.toggle' ? 'warn' : 'accent') + '">' + Q.esc(evLabel) + '</span>' +
+          '<span class="badge ' + (r.outcome === 'fail' ? 'danger' : 'ok') + '">' + Q.esc(r.outcome) + '</span>' +
+          '<span class="badge locked">🔒 append-only</span>' +
+          '<span class="time">' + Q.fmtTsFull(r.ts) + '</span></div>' +
+          '<div class="line">' + Q.esc(r.actorEmail || r.actorUid || '—') + ' (' + Q.esc(Q.ROLE_LABEL[r.actorRole] || r.actorRole || '—') + ')' +
+          (r.targetEmail || r.targetUid ? ' → ' + Q.esc(r.targetEmail || r.targetUid) : '') + (r.targetIp ? ' → IP ' + Q.esc(r.targetIp) : '') + '</div>' +
+          '<div class="line muted">' + Q.esc(r.detail || '') + '</div>' + detail +
+          '<div class="row-wrap"><button class="btn btn-xs btn-ghost" data-logact="toggle" type="button">상세 보기</button></div></div>';
       }
       // audit
       const detail = '<div class="log-detail" hidden>' +
@@ -2623,20 +3105,11 @@
         if (act === 'blockip') {
           const ip = btn.dataset.ip;
           const key = btn.dataset.ipkey || Q.ipKey(ip);
-          try {
-            const ts = Q.serverTs();
-            const existing = (await Q.fb.db.ref('ipRules/global/block/' + key).once('value')).val();
-            if (existing && existing.deleted !== true) { Q.toast('이미 차단 목록에 있어요'); return; }
-            await Q.fb.db.ref('ipRules/global/block/' + key).set({ ip: String(ip).slice(0, 64), note: '로그에서 차단', deleted: false, createdAt: existing && existing.createdAt ? existing.createdAt : ts, updatedAt: ts });
-            await Q.logAudit('ip.update', { actorRole: S.role, detail: '로그에서 ' + ip + ' 차단 목록 추가' });
-            Q.toast('차단 목록에 추가했어요');
-            renderLogs();
-          } catch (err) { toastErr('IP 차단 실패', err); }
+          openIpBanDialog(ip, key, async () => { renderLogs(); });
         }
       });
     });
   }
-
   /* ═══════════════════════════════════════════════════════════════════════
      템플릿 목록
      ═══════════════════════════════════════════════════════════════════════ */

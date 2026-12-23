@@ -18,9 +18,25 @@
     { key: 'setQuizPassword', label: '퀴즈 비밀번호 설정', desc: '퀴즈에 비밀번호를 걸거나 바꿀 수 있어요.' },
     { key: 'manageIpRules', label: 'IP 접근 제어', desc: '전역/퀴즈별 IP 허용·차단 목록과 실패 시도 제한을 관리해요.' },
     { key: 'approveUsers', label: '회원가입 승인', desc: '대기 중인 일반 사용자 가입을 승인/거부할 수 있어요.' },
-    { key: 'viewLogs', label: '접속·운영 로그 보기', desc: '접속 로그와 운영 기록을 볼 수 있어요.' },
+    { key: 'timeoutUser', label: '이용 제한 (타임아웃)', desc: '승인된 일반 사용자에게 일시 이용 제한을 적용·해제할 수 있어요 (관리자·부관리자 계정 불가).' },
+    { key: 'banUser', label: '계정 차단 / 해제', desc: '승인된 일반 사용자 계정을 차단·차단 해제할 수 있어요 (관리자·부관리자 계정 불가).' },
+    { key: 'viewLogs', label: '접속·운영 로그 보기', desc: '접속 로그와 운영 기록(제재 기록 포함)을 볼 수 있어요.' },
   ];
   Q.PERM_KEYS = Q.PERMS.map((p) => p.key);
+  /* 슬라이드 순서 바꾸기 방식 — 사용자별(userPreferences/{uid}/slideReorderMode) */
+  Q.SLIDE_REORDER_MODES = [
+    { id: 'both', label: '버튼 + 드래그 앤 드롭', desc: '↑ ↓ 버튼과 드래그 앤 드롭(⋮⋮)을 모두 사용해요.' },
+    { id: 'buttons', label: '↑ ↓ 버튼만', desc: '↑ ↓ 버튼으로만 순서를 바꿔요 (드래그 끔).' },
+    { id: 'drag', label: '드래그 앤 드롭만', desc: '⋮⋮ 핸들을 끌어서만 순서를 바꿔요 (↑ ↓ 버튼 숨김).' },
+    { id: 'off', label: '순서 바꾸기 끄기', desc: '순서 바꾸기를 잠가요 (실수로 드래그·클릭 방지).' },
+  ];
+  Q.normalizeReorderMode = function (m) {
+    return ['both', 'buttons', 'drag', 'off'].indexOf(m) >= 0 ? m : 'both';
+  };
+  Q.reorderModeInfo = function (m) {
+    m = Q.normalizeReorderMode(m);
+    return Q.SLIDE_REORDER_MODES.find((x) => x.id === m) || Q.SLIDE_REORDER_MODES[0];
+  };
   Q.ADMIN_ONLY = [{ key: 'export', label: '내보내기 (.pptx · PDF · JSON)', desc: '관리자만 사용할 수 있으며 어떤 역할에도 위임할 수 없어요.' }];
   /* 관리자 전용 퀴즈 공유 — 공유 권한은 정확히 보기 · 편집 · 삭제 3개뿐이다. */
   Q.SHARE_PERMS = [
@@ -77,6 +93,17 @@
     'auth.signup': '회원가입',
   };
   Q.ROLE_LABEL = { admin: '관리자', subadmin: '부관리자', user: '일반 사용자', guest: '게스트' };
+  /* 제재 · 운영(moderationLogs) 이벤트 라벨 */
+  Q.MOD_EVENTS = {
+    'timeout.set': '타임아웃 적용',
+    'timeout.clear': '타임아웃 해제',
+    'ban.set': '계정 차단',
+    'ban.clear': '차단 해제',
+    'ipban.set': 'IP 차단',
+    'ipban.clear': 'IP 차단 해제',
+    'autoApprove.toggle': '회원가입 자동 승인 설정',
+    'status.flip': '가입 상태 전환',
+  };
 
   /* ── 작은 유틸 ───────────────────────────────────────────────────────── */
   Q.$ = (sel, root) => (root || document).querySelector(sel);
@@ -110,6 +137,16 @@
     return Math.floor(d / 86400000) + '일 전';
   };
   Q.pad2 = (n) => (n < 10 ? '0' + n : String(n));
+  /* 남은 시간(ms) → "12분 30초" / "1시간 5분" / "2일 3시간" */
+  Q.fmtRemaining = function (ms) {
+    ms = Math.max(0, Math.round(Number(ms) || 0));
+    const sec = Math.floor(ms / 1000);
+    const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (d > 0) return d + '일 ' + h + '시간';
+    if (h > 0) return h + '시간 ' + m + '분';
+    if (m > 0) return m + '분' + (s > 0 ? ' ' + s + '초' : '');
+    return s + '초';
+  };
   Q.DEFAULT_FONT_ID = 'pretendard';
   Q.fontPreset = function (id) {
     return Q.FONT_PRESETS.find((f) => f.id === id) || Q.FONT_PRESETS.find((f) => f.id === Q.DEFAULT_FONT_ID) || Q.FONT_PRESETS[0];
@@ -463,6 +500,28 @@
   };
   Q.emptyDeviceInfo = function () {
     return { screenW: 0, screenH: 0, innerW: 0, innerH: 0, dpr: 0, physW: 0, physH: 0, aspect: '', orientation: '', refreshHz: 0, ua: '', platform: '', lang: '', tz: '', referrer: '', netType: '', downlink: 0 };
+  };
+
+  /* ── 제재 · 운영 기록 (moderationLogs — append-only, 수정·삭제 불가) ── */
+  Q.logModeration = async function (event, extra) {
+    extra = extra || {};
+    if (!fb.ready || !fb.db) return;
+    try {
+      const cur = fb.auth && fb.auth.currentUser;
+      const rec = {
+        event: String(event).slice(0, 40),
+        actorUid: String((cur && cur.uid) || extra.actorUid || '').slice(0, 128),
+        actorEmail: String((cur && cur.email) || extra.actorEmail || '').slice(0, 160),
+        actorRole: ['admin', 'subadmin', 'user'].indexOf(extra.actorRole) >= 0 ? extra.actorRole : 'user',
+        targetUid: String(extra.targetUid || '').slice(0, 128),
+        targetEmail: String(extra.targetEmail || '').slice(0, 160),
+        targetIp: String(extra.targetIp || '').slice(0, 64),
+        outcome: extra.outcome === 'fail' ? 'fail' : 'ok',
+        detail: String(extra.detail || '').slice(0, 500),
+        ts: Q.serverTs(),
+      };
+      await fb.db.ref('moderationLogs').push(rec);
+    } catch (e) { /* 기록 실패가 본 작업을 막지 않는다 */ }
   };
 
   /* ── 로그 기록 (스키마는 database.rules.json 과 1:1) ─────────────────── */

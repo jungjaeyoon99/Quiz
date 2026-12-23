@@ -180,19 +180,38 @@
         redirectToAdmin();
         return;
       }
-      // users/{uid} 와 signupPending/{uid} 는 한 번의 멀티패스 업데이트로 함께 만든다.
-      // 그래야 두 레코드의 createdAt(ServerValue.TIMESTAMP)이 같은 서버 시각으로 기록되고,
-      // 나중에 부관리자가 승인할 때 users.createdAt === signupPending.createdAt (규칙의 createdAt 불변 검사)이 성립한다.
-      await Q.fb.db.ref().update({
-        ['users/' + user.uid]: {
-          email: emailVal, name: name, status: 'pending', createdAt: ts, updatedAt: ts, deleted: false,
-        },
-        ['signupPending/' + user.uid]: {
-          email: emailVal, name: name, status: 'pending', createdAt: ts, updatedAt: ts, deleted: false,
-        },
-      });
-      // 부관리자 승인 대기 목록 인덱스(uid → true, write-once). admin 레코드 은닉을 위해 일반 가입자만 기록한다.
-      try { await Q.fb.db.ref('signupQueue/' + user.uid).set(true); } catch (_) { /* best-effort */ }
+      // 회원가입 자동 승인(관리자 전용 토글 settings/autoApproveSignup)이 켜져 있으면
+      // 승인 대기 없이 곧바로 status:'approved' + autoApproved:true 로 만든다.
+      // (끄져 있거나 쓰기가 거부되면 기존 pending 대기 흐름으로 떨어진다)
+      let autoApproveOn = false;
+      try { autoApproveOn = (await Q.fb.db.ref('settings/autoApproveSignup').once('value')).val() === true; } catch (_) { autoApproveOn = false; }
+      let autoApproved = false;
+      if (autoApproveOn) {
+        try {
+          await Q.fb.db.ref('users/' + user.uid).set({
+            email: emailVal, name: name, status: 'approved', autoApproved: true, createdAt: ts, updatedAt: ts, deleted: false,
+          });
+          autoApproved = true;
+        } catch (err) {
+          if (!err || err.code !== 'PERMISSION_DENIED') throw err;
+          autoApproved = false; // 토글이 막 꺼진 경우 등 — pending 흐름으로 폴백
+        }
+      }
+      if (!autoApproved) {
+        // users/{uid} 와 signupPending/{uid} 는 한 번의 멀티패스 업데이트로 함께 만든다.
+        // 그래야 두 레코드의 createdAt(ServerValue.TIMESTAMP)이 같은 서버 시각으로 기록되고,
+        // 나중에 부관리자가 승인할 때 users.createdAt === signupPending.createdAt (규칙의 createdAt 불변 검사)이 성립한다.
+        await Q.fb.db.ref().update({
+          ['users/' + user.uid]: {
+            email: emailVal, name: name, status: 'pending', createdAt: ts, updatedAt: ts, deleted: false,
+          },
+          ['signupPending/' + user.uid]: {
+            email: emailVal, name: name, status: 'pending', createdAt: ts, updatedAt: ts, deleted: false,
+          },
+        });
+        // 부관리자 승인 대기 목록 인덱스(uid → true, write-once). admin 레코드 은닉을 위해 일반 가입자만 기록한다.
+        try { await Q.fb.db.ref('signupQueue/' + user.uid).set(true); } catch (_) { /* best-effort */ }
+      }
       setMsg('');
       Q.logAccess('auth.signup', { outcome: 'ok' });
     } catch (err) {

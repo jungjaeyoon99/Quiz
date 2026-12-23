@@ -68,7 +68,7 @@ database.rules.json
   규칙은 모든 레코드 쓰기에 `newData.exists()` 를 요구해 admin 을 포함한 하드 삭제를 거부합니다.
 - 비밀번호 퀴즈: 내용은 `quizContent/{id}/{SHA-256(salt+비밀번호)}` 에만 저장. 원문 비밀번호는 어디에도 저장하지 않음.
   `quizContent/{id}` 목록 읽기는 admin 전용, 특정 해시 경로만 `data.exists()` 와 함께 읽힘.
-- **중요 권한 재인증**: `권한 관리`에서 `editAnyQuiz · deleteAnyQuiz · setQuizPassword · manageIpRules · approveUsers · viewLogs` 중 하나라도 바뀌면(켜짐/꺼짐) 저장 전에 관리자 비밀번호로 재인증(`reauthenticateWithCredential`)해요. 오답이면 `비밀번호가 올바르지 않아요` 인라인 오류 + `auditLogs` 에 `perm.reauth_fail` 기록, 저장은 보류돼요. 성공 시 `permission.update` 감사 로그에 `reauthenticated: true` 가 남습니다.
+- **중요 권한 재인증**: `권한 관리`에서 `editAnyQuiz · deleteAnyQuiz · setQuizPassword · manageIpRules · approveUsers · timeoutUser · banUser · viewLogs` 중 하나라도 바뀌면(켜짐/꺼짐) 저장 전에 관리자 비밀번호로 재인증(`reauthenticateWithCredential`)해요. 오답이면 `비밀번호가 올바르지 않아요` 인라인 오류 + `auditLogs` 에 `perm.reauth_fail` 기록, 저장은 보류돼요. 성공 시 `permission.update` 감사 로그에 `reauthenticated: true` 가 남습니다.
 
 ## 관리자 전용 퀴즈 공유 (보기 · 편집 · 삭제)
 
@@ -89,6 +89,29 @@ database.rules.json
 ### 슬라이드 순서 조절
 
 편집기의 슬라이드 목록에서 **↑ / ↓ 버튼** 과 **드래그 앤 드롭**(데스크톱 HTML5 드래그, 모바일·터치에서는 `⋮⋮` 핸들 드래그)으로 순서를 바꿔요. 저장하면 활성 슬라이드는 `order: 0, 1, 2, …` 로 순차 기록되고, 숨겨진 휴지통 슬라이드는 그 뒤 번호로 남아 `deletedAt/deletedBy` 가 깨지지 않아요. 공유 `보기` 전용 편집기에서는 버튼·드래그가 모두 비활성화돼요.
+
+#### 순서 바꾸기 방식 4단계 (사용자별 저장 · `userPreferences/{uid}/slideReorderMode`)
+
+편집기의 슬라이드 목록 위 **↕ 순서 바꾸기 방식** 셀렉트로 네 가지를 고를 수 있어요. 선택은 로그인한 사용자마다 Firebase RTDB `userPreferences/{uid} = { slideReorderMode, updatedAt }` 에 저장되고, 리로드·다른 기기에서도 그대로 불러와요(규칙: 본인 또는 관리자만 읽기/쓰기, 엄격 enum `both | buttons | drag | off`, `updatedAt === now`, 하드 삭제 불가).
+
+| 값 | 동작 |
+| --- | --- |
+| `both` (기본) | ↑ ↓ 버튼 + 드래그 앤 드롭(⋮⋮) 모두 사용 |
+| `buttons` | ↑ ↓ 버튼만 — ⋮⋮ 숨김, 드래그 비활성 |
+| `drag` | 드래그만 — ⋮⋮ 표시, ↑ ↓ 버튼 숨김 |
+| `off` | 순서 바꾸기 끄기 — 둘 다 숨김 + 드래그/클릭 잠금 |
+
+관리자 · 부관리자 · 승인된 사용자(공유 `편집` 받은 사람 포함) 모두 사용할 수 있고, 공유 `보기` 전용은 설정과 무관하게 항상 읽기 전용으로 잠겨요.
+
+## 회원가입 자동 승인 · 제재(타임아웃 · 차단)
+
+- **회원가입 자동 승인** (`settings/autoApproveSignup`): `회원가입 승인` 탭의 스위치 — **관리자 전용**(규칙에서도 admin 외 거부, boolean, 하드 삭제 불가). 켜면 새 가입이 승인 없이 바로 `users/{uid} = { status:'approved', autoApproved:true }` 로 만들어지고 `signupPending/signupQueue` 는 건너뛰어 대기 배지가 정확하게 유지돼요. 끄면 기존 승인 대기 흐름 그대로예요. 토글할 때마다 `auditLogs`(`settings.update`) + `moderationLogs`(`autoApprove.toggle`) 에 기록돼요.
+- **사용자 제재 상태** (`userModeration/{uid}`): `banned · banReason · banBy · banAt · banUntil · timeoutUntil · timeoutReason · timeoutBy · timeoutAt · updatedAt · updatedBy`. 본인은 자기 기록만 읽을 수 있고 쓰기는 절대 불가, 목록은 관리자만 읽어요. **admin 역할 계정은 누구도 차단·타임아웃할 수 없어요**(쓰기·검증 이중 차단).
+- **적용 중인 사용자는 규칙에서 막혀요**: 차단(`banned === true && (banUntil === 0 || banUntil > now)`) 또는 타임아웃(`timeoutUntil > now`)인 계정은 `quizzes` · `quizContent` 쓰기(저장 · 게시 · 슬라이드 저장)가 `PERMISSION_DENIED` 로 거부되고, `/admin/` 상단 배너에 사유 · 남은 시간 · 해제 예정이 표시돼요. 만료되거나 해제되면 바로 다시 저장할 수 있어요(배너는 실시간으로 사라져요).
+- **관리자 콘솔 도구** (`회원가입 승인 · 사용자 관리` 탭): `🔎 계정 찾기`(이메일/UID), `⏳ 타임아웃`(10분 · 30분 · 1시간 · 1일 + 직접 입력 분/시간 + 사유), `⛔ 계정 차단`(1일 · 7일 · 영구 + 직접 입력 + 사유), `활성 타임아웃 · 차단 목록`(남은 시간 · 사유 · 발급자 + 빠른 해제), 3단계 상태 전환(승인 ↔ 대기 ↔ 거절), 휴지통/복구.
+- **IP 차단 확장** (`ipRules`): 항목에 `reason` · `expiresAt`(0 = 무기한) 선택 필드가 추가됐고, 접속 로그의 `이 IP 차단` 버튼은 기간·사유를 묻는 모달을 열어요. `/play/` 는 만료된 차단 항목을 무시해요.
+- **제재 · 운영 기록** (`moderationLogs`): `timeout.set/clear · ban.set/clear · ipban.set/clear · autoApprove.toggle · status.flip` — **append-only(수정·삭제 불가)**, 읽기는 관리자 또는 `viewLogs` 권한. `접속 · 운영 로그` 탭의 `제재 기록` 세그먼트에서 볼 수 있어요.
+- **위임 권한**: `권한 관리` 매트릭스에 `timeoutUser`(이용 제한) · `banUser`(계정 차단/해제) 가 추가됐어요(기본 OFF, admin 고정 ON, 계층 불변식 적용, 변경 시 재인증). 비관리자는 일반 사용자(user 역할) 계정만, 위임받은 해당 권한 범위에서만 다룰 수 있고 admin·부관리자 계정은 절대 불가예요.
 
 ## 기본 폰트
 

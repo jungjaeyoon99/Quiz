@@ -94,6 +94,19 @@ body.admin-page { min-height: 100vh; }
 .slide-row .ops .btn:disabled { opacity: .28; cursor: not-allowed; }
 .slide-list.readonly .slide-row { cursor: default; }
 .slide-list.readonly .drag-handle { opacity: .25; }
+.slide-list.reorder-no-drag .slide-row { cursor: default; }
+
+/* ── 순서 바꾸기 모드 셀렉터 ── */
+.reorder-mode-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+.reorder-mode-bar select { min-width: 190px; }
+.reorder-mode-bar select:disabled { opacity: .55; cursor: not-allowed; }
+
+/* ── 제재(차단·타임아웃) 안내 배너 ── */
+.mod-banner { margin-bottom: 14px; padding: 12px 14px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); background: color-mix(in srgb, var(--danger) 10%, var(--surface)); color: var(--ink); font-size: 13px; line-height: 1.6; }
+.mod-card { margin-bottom: 14px; }
+.acct-card { margin-top: 6px; }
+.mod-err { min-height: 16px; font-size: 12.5px; font-weight: 700; color: var(--danger); }
+.mod-row { align-items: center; }
 
 /* ── 관리자 전용 퀴즈 공유 모달 ────────────────────────────────────────── */
 .share-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }

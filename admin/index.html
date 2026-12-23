@@ -9,9 +9,9 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext x='32' y='48' font-size='44' text-anchor='middle'%3E🎯%3C/text%3E%3C/svg%3E" />
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard-dynamic-subset.css" />
-<link rel="stylesheet" href="../css/base.css?v=20261223a" />
-<link rel="stylesheet" href="../css/overlay.css?v=20261223a" />
-<link rel="stylesheet" href="../css/admin.css?v=20261223a" />
+<link rel="stylesheet" href="../css/base.css?v=20261224a" />
+<link rel="stylesheet" href="../css/overlay.css?v=20261224a" />
+<link rel="stylesheet" href="../css/admin.css?v=20261224a" />
 </head>
 <body class="admin-page">
 
@@ -102,6 +102,9 @@
   </div>
 
   <main class="wrap admin-main">
+    <!-- 제재(차단·타임아웃) 적용 중 안내 배너 -->
+    <div id="modBanner" class="mod-banner" role="alert" hidden></div>
+
     <!-- 퀴즈 관리 -->
     <section id="tab-quizzes" class="tab-panel" role="tabpanel">
       <div id="quizListView">
@@ -202,6 +205,16 @@
                   <button class="btn btn-sm" id="edAddSlideBtn" type="button">+ 슬라이드 추가</button>
                 </div>
               </div>
+              <div class="reorder-mode-bar" id="edReorderModeBar">
+                <label class="small" for="edReorderMode" style="font-weight:700;">↕ 순서 바꾸기 방식</label>
+                <select id="edReorderMode" class="input input-sm" aria-label="슬라이드 순서 바꾸기 방식">
+                  <option value="both">버튼 + 드래그 앤 드롭</option>
+                  <option value="buttons">↑ ↓ 버튼만</option>
+                  <option value="drag">드래그 앤 드롭만</option>
+                  <option value="off">순서 바꾸기 끄기</option>
+                </select>
+                <span class="small muted" id="edReorderModeHint"></span>
+              </div>
               <p class="small muted" id="edOrderHint" style="margin-bottom:8px;">⋮⋮ 핸들을 드래그하거나 ↑ ↓ 버튼으로 슬라이드 순서를 바꿀 수 있어요. 저장하면 0, 1, 2… 순서로 기록돼요.</p>
               <div class="slide-list" id="edSlideList"></div>
             </div>
@@ -277,10 +290,10 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
 <script src="../js/firebase-config.js"></script>
 <script src="../js/qrcode-generator.js"></script>
-<script src="../js/common.js?v=20261223a"></script>
-<script src="../js/presets.js?v=20261223b"></script>
-<script src="../js/overlay.js?v=20261223a"></script>
-<script src="../js/pptx.js?v=20261223a"></script>
-<script src="../js/admin.js?v=20261223b"></script>
+<script src="../js/common.js?v=20261224a"></script>
+<script src="../js/presets.js?v=20261224a"></script>
+<script src="../js/overlay.js?v=20261224a"></script>
+<script src="../js/pptx.js?v=20261224a"></script>
+<script src="../js/admin.js?v=20261224a"></script>
 </body>
 </html>
