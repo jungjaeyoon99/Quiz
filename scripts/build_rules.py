@@ -74,23 +74,26 @@ def can_admin(p):
     return f"({ADMIN} || {can(p)})"
 
 
+# ── 제재(userModeration) 활성 상태 ─────────────────────────────────────────
+# 차단: banned === true && (banUntil === 0(영구) || banUntil > now)
+# 타임아웃: timeoutUntil > now
+MOD_SELF = "root.child('userModeration').child(auth.uid)"
+MOD_BLOCK_CHECK = (
+    f"(({MOD_SELF}.child('banned').val() !== true || ({MOD_SELF}.child('banUntil').val() > 0 && {MOD_SELF}.child('banUntil').val() <= now)) "
+    f"&& {MOD_SELF}.child('timeoutUntil').val() <= now)"
+)
+ACTOR_NOT_BLOCKED = f"({ADMIN} || {MOD_BLOCK_CHECK})"
+
+
 def can_remote():
     """실시간 원격 제어 권한: 승인된 subadmin 중 permissions/subadmin/remoteControl === true 인 경우만.
     user 역할은 절대 불가(permissions/user/remoteControl 은 matrix 에서도 강제 false)."""
     return f"({APPROVED} && {ROLE_SUB} && root.child('permissions').child('subadmin').child('remoteControl').val() === true)"
 
 
-REMOTE_CTL = f"({ADMIN} || {can_remote()})"
-
-
-# ── 제재(userModeration) 활성 상태 ─────────────────────────────────────────
-# 차단: banned === true && (banUntil === 0(영구) || banUntil > now)
-# 타임아웃: timeoutUntil > now
-MOD_SELF = "root.child('userModeration').child(auth.uid)"
-ACTOR_NOT_BLOCKED = (
-    f"({ADMIN} || (({MOD_SELF}.child('banned').val() !== true || ({MOD_SELF}.child('banUntil').val() > 0 && {MOD_SELF}.child('banUntil').val() <= now)) "
-    f"&& {MOD_SELF}.child('timeoutUntil').val() <= now))"
-)
+# 원격 제어 컨트롤러 = ADMIN 또는 (remoteControl ON 인 승인된 subadmin && 제재(차단·타임아웃) 중이 아닐 것).
+# 차단·타임아웃된 subadmin 은 liveSessions/remoteCommands 읽기·명령 전송·세션 비활성화가 모두 막힌다.
+REMOTE_CTL = f"({ADMIN} || ({can_remote()} && {MOD_BLOCK_CHECK}))"
 AUTO_APPROVE_ON = "root.child('settings').child('autoApproveSignup').val() === true"
 ADMIN_UID_GUARD = "root.child('roles').child($uid).val() !== 'admin'"
 
@@ -1098,12 +1101,12 @@ moderationLogs = {
 
 # ── liveSessions (실시간 접속 중인 /play/ 클라이언트 세션) ─────────────────────
 # · 키: ses_ + 24자 이상 임의 문자열(추측 불가) — ^ses_[A-Za-z0-9_-]{16,48}$
-# · 읽기: ADMIN 또는 remoteControl 이 켜진 승인된 부관리자만 (부모 목록 읽기 포함).
+# · 읽기: ADMIN 또는 remoteControl 이 켜진 승인된(제재 중이 아닌) 부관리자만 (부모 목록 읽기 포함).
 # · 쓰기: newData.exists() 필수 — 하드 삭제(null)는 admin 포함 누구도 불가.
 #     (1) /play/ 클라이언트의 생성 + 하트비트/슬라이드 상태 갱신 (비로그인 게스트 포함)
 #         · 생성: joinedAt/lastSeen === now, active === true, revealed === false, slideIndex === 0,
-#           실제 존재하는 삭제되지 않은 퀴즈만, 로그인 시 viewerUid === auth.uid · viewerEmail === auth.token.email,
-#           게스트는 viewerUid/viewerEmail === ''.
+#           실제 존재하는 삭제되지 않은 '게시된' 퀴즈만 + quizTitle/templateId/ownerUid/hasPassword 는 그 퀴즈 레코드와 일치,
+#           로그인 시 viewerUid === auth.uid · viewerEmail === auth.token.email, 게스트는 viewerUid/viewerEmail === ''.
 #         · 갱신: 메타(세션ID·퀴즈·제목·템플릿·제작자·IP·시청자·joinedAt·슬라이드 수·비밀번호 여부·슬라이드 라벨) 불변,
 #           lastSeen === now, 뷰어 신원 불변(로그인 시 viewerUid === auth.uid, 게스트는 '').
 #     (2) ADMIN 또는 remoteControl 이 켜진 승인된 부관리자가 기존 세션을 active:false 로 내리는 경우만
@@ -1120,6 +1123,14 @@ SES_IMMUTABLE = [
     "viewerUid", "viewerEmail", "viewerName", "joinedAt", "slideCount", "hasPassword", "slideLabels",
 ]
 SES_EXISTING = "root.child('quizzes').child(newData.child('quizId').val())"
+# 생성 시 세션 메타는 실제 게시된 퀴즈 레코드와 일치해야 한다 — unpublished 퀴즈 존재 오라클·제목/제작자/템플릿/비밀번호 여부 스푸핑 차단.
+ses_quiz_meta = (
+    f"{SES_EXISTING}.child('published').val() === true "
+    f"&& newData.child('quizTitle').val() === {SES_EXISTING}.child('title').val() "
+    f"&& newData.child('templateId').val() === {SES_EXISTING}.child('templateId').val() "
+    f"&& newData.child('ownerUid').val() === {SES_EXISTING}.child('ownerUid').val() "
+    f"&& newData.child('hasPassword').val() === {SES_EXISTING}.child('hasPassword').val()"
+)
 ses_validate = (
     "$sessionId.matches(/" + SES_KEY_RE + "/) && newData.exists() "
     f"&& newData.hasChildren({js_arr(SES_FIELDS)}) "
@@ -1149,7 +1160,7 @@ ses_client_create = (
     "&& newData.child('revealed').val() === false "
     "&& newData.child('slideIndex').val() === 0 "
     "&& (auth != null ? (newData.child('viewerUid').val() === auth.uid && newData.child('viewerEmail').val() === auth.token.email) : (newData.child('viewerUid').val() === '' && newData.child('viewerEmail').val() === '')) "
-    f"&& {SES_EXISTING}.exists() && {SES_EXISTING}.child('deleted').val() !== true)"
+    f"&& {SES_EXISTING}.exists() && {SES_EXISTING}.child('deleted').val() !== true && {ses_quiz_meta})"
 )
 ses_client_update = (
     "(data.exists() === true "
@@ -1185,9 +1196,9 @@ liveSessions = {
 # · 부모(/remoteCommands) 읽기: ADMIN 또는 remoteControl 이 켜진 승인된 부관리자만.
 # · 자식(/remoteCommands/{sessionId}) 읽기: 정확한 추측 불가 세션 키를 아는 클라이언트만
 #   (비밀번호·퀴즈 내용·사용자 PII 없음 — 명령 종류/슬라이드 번호/발급자 라벨만).
-# · 쓰기(명령 생성): ADMIN 또는 remoteControl 이 켜진 승인된 부관리자만. 비로그인·일반 사용자·권한 꺼진 부관리자 불가.
+# · 쓰기(명령 생성): ADMIN 또는 remoteControl 이 켜진 승인된(제재 중이 아닌) 부관리자만. 비로그인·일반 사용자·권한 꺼진 부관리자 불가.
 # · append-only: data.exists() === false 에서만 생성, 수정·하드 삭제 불가(newData.exists()).
-# · issuedBy === auth.uid · issuedAt === now · 엄격 enum(type · fx) · $other validate:false.
+# · issuedBy === auth.uid · issuedByEmail === auth.token.email · issuedAt === now · 엄격 enum(type · fx) · $other validate:false.
 CMD_TYPES = ["prev", "next", "goto", "reveal", "hide", "toggleReveal", "fx", "clearFx", "cover", "end"]
 CMD_FX = ["", "mic-drop", "curtain", "curtain-open", "bubbles", "confetti", "applause"]
 CMD_FIELDS = ["cmdId", "type", "slideIndex", "fx", "issuedBy", "issuedByEmail", "issuedAt", "seq"]
@@ -1199,7 +1210,7 @@ cmd_validate = (
     "&& " + child_int("slideIndex", 0, 500) + " "
     "&& (newData.child('fx').isString() && (" + " || ".join(f"newData.child('fx').val() === '{v}'" for v in CMD_FX) + ")) "
     "&& (newData.child('issuedBy').isString() && newData.child('issuedBy').val() === auth.uid) "
-    "&& (newData.child('issuedByEmail').isString() && newData.child('issuedByEmail').val().length <= 160) "
+    "&& (newData.child('issuedByEmail').isString() && newData.child('issuedByEmail').val() === auth.token.email) "
     "&& (newData.child('issuedAt').isNumber() && newData.child('issuedAt').val() === now) "
     "&& (newData.child('seq').isNumber() && newData.child('seq').val() >= 1 && newData.child('seq').val() <= 9000000000000 && newData.child('seq').val() % 1 === 0) "
     # type ↔ fx 결합: fx 명령은 fx 값이 반드시 있어야 하고, 다른 명령은 fx 가 비어 있어야 한다

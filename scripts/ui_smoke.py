@@ -3917,6 +3917,40 @@ def main():
         no_hard_delete(play2, "(remote subadmin ON client)")
         ctx.close()
 
+        # 1b) 제재 중인 subadmin(remoteControl ON) — 타임아웃이면 탭 숨김 + 규칙 DENIED, 만료되면 다시 허용
+        #     (2026-12-24 03시 감사 라운드1: 제재 우회로 원격 제어 차단)
+        mod_rc_seed = json.loads(json.dumps(sub_on_seed))
+        mod_rc_seed["db"]["liveSessions"] = {SID_A: seed_ses(SID_A)}
+        mod_rc_seed["db"]["remoteCommands"] = {SID_A: {"cmd-seed-1": seed_cmd("cmd-seed-1")}}
+        mod_rc_seed["db"]["userModeration"] = {"uid-sub": {"banned": False, "banReason": "", "banBy": "", "banAt": 0, "banUntil": 0,
+                                                            "timeoutUntil": ms_now() + 30 * 60000, "timeoutReason": "수업 방해",
+                                                            "timeoutBy": "uid-admin", "timeoutAt": ms_now(), "updatedAt": ms_now(), "updatedBy": "uid-admin"}}
+        ctx, _st = make_context(browser, json.dumps(mod_rc_seed, ensure_ascii=False), base, uid="uid-sub", config="mock")
+        m_errs = []
+        page = open_page(ctx, m_errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#modBanner", state="visible")
+        page.wait_for_function("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab).indexOf('remote') < 0", timeout=8000)
+        tabs_mod = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("remote subadmin(ON) while timed out: 📡 tab hidden + moderation banner mentions 원격 제어", "remote" not in tabs_mod and "원격 제어" in page.inner_text("#modBanner"), str(tabs_mod))
+        clear_denied(page)
+        r_mod_s = sdk_read(page, "liveSessions")
+        r_mod_c = sdk_read(page, "remoteCommands")
+        w_mod_cmd = sdk_write_ts(page, "remoteCommands/" + SID_A + "/cmd-mod-1", {"cmdId": "cmd-mod-1", "type": "next", "slideIndex": 0, "fx": "", "issuedBy": "uid-sub", "issuedByEmail": "sub@quiz.test", "seq": 2}, {"issuedAt": 0})
+        w_mod_end = sdk_write_ts(page, "liveSessions/" + SID_A, dict(seed_ses(SID_A), active=False), {"lastSeen": 0})
+        C.check("remote subadmin(ON) timed out: liveSessions/remoteCommands reads · command send · end-session all PERMISSION_DENIED", r_mod_s == "PERMISSION_DENIED" and r_mod_c == "PERMISSION_DENIED" and w_mod_cmd == "PERMISSION_DENIED" and w_mod_end == "PERMISSION_DENIED", f"{r_mod_s}/{r_mod_c}/{w_mod_cmd}/{w_mod_end}")
+        clear_denied(page)
+        page.evaluate("window.__mockUpdate('userModeration/uid-sub', Object.assign(window.__mockGet('userModeration/uid-sub'), {timeoutUntil: Date.now() - 1000}))")
+        page.wait_for_function("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab).indexOf('remote') >= 0", timeout=8000)
+        page.click("#adminTabs .tab[data-tab='remote']")
+        page.wait_for_selector("#remoteList .remote-row[data-session-id='" + SID_A + "']", timeout=8000)
+        w_mod_ok = sdk_write_ts(page, "remoteCommands/" + SID_A + "/cmd-mod-2", {"cmdId": "cmd-mod-2", "type": "next", "slideIndex": 0, "fx": "", "issuedBy": "uid-sub", "issuedByEmail": "sub@quiz.test", "seq": 3}, {"issuedAt": 0})
+        C.check("remote subadmin(ON): after timeout expiry the 📡 tab returns, session list loads and command send ALLOWED again", w_mod_ok == "ALLOW" and page.locator("#remoteList .remote-row[data-session-id='" + SID_A + "']").count() == 1, w_mod_ok)
+        clear_denied(page)
+        C.check("remote subadmin(ON) moderation-guard session: 0 console errors", len(m_errs) == 0, " | ".join(m_errs[:2]))
+        ctx.close()
+
         # 2) subadmin remoteControl OFF → 탭 없음 + 규칙 DENIED (목록·세션 읽기 · 명령 쓰기 · 세션 비활성화)
         base_off_seed = json.loads(seed_json)
         base_off_seed["db"]["permissions"]["subadmin"]["remoteControl"] = False

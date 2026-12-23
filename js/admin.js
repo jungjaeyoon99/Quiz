@@ -76,6 +76,12 @@
     now = now || Date.now();
     return !!(m && Number(m.timeoutUntil || 0) > now);
   }
+  /* 내 계정에 차단·타임아웃이 적용 중인지 (규칙의 ACTOR_NOT_BLOCKED 와 동일 조건) */
+  function amModerated() {
+    const m = S.myModeration;
+    const now = Date.now();
+    return isBanActive(m, now) || isTimeoutActive(m, now);
+  }
   function issuerLabel(uid) {
     if (!uid) return '—';
     const u = S.usersById && S.usersById[uid];
@@ -101,12 +107,12 @@
     let html = '';
     if (banned) {
       const until = Number(m.banUntil || 0);
-      html += '⛔ <strong>계정이 차단되어 퀴즈 저장·게시가 막혀 있어요.</strong> 사유: ' + Q.esc(m.banReason || '—') +
+      html += '⛔ <strong>계정이 차단되어 퀴즈 저장·게시와 원격 제어가 막혀 있어요.</strong> 사유: ' + Q.esc(m.banReason || '—') +
         (until > 0 ? ' · 해제 예정 ' + Q.esc(Q.fmtTsFull(until)) : ' · 영구 차단');
     }
     if (timed) {
       if (html) html += '<br />';
-      html += '⏳ <strong>이용이 제한(타임아웃)되어 퀴즈 저장·게시가 막혀 있어요.</strong> 남은 시간: ' +
+      html += '⏳ <strong>이용이 제한(타임아웃)되어 퀴즈 저장·게시와 원격 제어가 막혀 있어요.</strong> 남은 시간: ' +
         Q.esc(Q.fmtRemaining(Number(m.timeoutUntil || 0) - now)) + ' (~' + Q.esc(Q.fmtTsFull(Number(m.timeoutUntil || 0))) + ') · 사유: ' + Q.esc(m.timeoutReason || '—');
     }
     node.innerHTML = html;
@@ -270,6 +276,8 @@
       modSelfHandler = (snap) => {
         S.myModeration = snap.val() || null;
         applyModerationBanner();
+        // 제재가 걸리거나 풀리면 원격 제어 탭 접근 가능 여부가 바로 바뀐다 (규칙의 제재 가드와 동기화).
+        if (S.ready) applyTabVisibility();
       };
       modSelfRef.on('value', modSelfHandler);
     }
@@ -311,7 +319,7 @@
     const p = S.perms || {};
     return {
       quizzes: S.isAdmin || S.hasShares === true || ['viewQuizzes', 'createQuiz', 'editOwnQuiz', 'deleteOwnQuiz', 'editAnyQuiz', 'deleteAnyQuiz'].some((k) => p[k] === true),
-      remote: S.isAdmin || (S.role === 'subadmin' && p.remoteControl === true),
+      remote: S.isAdmin || (S.role === 'subadmin' && p.remoteControl === true && !amModerated()),
       permissions: S.isAdmin,
       users: S.isAdmin || p.approveUsers === true,
       ip: S.isAdmin || p.manageIpRules === true,
@@ -2318,7 +2326,7 @@
       ((timeouts.length + bans.length)
         ? '<div class="list-box" id="modActiveList">' + timeouts.map((m) => row(m, 'timeout')).join('') + bans.map((m) => row(m, 'ban')).join('') + '</div>'
         : '<p class="small muted" id="modActiveList">지금 타임아웃이나 차단 중인 계정이 없어요.</p>') +
-      '<p class="small muted" style="margin-top:8px;">관리자 계정은 차단·타임아웃할 수 없어요. 적용 중인 사용자는 퀴즈 저장·게시가 규칙에서 막혀요.</p>' +
+      '<p class="small muted" style="margin-top:8px;">관리자 계정은 차단·타임아웃할 수 없어요. 적용 중인 사용자는 퀴즈 저장·게시와 원격 제어가 규칙에서 막혀요.</p>' +
     '</div>';
   }
 
@@ -2373,7 +2381,7 @@
     const label = email || uid;
     const m = Q.openModal(
       '<div class="modal-head"><h2>⏳ 이용 제한(타임아웃) · ' + Q.esc(label) + '</h2></div>' +
-      '<p class="small muted">지정한 시간 동안 이 사용자는 퀴즈 저장·게시가 막혀요.</p>' +
+      '<p class="small muted">지정한 시간 동안 이 사용자는 퀴즈 저장·게시(및 원격 제어)가 막혀요.</p>' +
       '<label class="field"><span>기간</span><select id="toPreset" class="input">' +
         '<option value="10">10분</option><option value="30" selected>30분</option><option value="60">1시간</option><option value="1440">1일 (24시간)</option><option value="custom">직접 입력 (분 / 시간)</option>' +
       '</select></label>' +
@@ -2414,7 +2422,7 @@
     const label = email || uid;
     const m = Q.openModal(
       '<div class="modal-head"><h2>⛔ 계정 차단 · ' + Q.esc(label) + '</h2></div>' +
-      '<p class="small muted">차단된 계정은 퀴즈 저장·게시가 막혀요. 기간이 지나면 자동으로 풀려요.</p>' +
+      '<p class="small muted">차단된 계정은 퀴즈 저장·게시(및 원격 제어)가 막혀요. 기간이 지나면 자동으로 풀려요.</p>' +
       '<label class="field"><span>기간</span><select id="banPreset" class="input">' +
         '<option value="1440">1일 (24시간)</option><option value="10080">7일</option><option value="0" selected>영구</option><option value="custom">직접 입력 (분 / 시간)</option>' +
       '</select></label>' +
@@ -3143,7 +3151,7 @@
   let remoteRef = null, remoteHandler = null;
 
   function canRemoteControl() {
-    return !!(S.isAdmin || (S.role === 'subadmin' && S.perms && S.perms.remoteControl === true));
+    return !!(S.isAdmin || (S.role === 'subadmin' && S.perms && S.perms.remoteControl === true && !amModerated()));
   }
   function rcActive(s, now) {
     if (!s) return false;

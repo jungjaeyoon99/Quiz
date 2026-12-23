@@ -2102,6 +2102,24 @@ check('liveSessions hard delete (null) DENIED for admin & subadmin-ON', (functio
   const r = makeRoot({ perms: MATRIX(Object.assign({}, P_OFF, { remoteControl: true }), P_OFF), mutate: (rr) => { rr.liveSessions = { [SES_ID]: mkSes() }; } });
   return tryWrite(r, 'uid-admin', 'liveSessions/' + SES_ID, null) === false && tryWrite(r, 'uid-subadmin', 'liveSessions/' + SES_ID, null) === false && tryWrite(r, null, 'liveSessions/' + SES_ID, null) === false;
 })());
+/* 2026-12-24 03시 감사 라운드1: 컨트롤러 규칙에 제재 차단(ACTOR_NOT_BLOCKED) + 생성 메타는 실제 게시된 퀴즈 레코드와 일치해야 한다 */
+check('liveSessions + remoteCommands controller rules require ACTOR_NOT_BLOCKED (banned/timed-out subadmin cannot read sessions, send commands or end sessions)', (function () {
+  const w = R.liveSessions.$sessionId['.write'];
+  const rc = R.remoteCommands.$sessionId.$cmdId['.write'];
+  return [R.liveSessions['.read'], R.liveSessions.$sessionId['.read'], R.remoteCommands['.read']].every((x) => typeof x === 'string' && x.includes("root.child('userModeration').child(auth.uid)") && x.includes("child('timeoutUntil').val() <= now") && x.includes("child('banned').val() !== true")) &&
+    w.includes("root.child('userModeration').child(auth.uid)") && rc.includes("root.child('userModeration').child(auth.uid)");
+})());
+check('liveSessions create requires the quiz to be PUBLISHED and quizTitle/templateId/ownerUid/hasPassword to equal the quiz record (no spoofing / no unpublished-quiz oracle)', (function () {
+  const w = R.liveSessions.$sessionId['.write'];
+  const q = "root.child('quizzes').child(newData.child('quizId').val())";
+  return w.includes(q + ".child('published').val() === true") &&
+    w.includes("newData.child('quizTitle').val() === " + q + ".child('title').val()") &&
+    w.includes("newData.child('templateId').val() === " + q + ".child('templateId').val()") &&
+    w.includes("newData.child('ownerUid').val() === " + q + ".child('ownerUid').val()") &&
+    w.includes("newData.child('hasPassword').val() === " + q + ".child('hasPassword').val()");
+})());
+check('remoteCommands validate binds issuedByEmail to auth.token.email (no spoofed issuer e-mail)', typeof R.remoteCommands.$sessionId.$cmdId['.validate'] === 'string' &&
+  R.remoteCommands.$sessionId.$cmdId['.validate'].includes("newData.child('issuedByEmail').val() === auth.token.email"));
 
 /* 역할별 매트릭스 */
 function rcRoot(opts) {
@@ -2124,6 +2142,62 @@ const R_RC_SUB_ON = rcRoot({ perms: MATRIX(RC_SUB_ON, P_OFF) });
 const R_RC_SUB_OFF = rcRoot({ perms: MATRIX(P_OFF, P_OFF) });
 const R_RC_USER_CORRUPT = rcRoot({ perms: MATRIX(P_OFF, RC_SUB_ON_USER_TRY) }); // corrupted matrix: user.remoteControl true
 const R_RC_ADMIN = rcRoot({});
+/* 2026-12-24 03시 감사 라운드1 — 생성 메타 바인딩 회귀 검증 */
+const RC_NEW_ID = 'ses_cccccccccccccccccccccccc';
+const RC_NEW_ID2 = 'ses_dddddddddddddddddddddddd';
+function rcCreate(root, uid, over) {
+  const acting = uid || '';
+  const email = uid === 'uid-admin' ? 'admin@quiz.test' : uid === 'uid-subadmin' ? 'sub@quiz.test' : uid === 'uid-user' ? 'user@quiz.test' : (uid ? uid + '@quiz.test' : '');
+  const id = (over && over.sessionId) || RC_NEW_ID;
+  return tryWrite(root, uid, 'liveSessions/' + id, mkSes(Object.assign({ sessionId: id, viewerUid: acting, viewerEmail: acting ? email : '', viewerName: '', joinedAt: NOW, lastSeen: NOW }, over || {})));
+}
+check('liveSessions create: guest session for an UNPUBLISHED quiz (quiz-user) is DENIED', rcCreate(R_RC_ADMIN, null, { quizId: 'quiz-user', quizTitle: '몸으로 말해요', templateId: 'charades', ownerUid: 'uid-user' }) === false);
+check('liveSessions create: spoofed quizTitle DENIED', rcCreate(R_RC_ADMIN, null, { quizTitle: '지난 시험 정답' }) === false && rcCreate(R_RC_ADMIN, null, { quizId: 'quiz-admin', quizTitle: '몸으로 말해요' }) === false);
+check('liveSessions create: spoofed templateId DENIED', rcCreate(R_RC_ADMIN, null, { templateId: 'charades' }) === false);
+check('liveSessions create: spoofed ownerUid DENIED', rcCreate(R_RC_ADMIN, null, { ownerUid: 'uid-subadmin' }) === false);
+check('liveSessions create: spoofed hasPassword DENIED', rcCreate(R_RC_ADMIN, null, { hasPassword: true }) === false);
+check('liveSessions create: matching quiz metadata ALLOWED for guest and logged-in viewer (baseline)', rcCreate(R_RC_ADMIN, null) === true && rcCreate(R_RC_ADMIN, 'uid-user') === true && rcCreate(R_RC_ADMIN, 'uid-admin', { sessionId: RC_NEW_ID2 }) === true);
+/* 2026-12-24 03시 감사 라운드1 — 제재(차단/타임아웃) 중인 subadmin 컨트롤러 차단 회귀 검증 */
+function rcModRoot(mod) {
+  return rcRoot({ perms: MATRIX(RC_SUB_ON, P_OFF), mutate: (rr) => { if (mod) rr.userModeration['uid-subadmin'] = clone(mod); } });
+}
+check('moderation × remote: BANNED subadmin (remoteControl ON) is DENIED liveSessions reads, remoteCommands listing, command send and end-session', (function () {
+  const r = rcModRoot(MOD_BAN);
+  const endRec = Object.assign(clone(r.liveSessions[SES_ID]), { lastSeen: NOW, active: false });
+  const cmd = mkCmd({ cmdId: 'cmd-mod-1', issuedBy: 'uid-subadmin', issuedByEmail: 'sub@quiz.test' });
+  return canReadPath(r, 'uid-subadmin', 'liveSessions') === false && canReadPath(r, 'uid-subadmin', 'liveSessions/' + SES_ID) === false &&
+    canReadPath(r, 'uid-subadmin', 'remoteCommands') === false &&
+    tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-mod-1', cmd) === false &&
+    tryWrite(r, 'uid-subadmin', 'liveSessions/' + SES_ID, endRec) === false;
+})());
+check('moderation × remote: TIMED-OUT subadmin (remoteControl ON) is DENIED the same remote-control reads/writes', (function () {
+  const r = rcModRoot(MOD_TIMEOUT);
+  const endRec = Object.assign(clone(r.liveSessions[SES_ID]), { lastSeen: NOW, active: false });
+  const cmd = mkCmd({ cmdId: 'cmd-mod-2', issuedBy: 'uid-subadmin', issuedByEmail: 'sub@quiz.test' });
+  return canReadPath(r, 'uid-subadmin', 'liveSessions') === false && canReadPath(r, 'uid-subadmin', 'liveSessions/' + SES_ID) === false &&
+    canReadPath(r, 'uid-subadmin', 'remoteCommands') === false &&
+    tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-mod-2', cmd) === false &&
+    tryWrite(r, 'uid-subadmin', 'liveSessions/' + SES_ID, endRec) === false;
+})());
+check('moderation × remote: after ban expiry / timeout expiry (or unban) the subadmin can control again; healthy subadmin allowed (baseline)', (function () {
+  const banExp = rcModRoot(Object.assign(clone(MOD_BAN), { banUntil: NOW - 1000 }));
+  const toExp = rcModRoot(Object.assign(clone(MOD_TIMEOUT), { timeoutUntil: NOW - 1 }));
+  const unban = rcModRoot(Object.assign(clone(MOD_BAN), { banned: false, banReason: '', banBy: '', banAt: 0, banUntil: 0 }));
+  const healthy = rcModRoot(null);
+  const cmd = (r, id) => mkCmd({ cmdId: id, issuedBy: 'uid-subadmin', issuedByEmail: 'sub@quiz.test' });
+  return [banExp, toExp, unban, healthy].every((r) => canReadPath(r, 'uid-subadmin', 'liveSessions') === true &&
+    canReadPath(r, 'uid-subadmin', 'remoteCommands') === true &&
+    tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-ok-x', cmd(r, 'cmd-ok-x')) === true &&
+    tryWrite(r, 'uid-subadmin', 'liveSessions/' + SES_ID, Object.assign(clone(r.liveSessions[SES_ID]), { lastSeen: NOW, active: false })) === true);
+})());
+check('moderation × remote: ADMIN is never blocked even if a stray moderation record exists for the admin uid', (function () {
+  const r = rcRoot({ mutate: (rr) => { rr.userModeration['uid-admin'] = clone(MOD_BAN); } });
+  return canReadPath(r, 'uid-admin', 'liveSessions') === true && tryWrite(r, 'uid-admin', 'remoteCommands/' + SES_ID + '/cmd-adm-x', mkCmd({ cmdId: 'cmd-adm-x', issuedBy: 'uid-admin', issuedByEmail: 'admin@quiz.test' })) === true;
+})());
+check('moderation × remote: banned subadmin still cannot control when permissions matrix is corrupted to give user.remoteControl (never delegated)', (function () {
+  const r = rcRoot({ perms: MATRIX(P_OFF, Object.assign({}, P_OFF, { remoteControl: true })), mutate: (rr) => { rr.userModeration['uid-subadmin'] = clone(MOD_BAN); } });
+  return canReadPath(r, 'uid-subadmin', 'liveSessions') === false && tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-mod-3', mkCmd({ cmdId: 'cmd-mod-3', issuedBy: 'uid-subadmin', issuedByEmail: 'sub@quiz.test' })) === false;
+})());
 
 function rcProbe(root, uid) {
   const acting = uid || 'nobody';
@@ -2265,6 +2339,12 @@ check('escalation: pending subadmin (not approved) with matrix ON cannot read se
 check('escalation: soft-deleted subadmin with matrix ON is DENIED', (function () {
   const r = rcRoot({ perms: MATRIX(RC_SUB_ON, P_OFF), mutate: (rr) => { rr.users['uid-subadmin'].deleted = true; } });
   return canReadPath(r, 'uid-subadmin', 'liveSessions') === false && tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-d', mkCmd({ cmdId: 'cmd-d', issuedBy: 'uid-subadmin', issuedByEmail: 'sub@quiz.test' })) === false;
+})());
+check('escalation: remote controller cannot spoof issuedByEmail — must equal auth.token.email (admin e-mail / empty DENIED, own e-mail ALLOWED)', (function () {
+  const r = R_RC_SUB_ON;
+  return tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-mail-1', mkCmd({ cmdId: 'cmd-mail-1', type: 'next', issuedBy: 'uid-subadmin', issuedByEmail: 'admin@quiz.test' })) === false &&
+    tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-mail-2', mkCmd({ cmdId: 'cmd-mail-2', type: 'next', issuedBy: 'uid-subadmin', issuedByEmail: '' })) === false &&
+    tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-mail-3', mkCmd({ cmdId: 'cmd-mail-3', type: 'next', issuedBy: 'uid-subadmin', issuedByEmail: 'sub@quiz.test' })) === true;
 })());
 
 /* ═══════════════════════════════════════════════════════════════════════════
