@@ -54,10 +54,16 @@ check('roles has no write expression anywhere', typeof R.roles['.write'] === 'bo
 check('roles/$uid .validate restricts to admin|subadmin|user', typeof R.roles.$uid['.validate'] === 'string' &&
   R.roles.$uid['.validate'].includes("'admin'") && R.roles.$uid['.validate'].includes("'subadmin'") && R.roles.$uid['.validate'].includes("'user'"));
 
-const PERM_KEYS = ['viewQuizzes', 'createQuiz', 'editOwnQuiz', 'deleteOwnQuiz', 'editAnyQuiz', 'deleteAnyQuiz', 'setQuizPassword', 'manageIpRules', 'approveUsers', 'timeoutUser', 'banUser', 'viewLogs'];
+const PERM_KEYS = ['viewQuizzes', 'createQuiz', 'editOwnQuiz', 'deleteOwnQuiz', 'editAnyQuiz', 'deleteAnyQuiz', 'setQuizPassword', 'manageIpRules', 'approveUsers', 'timeoutUser', 'banUser', 'viewLogs', 'remoteControl'];
 check('permissions.admin each key locked true via strict literal validate (newData.val() === true)', PERM_KEYS.every((k) => R.permissions.admin[k] && R.permissions.admin[k]['.validate'] === 'newData.val() === true'));
-check('permissions.subadmin has all 12 keys', PERM_KEYS.every((k) => R.permissions.subadmin[k] && R.permissions.subadmin[k]['.validate'] === 'newData.isBoolean()'));
-check('permissions.user has all 12 keys', PERM_KEYS.every((k) => R.permissions.user[k] && R.permissions.user[k]['.validate'] === 'newData.isBoolean()'));
+check('permissions.subadmin has all 13 keys', PERM_KEYS.every((k) => R.permissions.subadmin[k] && R.permissions.subadmin[k]['.validate'] === 'newData.isBoolean()'));
+check('permissions.user has all 13 keys', PERM_KEYS.every((k) => R.permissions.user[k] && R.permissions.user[k]['.validate'] === 'newData.isBoolean()'));
+check('permissions matrix includes remoteControl (admin locked true, subadmin toggleable boolean, user forced false by root validate)',
+  R.permissions.admin.remoteControl && R.permissions.admin.remoteControl['.validate'] === 'newData.val() === true' &&
+  R.permissions.subadmin.remoteControl && R.permissions.subadmin.remoteControl['.validate'] === 'newData.isBoolean()' &&
+  R.permissions.user.remoteControl && R.permissions.user.remoteControl['.validate'] === 'newData.isBoolean()' &&
+  typeof R.permissions['.validate'] === 'string' && R.permissions['.validate'].includes("newData.child('user').child('remoteControl').val() !== true") &&
+  R.permissions['.write'].includes("newData.child('user').child('remoteControl').val() !== true"));
 check('permissions export is NOT in matrix (admin-only, not delegatable)',
   !('export' in R.permissions.subadmin) && !('export' in R.permissions.user) && !('export' in R.permissions.admin) &&
   R.permissions.subadmin.$other && R.permissions.subadmin.$other['.validate'] === false &&
@@ -92,6 +98,8 @@ const DELETABLE_WRITE_PATHS = [
   ['userPreferences', '$uid', '.write'],
   ['userModeration', '$uid', '.write'],
   ['moderationLogs', '$logId', '.write'],
+  ['liveSessions', '$sessionId', '.write'],
+  ['remoteCommands', '$sessionId', '$cmdId', '.write'],
 ];
 for (const p of DELETABLE_WRITE_PATHS) {
   let node = R;
@@ -948,6 +956,24 @@ function mkMLog(over) {
   return Object.assign({ event: 'timeout.set', actorUid: 'uid-admin', actorEmail: 'admin@quiz.test', actorRole: 'admin', targetUid: 'uid-user', targetEmail: 'user@quiz.test', targetIp: '', outcome: 'ok', detail: '10분 타임아웃', ts: NOW }, over || {});
 }
 const hash2 = (pw, salt) => crypto.createHash('sha256').update('quiz-content:' + salt + ':' + pw).digest('hex');
+/* ── 실시간 원격 제어 fixtures (liveSessions · remoteCommands) ── */
+const SES_ID = 'ses_0123456789abcdef01234567';
+const SES_ID2 = 'ses_fedcba9876543210fedcba98';
+function mkSes(over) {
+  return Object.assign({
+    sessionId: SES_ID, quizId: 'quiz-admin', quizTitle: '릴레이 맞히기', templateId: 'relay-quiz',
+    ownerUid: 'uid-admin', ownerLabel: 'uid-admin', ip: '203.0.113.7',
+    viewerUid: '', viewerEmail: '', viewerName: '', joinedAt: NOW - 5000, lastSeen: NOW,
+    active: true, slideIndex: 0, slideCount: 3, revealed: false, hasPassword: false,
+    slideLabels: '[{"n":1,"k":"표지","t":"릴레이 맞히기"}]',
+  }, over || {});
+}
+function mkCmd(over) {
+  return Object.assign({
+    cmdId: 'cmd-1', type: 'next', slideIndex: 0, fx: '', issuedBy: 'uid-admin', issuedByEmail: 'admin@quiz.test',
+    issuedAt: NOW, seq: 1,
+  }, over || {});
+}
 
 /* ═══════════════════════════════════════════════════════════════════════════
    5. 시뮬레이션 매트릭스
@@ -1301,7 +1327,9 @@ check('settings/security: hard delete (null) denied', tryWrite(R_U_OFF, 'uid-adm
 /* ── 5.10 계층 불변식 종합 증명 ── */
 group('hierarchy-proof');
 check('hierarchy: subadmin is never stronger than admin (admin locked all true; matrix cannot disable)', PERM_KEYS.every((k) => R.permissions.admin[k]['.validate'].includes('=== true')));
-check('hierarchy: user ALL-ON matrix is only accepted when subadmin ALL-ON too', tryWrite(R_U_OFF, 'uid-admin', 'permissions', MATRIX(P_ALL, P_ALL)) === true && tryWrite(R_U_OFF, 'uid-admin', 'permissions', MATRIX(P_OFF, P_ALL)) === false);
+const P_USER_ALL = Object.assign({}, P_ALL, { remoteControl: false });
+check('hierarchy: user ALL-delegable-ON matrix is only accepted when subadmin ALL-ON too', tryWrite(R_U_OFF, 'uid-admin', 'permissions', MATRIX(P_ALL, P_USER_ALL)) === true && tryWrite(R_U_OFF, 'uid-admin', 'permissions', MATRIX(P_OFF, P_ALL)) === false);
+check('hierarchy: user.remoteControl === true is REJECTED even when subadmin.remoteControl === true (user role never gets remote control)', tryWrite(R_U_OFF, 'uid-admin', 'permissions', MATRIX(P_ALL, P_ALL)) === false && validateOnly(R_U_OFF, 'uid-admin', 'permissions', MATRIX(P_ALL, P_ALL)) === false);
 check('hierarchy: subadmin (ALL ON) cannot write roles/permissions/users-list/logs-without-perm/export', (() => {
   let okAll = true;
   okAll = okAll && tryWrite(R_SUB_ON, 'uid-subadmin', 'roles/uid-admin', 'user') === false;
@@ -1476,6 +1504,7 @@ function adminEverywhereChecks(root, label) {
     'userQuizzes', 'userQuizzes/uid-user', 'quizShares', 'userSharedQuizzes',
     'userPreferences', 'userPreferences/uid-user', 'userModeration', 'userModeration/uid-user', 'moderationLogs',
     'accessLogs', 'auditLogs', 'ipRules', 'ipRules/global/block', 'settings', 'settings/security', 'settings/autoApproveSignup',
+    'liveSessions', 'remoteCommands',
   ];
   const deniedReads = adminReadPaths.filter((p) => canReadPath(root, 'uid-admin', p) !== true);
   check(`${label}: ADMIN reads every defined internal node (${adminReadPaths.length} paths incl. quizContent parent + password hash + signupQueue + settings root)`, deniedReads.length === 0, deniedReads.join(', '));
@@ -1524,6 +1553,8 @@ function adminEverywhereChecks(root, label) {
     'userModeration timeout user': tryWrite(r, 'uid-admin', 'userModeration/uid-user', Object.assign(clone(MOD_TIMEOUT), { timeoutBy: 'uid-admin', updatedBy: 'uid-admin' })),
     'userModeration ban user': tryWrite(r, 'uid-admin', 'userModeration/uid-user', Object.assign(clone(MOD_BAN), { banBy: 'uid-admin', updatedBy: 'uid-admin' })),
     'moderationLogs append': tryWrite(r, 'uid-admin', 'moderationLogs/ml-admin-new', mkMLog({ actorUid: 'uid-admin' })),
+    'liveSessions mark active:false (controller)': tryWrite(Object.assign(clone(r), { liveSessions: { [SES_ID]: mkSes({ viewerUid: 'uid-user', viewerEmail: 'uid-user@quiz.test', lastSeen: NOW - 1000 }) } }), 'uid-admin', 'liveSessions/' + SES_ID, Object.assign(clone(mkSes({ viewerUid: 'uid-user', viewerEmail: 'uid-user@quiz.test', joinedAt: NOW - 5000 })), { active: false, lastSeen: NOW })),
+    'remoteCommands create (controller)': tryWrite(r, 'uid-admin', 'remoteCommands/' + SES_ID + '/cmd-admin-1', mkCmd({ cmdId: 'cmd-admin-1', issuedBy: 'uid-admin' })),
   };
   const deniedWrites = Object.keys(writes).filter((k) => writes[k] !== true);
   check(`${label}: ADMIN can write/soft-delete/restore every defined internal node (${Object.keys(writes).length} write paths)`, deniedWrites.length === 0, deniedWrites.join(', '));
@@ -1533,6 +1564,7 @@ function adminEverywhereChecks(root, label) {
     ['quizContent/quiz-user/public', 'quizContent'], ['quizShares/quiz-user/uid-user2', 'quizShares'], ['userSharedQuizzes/uid-user2/quiz-user', 'userSharedQuizzes'], ['accessLogs/log-existing', 'accessLogs'], ['auditLogs/audit-existing', 'auditLogs'],
     ['ipRules/global/block/' + IP_KEY, 'ipRules'], ['settings/security', 'settings'], ['permissions', 'permissions'],
     ['settings/autoApproveSignup', 'autoApproveSignup'], ['userPreferences/uid-user', 'userPreferences'], ['userModeration/uid-user', 'userModeration'], ['moderationLogs/ml-admin-existing', 'moderationLogs'],
+    ['liveSessions/' + SES_ID, 'liveSessions'], ['remoteCommands/' + SES_ID + '/cmd-existing', 'remoteCommands'],
   ];
   const hardDenied = hardDeletes.filter(([p]) => tryWrite(root, 'uid-admin', p, null) !== false);
   check(`${label}: HARD delete (null) DENIED on every record path (${hardDeletes.length}) — soft delete only`, hardDenied.length === 0, hardDenied.map((x) => x[1]).join(', '));
@@ -2034,6 +2066,206 @@ runFeatureMatrix('feat-subadmin-OFF', FEAT_R_SUB_OFF, 'uid-subadmin', { prefSave
 runFeatureMatrix('feat-subadmin-ON', FEAT_R_SUB_ON, 'uid-subadmin', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: false, readModerationList: false, readPrefsList: false, writeModLogAutoApprove: false, writeModLogStatusFlip: false, timeoutPlainUser: true, banPlainUser: true, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: false, ipBanWithExpiry: true, quizCreate: true, quizEditOwn: false, quizContentWrite: false, quizToggleAutoApproveStruct: true });
 runFeatureMatrix('feat-admin-approved', FEAT_R_ADMIN, 'uid-admin', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: true, readModerationList: true, readPrefsList: true, writeModLogAutoApprove: true, writeModLogStatusFlip: true, timeoutPlainUser: true, banPlainUser: true, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: true, ipBanWithExpiry: true, quizCreate: true, quizEditOwn: true, quizContentWrite: true, quizToggleAutoApproveStruct: true });
 runFeatureMatrix('feat-admin-no-profile', FEAT_R_ADMIN_NOPROFILE, 'uid-admin', { prefSaveSelf: true, prefReadSelf: true, moderationReadSelf: true, toggleAutoApprove: true, readModerationList: true, readPrefsList: true, writeModLogAutoApprove: true, writeModLogStatusFlip: true, timeoutPlainUser: true, banPlainUser: true, timeoutAdminTarget: false, banAdminTarget: false, timeoutSubadminTarget: true, ipBanWithExpiry: true, quizCreate: true, quizEditOwn: true, quizContentWrite: true, quizToggleAutoApproveStruct: true });
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   5.13 실시간 원격 제어 — liveSessions · remoteCommands · permissions.remoteControl
+   ═══════════════════════════════════════════════════════════════════════════ */
+group('liveSessions');
+
+/* 구조 */
+check('liveSessions parent .read: controller-only (ADMIN or approved subadmin with remoteControl=true; no user branch)', (function () {
+  const r = R.liveSessions['.read'];
+  return typeof r === 'string' && r.includes("val() === 'admin'") && r.includes("'subadmin'") && r.includes("child('remoteControl').val() === true") && !r.includes("child('user')");
+})());
+check('liveSessions .write === false (no whole-collection overwrite) + $sessionId .write requires newData.exists() (soft only, no hard delete)',
+  R.liveSessions['.write'] === false && typeof R.liveSessions.$sessionId['.write'] === 'string' && R.liveSessions.$sessionId['.write'].includes('newData.exists()'));
+check('liveSessions/$sessionId .validate: key regex ses_ + hasChildren(all fields) + $other:false + slideIndex/slideCount integer bounds', (function () {
+  const v = R.liveSessions.$sessionId['.validate'];
+  const e = R.liveSessions.$sessionId['$other'];
+  return v.includes('$sessionId.matches(/^ses_[A-Za-z0-9_-]{16,48}$/)') && v.includes("newData.child('sessionId').val() === $sessionId") &&
+    ['sessionId', 'quizId', 'quizTitle', 'templateId', 'ownerUid', 'ownerLabel', 'ip', 'viewerUid', 'viewerEmail', 'viewerName', 'joinedAt', 'lastSeen', 'active', 'slideIndex', 'slideCount', 'revealed', 'hasPassword', 'slideLabels'].every((f) => v.includes("'" + f + "'")) &&
+    e && e['.validate'] === false && v.includes("child('slideIndex').val() <= 500") && v.includes("child('slideCount').val() <= 500") && v.includes("val().length <= 4000");
+})());
+check('liveSessions/$sessionId .write: client create branch (joinedAt/lastSeen===now, active true, revealed false, slideIndex 0, quiz exists & not deleted, viewer identity)', (function () {
+  const w = R.liveSessions.$sessionId['.write'];
+  return w.includes("data.exists() === false") && w.includes("newData.child('joinedAt').val() === now") && w.includes("newData.child('revealed').val() === false") && w.includes("newData.child('slideIndex').val() === 0") && w.includes("root.child('quizzes').child(newData.child('quizId').val()).exists()") && w.includes("viewerEmail').val() === auth.token.email") && w.includes("viewerUid').val() === ''");
+})());
+check('liveSessions/$sessionId .write: client update branch freezes metadata (sessionId/quizId/title/template/owner/ip/viewer/joinedAt/slideCount/hasPassword/slideLabels) + lastSeen===now', (function () {
+  const w = R.liveSessions.$sessionId['.write'];
+  return ['sessionId', 'quizId', 'quizTitle', 'templateId', 'ownerUid', 'ownerLabel', 'ip', 'viewerUid', 'viewerEmail', 'viewerName', 'joinedAt', 'slideCount', 'hasPassword', 'slideLabels'].every((f) => w.includes(`newData.child('${f}').val() === data.child('${f}').val()`)) && w.includes("newData.child('lastSeen').val() === now") && w.includes("auth != null ? newData.child('viewerUid').val() === auth.uid : newData.child('viewerUid').val() === ''");
+})());
+check('liveSessions/$sessionId .write: controller branch is admin / approved subadmin with remoteControl (no user branch anywhere)', (function () {
+  const w = R.liveSessions.$sessionId['.write'];
+  return w.includes("val() === 'admin'") && w.includes("'subadmin'") && w.includes("child('remoteControl').val() === true") && w.includes("child('status').val() === 'approved'") && !w.includes("child('user').child('remoteControl')");
+})());
+check('liveSessions hard delete (null) DENIED for admin & subadmin-ON', (function () {
+  const r = makeRoot({ perms: MATRIX(Object.assign({}, P_OFF, { remoteControl: true }), P_OFF), mutate: (rr) => { rr.liveSessions = { [SES_ID]: mkSes() }; } });
+  return tryWrite(r, 'uid-admin', 'liveSessions/' + SES_ID, null) === false && tryWrite(r, 'uid-subadmin', 'liveSessions/' + SES_ID, null) === false && tryWrite(r, null, 'liveSessions/' + SES_ID, null) === false;
+})());
+
+/* 역할별 매트릭스 */
+function rcRoot(opts) {
+  opts = opts || {};
+  const r = makeRoot({ perms: opts.perms });
+  r.roles['uid-viewer'] = 'user';
+  r.users['uid-viewer'] = Object.assign(clone(USER_U), { email: 'uid-viewer@quiz.test' });
+  r.permissions = opts.perms ? clone(opts.perms) : r.permissions;
+  r.liveSessions = {
+    [SES_ID]: mkSes({ viewerUid: 'uid-viewer', viewerEmail: 'uid-viewer@quiz.test', viewerName: '시청자', lastSeen: NOW - 1000 }),
+    [SES_ID2]: mkSes({ sessionId: SES_ID2, viewerUid: '', viewerEmail: '', lastSeen: NOW - 1000 }),
+  };
+  r.remoteCommands = { [SES_ID]: { 'cmd-existing': mkCmd({ cmdId: 'cmd-existing', issuedBy: 'uid-admin' }) } };
+  if (opts.mutate) opts.mutate(r);
+  return r;
+}
+const RC_SUB_ON = Object.assign({}, P_OFF, { remoteControl: true });
+const RC_SUB_ON_USER_TRY = Object.assign({}, P_OFF, { remoteControl: true });
+const R_RC_SUB_ON = rcRoot({ perms: MATRIX(RC_SUB_ON, P_OFF) });
+const R_RC_SUB_OFF = rcRoot({ perms: MATRIX(P_OFF, P_OFF) });
+const R_RC_USER_CORRUPT = rcRoot({ perms: MATRIX(P_OFF, RC_SUB_ON_USER_TRY) }); // corrupted matrix: user.remoteControl true
+const R_RC_ADMIN = rcRoot({});
+
+function rcProbe(root, uid) {
+  const acting = uid || 'nobody';
+  const email = uid === 'uid-admin' ? 'admin@quiz.test' : uid === 'uid-subadmin' ? 'sub@quiz.test' : uid === 'uid-user' ? 'user@quiz.test' : (uid ? uid + '@quiz.test' : '');
+  const vSes = root.liveSessions[SES_ID];
+  const gSes = root.liveSessions[SES_ID2];
+  const createId = 'ses_aaaaaaaaaaaaaaaaaaaaaaaa';
+  const createId2 = 'ses_bbbbbbbbbbbbbbbbbbbbbbbb';
+  return {
+    readSessionsParent: canReadPath(root, uid, 'liveSessions'),
+    readSessionsChild: canReadPath(root, uid, 'liveSessions/' + SES_ID),
+    readCommandsParent: canReadPath(root, uid, 'remoteCommands'),
+    readCommandsChild: canReadPath(root, uid, 'remoteCommands/' + SES_ID),
+    readCommandLeaf: canReadPath(root, uid, 'remoteCommands/' + SES_ID + '/cmd-existing'),
+    sendCommandNext: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-1', mkCmd({ cmdId: 'cmd-probe-1', issuedBy: acting, issuedByEmail: email })),
+    sendCommandFx: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-2', mkCmd({ cmdId: 'cmd-probe-2', type: 'fx', fx: 'mic-drop', issuedBy: acting, issuedByEmail: email })),
+    sendCommandGoto: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-3', mkCmd({ cmdId: 'cmd-probe-3', type: 'goto', slideIndex: 2, issuedBy: acting, issuedByEmail: email })),
+    sendCommandBadType: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-4', mkCmd({ cmdId: 'cmd-probe-4', type: 'eval', issuedBy: acting, issuedByEmail: email })),
+    sendCommandBadFx: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-5', mkCmd({ cmdId: 'cmd-probe-5', type: 'fx', fx: 'rm-rf', issuedBy: acting, issuedByEmail: email })),
+    sendCommandFxEmpty: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-6', mkCmd({ cmdId: 'cmd-probe-6', type: 'fx', fx: '', issuedBy: acting, issuedByEmail: email })),
+    sendCommandSpoofIssuedBy: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-7', mkCmd({ cmdId: 'cmd-probe-7', issuedBy: (uid === 'uid-admin' ? 'uid-subadmin' : 'uid-admin'), issuedByEmail: 'spoof@quiz.test' })),
+    sendCommandIssuedAtStale: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-8', mkCmd({ cmdId: 'cmd-probe-8', issuedBy: acting, issuedByEmail: email, issuedAt: NOW - 1000 })),
+    sendCommandSeqZero: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-9', mkCmd({ cmdId: 'cmd-probe-9', issuedBy: acting, issuedByEmail: email, seq: 0 })),
+    sendCommandSeqFloat: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-10', mkCmd({ cmdId: 'cmd-probe-10', issuedBy: acting, issuedByEmail: email, seq: 1.5 })),
+    sendCommandBadSlide: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-11', mkCmd({ cmdId: 'cmd-probe-11', type: 'goto', slideIndex: -1, issuedBy: acting, issuedByEmail: email })),
+    sendCommandUnknownField: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-probe-12', Object.assign(mkCmd({ cmdId: 'cmd-probe-12', issuedBy: acting, issuedByEmail: email }), { evil: 1 })),
+    sendCommandOverwrite: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-existing', mkCmd({ cmdId: 'cmd-existing', issuedBy: acting, issuedByEmail: email })),
+    sendCommandHardDelete: tryWrite(root, uid, 'remoteCommands/' + SES_ID + '/cmd-existing', null),
+    sendCommandBadSessionKey: tryWrite(root, uid, 'remoteCommands/ses_short/cmd-probe-13', mkCmd({ cmdId: 'cmd-probe-13', issuedBy: acting, issuedByEmail: email })),
+    sendCommandWholeParent: tryWrite(root, uid, 'remoteCommands', { [SES_ID]: { x: mkCmd({ cmdId: 'x', issuedBy: acting, issuedByEmail: email }) } }),
+    heartbeatGuestSession: tryWrite(root, uid, 'liveSessions/' + SES_ID2, Object.assign(clone(gSes), { lastSeen: NOW })),
+    heartbeatOwnSession: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW })),
+    stateUpdateOwnSession: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW, slideIndex: 2, revealed: true })),
+    guestClaimsAuthedSession: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW })),
+    createGuestSession: tryWrite(root, uid, 'liveSessions/' + createId, mkSes({ sessionId: createId, viewerUid: '', viewerEmail: '', viewerName: '', joinedAt: NOW, lastSeen: NOW })),
+    createAuthedSession: tryWrite(root, uid, 'liveSessions/' + createId2, mkSes({ sessionId: createId2, viewerUid: acting, viewerEmail: email, viewerName: '', joinedAt: NOW, lastSeen: NOW })),
+    createSpoofViewer: tryWrite(root, uid, 'liveSessions/' + createId, mkSes({ sessionId: createId, viewerUid: (uid === 'uid-admin' ? 'uid-viewer' : 'uid-admin'), viewerEmail: (uid === 'uid-admin' ? 'uid-viewer@quiz.test' : 'admin@quiz.test'), joinedAt: NOW, lastSeen: NOW })),
+    tamperQuizId: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW, quizId: 'quiz-user' })),
+    tamperJoinedAt: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW, joinedAt: NOW - 1 })),
+    tamperQuizTitle: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW, quizTitle: '바뀐 제목' })),
+    tamperViewerUid: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW, viewerUid: 'uid-admin' })),
+    tamperSlideLabels: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW, slideLabels: '[]' })),
+    staleLastSeen: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW - 5000, slideIndex: 1 })),
+    sessionUnknownField: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW, evil: true })),
+    sessionBadRange: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW, slideIndex: 999 })),
+    sessionHardDelete: tryWrite(root, uid, 'liveSessions/' + SES_ID, null),
+    controllerEndSession: tryWrite(root, uid, 'liveSessions/' + SES_ID, Object.assign(clone(vSes), { lastSeen: NOW, active: false })),
+    createOnDeletedQuiz: tryWrite(root, uid, 'liveSessions/' + createId, mkSes({ sessionId: createId, quizId: 'quiz-deleted', viewerUid: uid ? acting : '', viewerEmail: uid ? email : '', joinedAt: NOW, lastSeen: NOW })),
+    createNotAtStart: tryWrite(root, uid, 'liveSessions/' + createId, mkSes({ sessionId: createId, viewerUid: uid ? acting : '', viewerEmail: uid ? email : '', joinedAt: NOW, lastSeen: NOW, slideIndex: 1 })),
+    createBadKey: tryWrite(root, uid, 'liveSessions/ses_too-short', mkSes({ sessionId: 'ses_too-short', viewerUid: uid ? acting : '', viewerEmail: uid ? email : '', joinedAt: NOW, lastSeen: NOW })),
+  };
+}
+function runRcMatrix(label, root, uid, exp) {
+  const actual = rcProbe(root, uid);
+  for (const k of Object.keys(exp)) check(`${label}: ${k} → ${exp[k] ? 'ALLOW' : 'DENY'}`, actual[k] === exp[k], 'got ' + actual[k]);
+}
+const RC_EXP_COMMON_DENY = {
+  heartbeatGuestSession: false, stateUpdateOwnSession: false, guestClaimsAuthedSession: false, createAuthedSession: false,
+  createSpoofViewer: false, tamperQuizId: false, tamperJoinedAt: false, tamperQuizTitle: false, tamperViewerUid: false,
+  tamperSlideLabels: false, staleLastSeen: false, sessionUnknownField: false, sessionBadRange: false, sessionHardDelete: false,
+  sendCommandBadType: false, sendCommandBadFx: false, sendCommandFxEmpty: false, sendCommandSpoofIssuedBy: false,
+  sendCommandIssuedAtStale: false, sendCommandSeqZero: false, sendCommandSeqFloat: false, sendCommandBadSlide: false,
+  sendCommandUnknownField: false, sendCommandOverwrite: false, sendCommandHardDelete: false, sendCommandBadSessionKey: false,
+  sendCommandWholeParent: false, createOnDeletedQuiz: false, createNotAtStart: false, createBadKey: false,
+};
+
+/* 1) 비로그인 (게스트 /play/ 클라이언트) */
+group('remote-role-unauth');
+runRcMatrix('rc-unauth', R_RC_ADMIN, null, Object.assign({}, RC_EXP_COMMON_DENY, {
+  readSessionsParent: false, readSessionsChild: false, readCommandsParent: false, readCommandsChild: true, readCommandLeaf: true,
+  sendCommandNext: false, sendCommandFx: false, sendCommandGoto: false,
+  heartbeatGuestSession: true, createGuestSession: true, controllerEndSession: false,
+}));
+
+/* 2) 일반 사용자 (remoteControl OFF / 심지어 matrix 가 오염돼 user.remoteControl=true 여도 DENY) */
+group('remote-role-user');
+runRcMatrix('rc-user', R_RC_USER_CORRUPT, 'uid-user', Object.assign({}, RC_EXP_COMMON_DENY, {
+  readSessionsParent: false, readSessionsChild: false, readCommandsParent: false, readCommandsChild: true, readCommandLeaf: true,
+  sendCommandNext: false, sendCommandFx: false, sendCommandGoto: false,
+  heartbeatOwnSession: false, createGuestSession: false, createAuthedSession: true, controllerEndSession: false,
+}));
+runRcMatrix('rc-viewer-self', R_RC_SUB_OFF, 'uid-viewer', Object.assign({}, RC_EXP_COMMON_DENY, {
+  readSessionsParent: false, readSessionsChild: false, readCommandsParent: false, readCommandsChild: true, readCommandLeaf: true,
+  sendCommandNext: false, sendCommandFx: false, sendCommandGoto: false,
+  heartbeatOwnSession: true, stateUpdateOwnSession: true, guestClaimsAuthedSession: true, createAuthedSession: true, controllerEndSession: true,
+}));
+
+/* 3) 부관리자 — remoteControl OFF */
+group('remote-role-subadmin-OFF');
+runRcMatrix('rc-subadmin-OFF', R_RC_SUB_OFF, 'uid-subadmin', Object.assign({}, RC_EXP_COMMON_DENY, {
+  readSessionsParent: false, readSessionsChild: false, readCommandsParent: false, readCommandsChild: true, readCommandLeaf: true,
+  sendCommandNext: false, sendCommandFx: false, sendCommandGoto: false,
+  heartbeatGuestSession: false, createGuestSession: false, createAuthedSession: true, controllerEndSession: false,
+}));
+
+/* 4) 부관리자 — remoteControl ON */
+group('remote-role-subadmin-ON');
+runRcMatrix('rc-subadmin-ON', R_RC_SUB_ON, 'uid-subadmin', Object.assign({}, RC_EXP_COMMON_DENY, {
+  readSessionsParent: true, readSessionsChild: true, readCommandsParent: true, readCommandsChild: true, readCommandLeaf: true,
+  sendCommandNext: true, sendCommandFx: true, sendCommandGoto: true,
+  heartbeatGuestSession: false, createGuestSession: false, createAuthedSession: true, controllerEndSession: true,
+}));
+
+/* 5) 관리자 */
+group('remote-role-admin');
+runRcMatrix('rc-admin', R_RC_ADMIN, 'uid-admin', Object.assign({}, RC_EXP_COMMON_DENY, {
+  readSessionsParent: true, readSessionsChild: true, readCommandsParent: true, readCommandsChild: true, readCommandLeaf: true,
+  sendCommandNext: true, sendCommandFx: true, sendCommandGoto: true,
+  heartbeatOwnSession: false, createGuestSession: false, createAuthedSession: true, controllerEndSession: true,
+}));
+
+/* 6) 권한 상승 시도 — 누구도 roles / permissions/admin / remoteControl 을 스스로 올릴 수 없다 */
+group('remote-escalation');
+check('escalation: subadmin (remoteControl ON) cannot write roles or permissions (no self/peer escalation)', (function () {
+  const r = R_RC_SUB_ON;
+  return tryWrite(r, 'uid-subadmin', 'roles/uid-subadmin', 'admin') === false && tryWrite(r, 'uid-subadmin', 'permissions/subadmin', Object.assign({}, RC_SUB_ON, { deleteAnyQuiz: true })) === false && tryWrite(r, 'uid-subadmin', 'permissions', MATRIX(RC_SUB_ON, P_OFF)) === false && tryWrite(r, 'uid-subadmin', 'permissions/admin/remoteControl', true) === false;
+})());
+check('escalation: user cannot grant itself remoteControl or write any command/session of others', (function () {
+  const r = R_RC_USER_CORRUPT;
+  return tryWrite(r, 'uid-user', 'permissions/user/remoteControl', true) === false && tryWrite(r, 'uid-user', 'permissions', MATRIX(P_OFF, RC_SUB_ON_USER_TRY)) === false && tryWrite(r, 'uid-user', 'remoteCommands/' + SES_ID + '/cmd-x', mkCmd({ cmdId: 'cmd-x', issuedBy: 'uid-user', issuedByEmail: 'user@quiz.test' })) === false;
+})());
+check('escalation: unauth cannot write commands, sessions of others, or permissions', (function () {
+  const r = R_RC_ADMIN;
+  return tryWrite(r, null, 'remoteCommands/' + SES_ID + '/cmd-x', mkCmd({ cmdId: 'cmd-x', issuedBy: '', issuedByEmail: '' })) === false && tryWrite(r, null, 'liveSessions/' + SES_ID, Object.assign(clone(r.liveSessions[SES_ID]), { lastSeen: NOW, slideIndex: 1 })) === false && tryWrite(r, null, 'permissions', MATRIX(P_OFF, P_OFF)) === false;
+})());
+check('escalation: admin cannot lower own admin.remoteControl (strict literal true) and cannot hard-delete sessions/commands', (function () {
+  const r = R_RC_ADMIN;
+  return tryWrite(r, 'uid-admin', 'permissions/admin/remoteControl', false) === false && tryWrite(r, 'uid-admin', 'permissions/admin/remoteControl', 'true') === false && tryWrite(r, 'uid-admin', 'remoteCommands/' + SES_ID + '/cmd-existing', null) === false && tryWrite(r, 'uid-admin', 'liveSessions/' + SES_ID, null) === false;
+})());
+check('escalation: subadmin (remoteControl ON) cannot read /users or /roles lists (isolation kept)', canReadPath(R_RC_SUB_ON, 'uid-subadmin', 'users') === false && canReadPath(R_RC_SUB_ON, 'uid-subadmin', 'roles') === false && canReadPath(R_RC_SUB_ON, 'uid-subadmin', 'quizzes') === false);
+check('escalation: subadmin with remoteControl removed live (permissions flipped OFF) is instantly DENIED', (function () {
+  const r = rcRoot({ perms: MATRIX(P_OFF, P_OFF) });
+  return canReadPath(r, 'uid-subadmin', 'liveSessions') === false && tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-z', mkCmd({ cmdId: 'cmd-z', issuedBy: 'uid-subadmin', issuedByEmail: 'sub@quiz.test' })) === false;
+})());
+check('escalation: pending subadmin (not approved) with matrix ON cannot read sessions or send commands', (function () {
+  const r = rcRoot({ perms: MATRIX(RC_SUB_ON, P_OFF), mutate: (rr) => { rr.users['uid-subadmin'].status = 'pending'; } });
+  return canReadPath(r, 'uid-subadmin', 'liveSessions') === false && tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-p', mkCmd({ cmdId: 'cmd-p', issuedBy: 'uid-subadmin', issuedByEmail: 'sub@quiz.test' })) === false && canReadPath(r, 'uid-subadmin', 'remoteCommands') === false;
+})());
+check('escalation: soft-deleted subadmin with matrix ON is DENIED', (function () {
+  const r = rcRoot({ perms: MATRIX(RC_SUB_ON, P_OFF), mutate: (rr) => { rr.users['uid-subadmin'].deleted = true; } });
+  return canReadPath(r, 'uid-subadmin', 'liveSessions') === false && tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-d', mkCmd({ cmdId: 'cmd-d', issuedBy: 'uid-subadmin', issuedByEmail: 'sub@quiz.test' })) === false;
+})());
 
 /* ═══════════════════════════════════════════════════════════════════════════
    6. 요약

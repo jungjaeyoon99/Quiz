@@ -21,8 +21,11 @@
     { key: 'timeoutUser', label: '이용 제한 (타임아웃)', desc: '승인된 일반 사용자에게 일시 이용 제한을 적용·해제할 수 있어요 (관리자·부관리자 계정 불가).' },
     { key: 'banUser', label: '계정 차단 / 해제', desc: '승인된 일반 사용자 계정을 차단·차단 해제할 수 있어요 (관리자·부관리자 계정 불가).' },
     { key: 'viewLogs', label: '접속·운영 로그 보기', desc: '접속 로그와 운영 기록(제재 기록 포함)을 볼 수 있어요.' },
+    { key: 'remoteControl', label: '실시간 원격 제어', desc: '접속 중인 /play/ 화면을 원격으로 넘기고 효과를 보낼 수 있어요. (관리자 고정 ON · 부관리자만 위임 가능 · 일반 사용자는 항상 OFF)', userFixedFalse: true },
   ];
   Q.PERM_KEYS = Q.PERMS.map((p) => p.key);
+  /* user 역할에는 절대 위임되지 않는 권한 키 (규칙의 USER_NEVER_PERMS 와 1:1) */
+  Q.PERM_USER_FIXED_FALSE = Q.PERMS.filter((p) => p.userFixedFalse === true).map((p) => p.key);
   /* 슬라이드 순서 바꾸기 방식 — 사용자별(userPreferences/{uid}/slideReorderMode) */
   Q.SLIDE_REORDER_MODES = [
     { id: 'both', label: '버튼 + 드래그 앤 드롭', desc: '↑ ↓ 버튼과 드래그 앤 드롭(⋮⋮)을 모두 사용해요.' },
@@ -306,15 +309,19 @@
     const approved = userProfile && userProfile.status === 'approved' && userProfile.deleted !== true;
     if (!approved) return out;
     const src = (permissions && permissions[role]) || {};
-    Q.PERM_KEYS.forEach((k) => { out[k] = src[k] === true; });
+    Q.PERM_KEYS.forEach((k) => {
+      /* user 역할 고정 OFF 권한(remoteControl)은 저장된 matrix 가 오염되어도 절대 켜지지 않는다. */
+      if (role === 'user' && Q.PERM_USER_FIXED_FALSE.indexOf(k) >= 0) { out[k] = false; return; }
+      out[k] = src[k] === true;
+    });
     return out;
   };
   Q.hasAnyAdminAccess = function (perms) {
     return !!perms && (perms.export === true || Q.PERM_KEYS.some((k) => perms[k] === true));
   };
   Q.emptyMatrix = function (fill) {
-    const mk = () => { const o = {}; Q.PERM_KEYS.forEach((k) => { o[k] = !!fill; }); return o; };
-    return { admin: mk(), subadmin: mk(), user: mk() };
+    const mk = (role) => { const o = {}; Q.PERM_KEYS.forEach((k) => { o[k] = (role === 'user' && Q.PERM_USER_FIXED_FALSE.indexOf(k) >= 0) ? false : !!fill; }); return o; };
+    return { admin: mk('admin'), subadmin: mk('subadmin'), user: mk('user') };
   };
   Q.normalizeMatrix = function (m) {
     const out = Q.emptyMatrix(true);
@@ -323,7 +330,8 @@
     const s = (m && m.subadmin) || {}, u = (m && m.user) || {};
     Q.PERM_KEYS.forEach((k) => {
       out.subadmin[k] = s[k] === true;
-      out.user[k] = u[k] === true && out.subadmin[k] === true; // 계층 불변식: 부모가 OFF면 자식도 OFF
+      /* 계층 불변식: 부모가 OFF면 자식도 OFF · user 고정 OFF 권한은 항상 false */
+      out.user[k] = (Q.PERM_USER_FIXED_FALSE.indexOf(k) >= 0) ? false : (u[k] === true && out.subadmin[k] === true);
     });
     return out;
   };

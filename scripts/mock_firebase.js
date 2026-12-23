@@ -21,10 +21,21 @@
   const SEED = window.__QUIZ_MOCK_SEED || {};
   const DB_KEY = '__quiz_mock_db_v1';
   const AUTH_KEY = '__quiz_mock_auth_user';
+  /* 선택적 cross-tab 브리지 (window.__QUIZ_MOCK_BRIDGE = true 인 테스트에서만):
+     같은 origin 의 두 페이지(예: /admin/ + /play/)가 localStorage 변경 이벤트로 DB 를 공유한다. */
+  const BRIDGE = window.__QUIZ_MOCK_BRIDGE === true;
+  const BRIDGE_KEY = '__quiz_mock_bridge_v1';
   let DB;
   try { const saved = sessionStorage.getItem(DB_KEY); DB = saved ? JSON.parse(saved) : JSON.parse(JSON.stringify(SEED.db || {})); }
   catch (_) { DB = JSON.parse(JSON.stringify(SEED.db || {})); }
-  function persistDb() { try { sessionStorage.setItem(DB_KEY, JSON.stringify(DB)); } catch (_) {} }
+  if (BRIDGE) {
+    try { const shared = localStorage.getItem(BRIDGE_KEY); if (shared) DB = JSON.parse(shared); } catch (_) {}
+  }
+  function saveSession() { try { sessionStorage.setItem(DB_KEY, JSON.stringify(DB)); } catch (_) {} }
+  function persistDb() {
+    saveSession();
+    if (BRIDGE) { try { localStorage.setItem(BRIDGE_KEY, JSON.stringify(DB)); } catch (_) {} }
+  }
   const accounts = JSON.parse(JSON.stringify(SEED.accounts || {}));
   window.__mockOps = [];
   window.__mockReads = [];
@@ -32,6 +43,7 @@
   window.__mockRuleChecks = 0;
   let listeners = [];
   let pushSeq = 0;
+  let pendingDisconnects = [];
 
   /* ── 규칙 엔진 ─────────────────────────────────────────────────────────── */
   const RULES = window.__QUIZ_MOCK_RULES || null;
@@ -138,6 +150,12 @@
       }
     });
   }
+  if (BRIDGE) {
+    window.addEventListener('storage', (e) => {
+      if (e.key !== BRIDGE_KEY || !e.newValue) return;
+      try { DB = JSON.parse(e.newValue); saveSession(); notify(''); } catch (_) {}
+    });
+  }
 
   function makeQuery(q) {
     return {
@@ -219,7 +237,8 @@
         }
         DB = temp;
         persistDb();
-        entries.forEach(([p, rawVal]) => recordOp('set', p, rawVal));
+        if (!path) entries.forEach(([p, rawVal]) => recordOp('set', p, rawVal));
+        else recordOp('set', path, getPath(path)); // 비루트 update → 병합된 노드 전체를 한 op 로 기록 (값은 항상 객체)
         setTimeout(() => notify(path), 0);
         return Promise.resolve();
       },
@@ -246,6 +265,26 @@
       orderByKey() {
         const q = { path, limit: null };
         return { limitToLast(n) { q.limit = n; return makeQuery(q); } };
+      },
+      /* onDisconnect 는 예약만 해둔다 (no-op) — window.__mockFireDisconnect() 로 서버 측 실행을 시뮬레이션. */
+      onDisconnect() {
+        const ctxAuth = authCtx();
+        return {
+          set(v) {
+            pendingDisconnects.push({ path: path, kind: 'set', value: deepClone(v), auth: ctxAuth ? deepClone(ctxAuth) : null });
+            return Promise.resolve();
+          },
+          update(o) {
+            pendingDisconnects.push({ path: path, kind: 'update', value: deepClone(o || {}), auth: ctxAuth ? deepClone(ctxAuth) : null });
+            return Promise.resolve();
+          },
+          cancel() {
+            for (let i = pendingDisconnects.length - 1; i >= 0; i--) {
+              if (pendingDisconnects[i].path === path) pendingDisconnects.splice(i, 1);
+            }
+            return Promise.resolve();
+          },
+        };
       },
     };
   }
@@ -343,4 +382,39 @@
   window.__mockGet = function (path) { return getPath(path); };
   window.__mockDump = function () { return deepClone(DB); };
   window.__mockClearOps = function () { window.__mockOps.length = 0; window.__mockReads.length = 0; window.__mockDenied.length = 0; };
+  /* 예약된 onDisconnect 작업을 서버가 대신 실행하는 것처럼 처리한다 (규칙 평가 포함 · 하드 삭제 없음). */
+  window.__mockFireDisconnect = function () {
+    const ops = pendingDisconnects.splice(0);
+    const results = [];
+    for (const op of ops) {
+      const now = Date.now();
+      if (op.kind === 'set') {
+        const val = resolveTs(op.value, now);
+        window.__mockRuleChecks++;
+        const res = ENGINE.checkWrite(op.path, val === undefined ? null : val, { auth: op.auth, root: DB, now: now });
+        if (!res.allowed) { recordDenied('write', op.path, res.code, res.detail || res.path || ''); results.push(false); continue; }
+        recordOp('set', op.path, val);
+        setPath(op.path, val);
+        setTimeout(() => notify(op.path), 0);
+        results.push(true);
+      } else {
+        const entries = Object.keys(op.value || {}).map((k) => [normPath((op.path ? op.path + '/' : '') + k), resolveTs(op.value[k], now)]);
+        let temp = deepClone(DB);
+        let ok = true;
+        for (const [p, rawVal] of entries) {
+          window.__mockRuleChecks++;
+          const res = ENGINE.checkWrite(p, rawVal === undefined ? null : rawVal, { auth: op.auth, root: temp, now: now });
+          if (!res.allowed) { recordDenied('write', p, res.code, res.detail || res.path || ''); ok = false; break; }
+          applySet(temp, p, rawVal === undefined ? null : rawVal);
+        }
+        if (!ok) { results.push(false); continue; }
+        DB = temp;
+        persistDb();
+        recordOp('set', op.path, getPath(op.path));
+        setTimeout(() => notify(op.path), 0);
+        results.push(true);
+      }
+    }
+    return results;
+  };
 })();

@@ -38,7 +38,11 @@ PERMS = [
     "timeoutUser",
     "banUser",
     "viewLogs",
+    # 실시간 원격 제어 (2026-12-24) — admin 고정 ON · subadmin 토글 가능 · user 는 절대 불가(강제 false)
+    "remoteControl",
 ]
+# user 역할에는 절대 위임되지 않는 권한 (matrix 검증에서 강제 false)
+USER_NEVER_PERMS = ["remoteControl"]
 
 ADMIN = "auth != null && root.child('roles').child(auth.uid).val() === 'admin'"
 ROLE_SUB = "(root.child('roles').child(auth.uid).val() === 'subadmin')"
@@ -68,6 +72,15 @@ def can(p):
 
 def can_admin(p):
     return f"({ADMIN} || {can(p)})"
+
+
+def can_remote():
+    """실시간 원격 제어 권한: 승인된 subadmin 중 permissions/subadmin/remoteControl === true 인 경우만.
+    user 역할은 절대 불가(permissions/user/remoteControl 은 matrix 에서도 강제 false)."""
+    return f"({APPROVED} && {ROLE_SUB} && root.child('permissions').child('subadmin').child('remoteControl').val() === true)"
+
+
+REMOTE_CTL = f"({ADMIN} || {can_remote()})"
 
 
 # ── 제재(userModeration) 활성 상태 ─────────────────────────────────────────
@@ -140,6 +153,9 @@ user_cascade_root = " && ".join(
     f"(newData.child('{p}').val() !== true || root.child('permissions').child('subadmin').child('{p}').val() === true)"
     for p in PERMS
 )
+user_never = " && ".join(
+    f"(newData.child('user').child('{p}').val() !== true)" for p in USER_NEVER_PERMS
+)
 sub_cascade_root = " && ".join(
     f"(newData.child('{p}').val() !== true || root.child('permissions').child('admin').child('{p}').val() === true)"
     for p in PERMS
@@ -156,7 +172,8 @@ perm_state_rules = (
     f"&& newData.child('subadmin').hasChildren({perm_flags}) "
     f"&& newData.child('user').hasChildren({perm_flags}) "
     f"&& ({sub_cascade}) "
-    f"&& ({user_cascade_new})"
+    f"&& ({user_cascade_new}) "
+    f"&& ({user_never})"
 )
 # .write 노드가 '쓰기 후 전체 상태(merged newData)'를 검사한다.
 # → /permissions 통째 쓰기든 /permissions/user 부분 쓰기든 계층 불변식이 항상 강제된다.
@@ -1079,6 +1096,137 @@ moderationLogs = {
     },
 }
 
+# ── liveSessions (실시간 접속 중인 /play/ 클라이언트 세션) ─────────────────────
+# · 키: ses_ + 24자 이상 임의 문자열(추측 불가) — ^ses_[A-Za-z0-9_-]{16,48}$
+# · 읽기: ADMIN 또는 remoteControl 이 켜진 승인된 부관리자만 (부모 목록 읽기 포함).
+# · 쓰기: newData.exists() 필수 — 하드 삭제(null)는 admin 포함 누구도 불가.
+#     (1) /play/ 클라이언트의 생성 + 하트비트/슬라이드 상태 갱신 (비로그인 게스트 포함)
+#         · 생성: joinedAt/lastSeen === now, active === true, revealed === false, slideIndex === 0,
+#           실제 존재하는 삭제되지 않은 퀴즈만, 로그인 시 viewerUid === auth.uid · viewerEmail === auth.token.email,
+#           게스트는 viewerUid/viewerEmail === ''.
+#         · 갱신: 메타(세션ID·퀴즈·제목·템플릿·제작자·IP·시청자·joinedAt·슬라이드 수·비밀번호 여부·슬라이드 라벨) 불변,
+#           lastSeen === now, 뷰어 신원 불변(로그인 시 viewerUid === auth.uid, 게스트는 '').
+#     (2) ADMIN 또는 remoteControl 이 켜진 승인된 부관리자가 기존 세션을 active:false 로 내리는 경우만
+#         (메타·슬라이드 상태 불변 · lastSeen === now — 그 어떤 다른 필드도 바꿀 수 없다).
+# · 알 수 없는 필드는 $other validate:false 로 차단.
+SES_KEY_RE = r"^ses_[A-Za-z0-9_-]{16,48}$"
+SES_FIELDS = [
+    "sessionId", "quizId", "quizTitle", "templateId", "ownerUid", "ownerLabel", "ip",
+    "viewerUid", "viewerEmail", "viewerName", "joinedAt", "lastSeen", "active",
+    "slideIndex", "slideCount", "revealed", "hasPassword", "slideLabels",
+]
+SES_IMMUTABLE = [
+    "sessionId", "quizId", "quizTitle", "templateId", "ownerUid", "ownerLabel", "ip",
+    "viewerUid", "viewerEmail", "viewerName", "joinedAt", "slideCount", "hasPassword", "slideLabels",
+]
+SES_EXISTING = "root.child('quizzes').child(newData.child('quizId').val())"
+ses_validate = (
+    "$sessionId.matches(/" + SES_KEY_RE + "/) && newData.exists() "
+    f"&& newData.hasChildren({js_arr(SES_FIELDS)}) "
+    "&& (newData.child('sessionId').isString() && newData.child('sessionId').val() === $sessionId) "
+    "&& (newData.child('quizId').isString() && newData.child('quizId').val().matches(/^[A-Za-z0-9_-]{1,64}$/)) "
+    "&& " + is_str_le(80).replace("newData", "newData.child('quizTitle')") + " "
+    "&& " + is_str_le(40).replace("newData", "newData.child('templateId')") + " "
+    "&& " + is_str_le(128).replace("newData", "newData.child('ownerUid')") + " "
+    "&& " + is_str_le(160).replace("newData", "newData.child('ownerLabel')") + " "
+    "&& " + is_str_le(64).replace("newData", "newData.child('ip')") + " "
+    "&& " + is_str_le(128).replace("newData", "newData.child('viewerUid')") + " "
+    "&& " + is_str_le(160).replace("newData", "newData.child('viewerEmail')") + " "
+    "&& " + is_str_le(60).replace("newData", "newData.child('viewerName')") + " "
+    "&& (newData.child('joinedAt').isNumber() && newData.child('joinedAt').val() > 0) "
+    "&& (newData.child('lastSeen').isNumber() && newData.child('lastSeen').val() > 0) "
+    "&& newData.child('active').isBoolean() && newData.child('revealed').isBoolean() && newData.child('hasPassword').isBoolean() "
+    "&& " + child_int("slideIndex", 0, 500) + " "
+    "&& " + child_int("slideCount", 0, 500) + " "
+    "&& (newData.child('slideLabels').isString() && newData.child('slideLabels').val().length <= 4000)"
+)
+ses_same = " && ".join(f"newData.child('{f}').val() === data.child('{f}').val()" for f in SES_IMMUTABLE)
+ses_client_create = (
+    "(data.exists() === false "
+    "&& newData.child('joinedAt').val() === now "
+    "&& newData.child('lastSeen').val() === now "
+    "&& newData.child('active').val() === true "
+    "&& newData.child('revealed').val() === false "
+    "&& newData.child('slideIndex').val() === 0 "
+    "&& (auth != null ? (newData.child('viewerUid').val() === auth.uid && newData.child('viewerEmail').val() === auth.token.email) : (newData.child('viewerUid').val() === '' && newData.child('viewerEmail').val() === '')) "
+    f"&& {SES_EXISTING}.exists() && {SES_EXISTING}.child('deleted').val() !== true)"
+)
+ses_client_update = (
+    "(data.exists() === true "
+    f"&& {ses_same} "
+    "&& newData.child('lastSeen').val() === now "
+    "&& (auth != null ? newData.child('viewerUid').val() === auth.uid : newData.child('viewerUid').val() === ''))"
+)
+# 컨트롤러(ADMIN / remoteControl ON 인 승인된 부관리자): 기존 세션을 '비활성(active:false)'으로 내리는 것만 가능.
+# 메타·슬라이드 상태는 바꿀 수 없고(current slide/revealed 동일), 새 세션을 만들 수 없다.
+ses_ctl_update = (
+    "(data.exists() === true "
+    f"&& {ses_same} "
+    "&& newData.child('active').val() === false "
+    "&& newData.child('lastSeen').val() === now "
+    "&& newData.child('slideIndex').val() === data.child('slideIndex').val() "
+    "&& newData.child('revealed').val() === data.child('revealed').val())"
+)
+ses_write = "newData.exists() && (" + ses_client_create + " || " + ses_client_update + " || (" + REMOTE_CTL + " && " + ses_ctl_update + "))"
+
+liveSessions = {
+    ".read": REMOTE_CTL,
+    ".write": False,
+    "$sessionId": {
+        ".read": REMOTE_CTL,
+        ".write": ses_write,
+        ".validate": ses_validate,
+        **lit(SES_FIELDS),
+        "$other": {".validate": False},
+    },
+}
+
+# ── remoteCommands (원격 제어 명령 큐 — append-only) ────────────────────────
+# · 부모(/remoteCommands) 읽기: ADMIN 또는 remoteControl 이 켜진 승인된 부관리자만.
+# · 자식(/remoteCommands/{sessionId}) 읽기: 정확한 추측 불가 세션 키를 아는 클라이언트만
+#   (비밀번호·퀴즈 내용·사용자 PII 없음 — 명령 종류/슬라이드 번호/발급자 라벨만).
+# · 쓰기(명령 생성): ADMIN 또는 remoteControl 이 켜진 승인된 부관리자만. 비로그인·일반 사용자·권한 꺼진 부관리자 불가.
+# · append-only: data.exists() === false 에서만 생성, 수정·하드 삭제 불가(newData.exists()).
+# · issuedBy === auth.uid · issuedAt === now · 엄격 enum(type · fx) · $other validate:false.
+CMD_TYPES = ["prev", "next", "goto", "reveal", "hide", "toggleReveal", "fx", "clearFx", "cover", "end"]
+CMD_FX = ["", "mic-drop", "curtain", "curtain-open", "bubbles", "confetti", "applause"]
+CMD_FIELDS = ["cmdId", "type", "slideIndex", "fx", "issuedBy", "issuedByEmail", "issuedAt", "seq"]
+cmd_validate = (
+    "$sessionId.matches(/" + SES_KEY_RE + "/) && $cmdId.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+    f"&& newData.hasChildren({js_arr(CMD_FIELDS)}) "
+    "&& (newData.child('cmdId').isString() && newData.child('cmdId').val() === $cmdId) "
+    "&& " + enum_expr("type", CMD_TYPES) + " "
+    "&& " + child_int("slideIndex", 0, 500) + " "
+    "&& (newData.child('fx').isString() && (" + " || ".join(f"newData.child('fx').val() === '{v}'" for v in CMD_FX) + ")) "
+    "&& (newData.child('issuedBy').isString() && newData.child('issuedBy').val() === auth.uid) "
+    "&& (newData.child('issuedByEmail').isString() && newData.child('issuedByEmail').val().length <= 160) "
+    "&& (newData.child('issuedAt').isNumber() && newData.child('issuedAt').val() === now) "
+    "&& (newData.child('seq').isNumber() && newData.child('seq').val() >= 1 && newData.child('seq').val() <= 9000000000000 && newData.child('seq').val() % 1 === 0) "
+    # type ↔ fx 결합: fx 명령은 fx 값이 반드시 있어야 하고, 다른 명령은 fx 가 비어 있어야 한다
+    "&& (newData.child('type').val() !== 'fx' || newData.child('fx').val() !== '') "
+    "&& (newData.child('type').val() === 'fx' || newData.child('fx').val() === '')"
+)
+cmd_write = (
+    "newData.exists() && auth != null && data.exists() === false "
+    "&& newData.child('issuedAt').val() === now && newData.child('issuedBy').val() === auth.uid "
+    f"&& {REMOTE_CTL}"
+)
+
+remoteCommands = {
+    ".read": REMOTE_CTL,
+    ".write": False,
+    "$sessionId": {
+        ".read": "$sessionId.matches(/" + SES_KEY_RE + "/)",
+        ".write": False,
+        "$cmdId": {
+            ".write": cmd_write,
+            ".validate": cmd_validate,
+            **lit(CMD_FIELDS),
+            "$other": {".validate": False},
+        },
+    },
+}
+
 rules = {
     ".read": False,
     ".write": False,
@@ -1101,6 +1249,8 @@ rules = {
     "auditLogs": auditLogs,
     "ipRules": ipRules,
     "settings": settings,
+    "liveSessions": liveSessions,
+    "remoteCommands": remoteCommands,
 }
 
 with open(OUT, "w", encoding="utf-8") as f:

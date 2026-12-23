@@ -18,6 +18,7 @@
     reveals: {}, ipInfo: { ip: '', ip6: '', ipKey: '' }, settings: { max: 5, windowMin: 10 },
     devicePromise: null, timerSec: 0, timerRemain: 0, timerHandle: null, timerRunning: false,
     controlsTimer: null, overviewOpen: false, bound: false,
+    session: null, remote: { baselineDone: false, seen: {}, ref: null, handler: null },
   };
 
   /* ── 화면 헬퍼 ───────────────────────────────────────────────────────── */
@@ -240,6 +241,7 @@
     if (!ST.bound) { bindControls(); ST.bound = true; }
     renderCurrent();
     wakeControls();
+    try { initLiveSession(); } catch (_) {}
     try { window.focus(); } catch (_) {}
   }
 
@@ -284,16 +286,32 @@
     ST.idx = idx;
     renderCurrent();
     wakeControls();
+    syncSessionState();
   }
   function nextSlide() { if (ST.idx < ST.slides.length - 1) goTo(ST.idx + 1); }
   function prevSlide() { if (ST.idx > 0) goTo(ST.idx - 1); }
-  function toggleReveal() {
+  function canRevealNow() {
     const slide = ST.slides[ST.idx];
-    if (!slide) return;
-    if ($('playRevealBtn').hidden) return;
-    ST.reveals[slide.id] = !ST.reveals[slide.id];
+    return !!(slide && slide.kind === 'prompt' && (ST.quiz && ST.quiz.settings && ST.quiz.settings.revealMode === 'toggle') && String(slide.answer || '').trim() !== '');
+  }
+  function currentRevealed() {
+    const slide = ST.slides[ST.idx];
+    if (!slide || !canRevealNow()) return false;
+    return !!ST.reveals[slide.id];
+  }
+  function setReveal(on) {
+    const slide = ST.slides[ST.idx];
+    if (!slide || !canRevealNow()) return;
+    const next = !!on;
+    if (!!ST.reveals[slide.id] === next) return;
+    ST.reveals[slide.id] = next;
     renderCurrent({ keepTimer: true });
     wakeControls();
+    syncSessionState();
+  }
+  function toggleReveal() {
+    if (!canRevealNow()) return;
+    setReveal(!currentRevealed());
   }
 
   /* ── 타이머 ──────────────────────────────────────────────────────────── */
@@ -440,6 +458,299 @@
       if (e.clientX - rect.left >= rect.width / 2) nextSlide(); else prevSlide();
       wakeControls();
     });
+  }
+
+  /* ══════════════════════════════════════════════════════════════════════
+     원격 제어 FX 애니메이션 (가벼운 CSS + SVG/DOM · pointer-events: none)
+     ══════════════════════════════════════════════════════════════════════ */
+  function fxLayer() { return $('playFxLayer'); }
+  function clearFx() {
+    const layer = fxLayer();
+    if (layer) layer.innerHTML = '';
+    const player = $('playPlayer');
+    if (player) player.classList.remove('fx-shake');
+  }
+  function fxMicSvg() {
+    return '<svg class="fx-mic-svg" viewBox="0 0 120 240" width="108" height="216" aria-hidden="true">' +
+      '<defs>' +
+      '<linearGradient id="fxMicGrad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f7f8fb"/><stop offset=".55" stop-color="#b6bec9"/><stop offset="1" stop-color="#59616d"/></linearGradient>' +
+      '<linearGradient id="fxMicHandle" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#2a2f37"/><stop offset=".5" stop-color="#59616d"/><stop offset="1" stop-color="#1f2329"/></linearGradient>' +
+      '</defs>' +
+      '<rect x="44" y="96" width="32" height="120" rx="14" fill="url(#fxMicHandle)" stroke="#111418" stroke-width="4"/>' +
+      '<rect x="40" y="112" width="40" height="12" rx="6" fill="#e5b13a" stroke="#6b4e0c" stroke-width="3"/>' +
+      '<circle cx="60" cy="58" r="46" fill="url(#fxMicGrad)" stroke="#1d2127" stroke-width="5"/>' +
+      '<path d="M22 48h76M20 66h80M28 32h64" stroke="#7d8693" stroke-width="4" stroke-linecap="round"/>' +
+      '<circle cx="60" cy="58" r="46" fill="none" stroke="rgba(255,255,255,.55)" stroke-width="4" stroke-dasharray="60 200"/>' +
+      '</svg>';
+  }
+  function fxMicDrop(layer) {
+    const old = layer.querySelector('[data-fx="mic-drop"]');
+    if (old) old.remove();
+    const wrap = document.createElement('div');
+    wrap.className = 'fx-item fx-mic-drop';
+    wrap.setAttribute('data-fx', 'mic-drop');
+    wrap.innerHTML = '<div class="fx-mic">' + fxMicSvg() + '</div><div class="fx-mic-impact"></div>';
+    layer.appendChild(wrap);
+    const player = $('playPlayer');
+    if (player) {
+      player.classList.remove('fx-shake'); void player.offsetWidth; player.classList.add('fx-shake');
+      setTimeout(() => { try { player.classList.remove('fx-shake'); } catch (_) {} }, 640);
+    }
+    setTimeout(() => { try { wrap.remove(); } catch (_) {} }, 2600);
+  }
+  function showCurtainFx(layer) {
+    if (layer.querySelector('[data-fx="curtain"]')) return; // 이미 닫혀 있음 (curtain-open 또는 clearFx 전까지 유지)
+    const wrap = document.createElement('div');
+    wrap.className = 'fx-item fx-curtain';
+    wrap.setAttribute('data-fx', 'curtain');
+    wrap.setAttribute('data-fx-state', 'closed');
+    wrap.innerHTML = '<div class="fx-curtain-panel left"></div><div class="fx-curtain-panel right"></div><div class="fx-curtain-valance"></div>';
+    layer.appendChild(wrap);
+  }
+  function openCurtainFx() {
+    const layer = fxLayer();
+    if (!layer) return;
+    const cur = layer.querySelector('[data-fx="curtain"]');
+    if (!cur) return;
+    cur.setAttribute('data-fx-state', 'opening');
+    cur.classList.add('opening');
+    setTimeout(() => { try { cur.remove(); } catch (_) {} }, 1050);
+  }
+  function fxBubbles(layer) {
+    const old = layer.querySelector('[data-fx="bubbles"]');
+    if (old) old.remove();
+    const colors = ['rgba(125,211,252,.55)', 'rgba(244,114,182,.5)', 'rgba(163,230,53,.45)', 'rgba(253,224,71,.5)', 'rgba(196,181,253,.5)', 'rgba(125,249,255,.5)'];
+    const wrap = document.createElement('div');
+    wrap.className = 'fx-item fx-bubbles';
+    wrap.setAttribute('data-fx', 'bubbles');
+    let html = '';
+    for (let i = 0; i < 26; i++) {
+      const size = 22 + Math.floor(Math.random() * 54);
+      const left = Math.round(Math.random() * 92);
+      const delay = (Math.random() * 1.5).toFixed(2);
+      const dur = (2.4 + Math.random() * 1.4).toFixed(2);
+      const col = colors[i % colors.length];
+      html += '<span class="fx-bubble" style="left:' + left + '%;width:' + size + 'px;height:' + size + 'px;background:' + col + ';animation-delay:' + delay + 's;animation-duration:' + dur + 's"></span>';
+    }
+    wrap.innerHTML = html;
+    layer.appendChild(wrap);
+    setTimeout(() => { try { wrap.remove(); } catch (_) {} }, 4600);
+  }
+  function fxConfetti(layer) {
+    const old = layer.querySelector('[data-fx="confetti"]');
+    if (old) old.remove();
+    const colors = ['#FF8A5C', '#FFD166', '#58BBFF', '#7BE495', '#FF6FB5', '#B392F0', '#FFFFFF', '#FA612D'];
+    const wrap = document.createElement('div');
+    wrap.className = 'fx-item fx-confetti';
+    wrap.setAttribute('data-fx', 'confetti');
+    let html = '';
+    for (let i = 0; i < 72; i++) {
+      const left = Math.round(Math.random() * 100);
+      const delay = (Math.random() * 0.9).toFixed(2);
+      const dur = (1.9 + Math.random() * 1.4).toFixed(2);
+      const col = colors[i % colors.length];
+      const w = 6 + Math.floor(Math.random() * 7);
+      const rot = Math.round(Math.random() * 360);
+      html += '<span class="fx-confetti-piece" style="left:' + left + '%;width:' + w + 'px;height:' + (w + 4) + 'px;background:' + col + ';transform:rotate(' + rot + 'deg);animation-delay:' + delay + 's;animation-duration:' + dur + 's"></span>';
+    }
+    wrap.innerHTML = html;
+    layer.appendChild(wrap);
+    setTimeout(() => { try { wrap.remove(); } catch (_) {} }, 3800);
+  }
+  function fxApplause(layer) {
+    const old = layer.querySelector('[data-fx="applause"]');
+    if (old) old.remove();
+    const wrap = document.createElement('div');
+    wrap.className = 'fx-item fx-applause';
+    wrap.setAttribute('data-fx', 'applause');
+    let html = '<div class="fx-applause-banner">👏 짝짝짝! 👏</div>';
+    for (let i = 0; i < 18; i++) {
+      const left = 4 + Math.round(Math.random() * 90);
+      const delay = (Math.random() * 1.1).toFixed(2);
+      const size = 30 + Math.floor(Math.random() * 34);
+      html += '<span class="fx-clap" style="left:' + left + '%;font-size:' + size + 'px;animation-delay:' + delay + 's">👏</span>';
+    }
+    wrap.innerHTML = html;
+    layer.appendChild(wrap);
+    setTimeout(() => { try { wrap.remove(); } catch (_) {} }, 2900);
+  }
+  function playFx(name) {
+    const layer = fxLayer();
+    if (!layer) return;
+    if (name === 'mic-drop') fxMicDrop(layer);
+    else if (name === 'curtain') showCurtainFx(layer);
+    else if (name === 'curtain-open') openCurtainFx();
+    else if (name === 'bubbles') fxBubbles(layer);
+    else if (name === 'confetti') fxConfetti(layer);
+    else if (name === 'applause') fxApplause(layer);
+  }
+
+  /* ══════════════════════════════════════════════════════════════════════
+     실시간 세션 + 원격 명령 (liveSessions/{sessionId} · remoteCommands/{sessionId})
+     · 세션 키: ses_ + 24자리 랜덤 hex (추측 불가). 하드 삭제 없음(active:false 로만 종료).
+     · 15초 하트비트(lastSeen) · onDisconnect → active:false · 슬라이드/정답 상태 동기화.
+     · 관리자/권한 있는 부관리자가 remoteCommands 에 쓴 명령을 받아 즉시 적용.
+     ══════════════════════════════════════════════════════════════════════ */
+  function randomSessionId() {
+    const bytes = new Uint8Array(12);
+    try { window.crypto.getRandomValues(bytes); }
+    catch (_) { for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256); }
+    return 'ses_' + Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  function resolveAuthUser() {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (u) => { if (done) return; done = true; resolve(u || null); };
+      try {
+        const auth = Q.fb.auth;
+        if (!auth) { finish(null); return; }
+        let un = null;
+        un = auth.onAuthStateChanged((u) => {
+          try { if (typeof un === 'function') un(); } catch (_) {}
+          finish(u || auth.currentUser || null);
+        });
+        setTimeout(() => finish(auth.currentUser || null), 1800);
+      } catch (_) { finish(null); }
+    });
+  }
+  function slideKindLabel(s) {
+    return s.kind === 'cover' ? '표지' : s.kind === 'end' ? '엔딩' : s.kind === 'prompt' ? '제시어' : s.kind === 'rules' ? '규칙' : '안내';
+  }
+  function buildSlideLabels() {
+    const secret = ST.quiz && ST.quiz.hasPassword === true;
+    const out = ST.slides.map((s, i) => {
+      const n = i + 1;
+      if (secret) return { n: n }; // 비밀번호 퀴즈 — 숫자만 전송(내용 비노출)
+      let t = '';
+      if (s.kind === 'prompt') t = String(s.prompt || '');
+      else if (s.kind === 'end') t = String(s.prompt || '엔딩');
+      else if (s.kind === 'cover') t = ST.quiz.title || '표지';
+      else if (s.kind === 'rules') t = '게임 규칙';
+      else if (s.kind === 'info') t = '안내';
+      t = t.replace(/\s+/g, ' ').trim().slice(0, 48);
+      return { n: n, k: slideKindLabel(s), t: t };
+    });
+    let json = JSON.stringify(out);
+    while (json.length > 3900 && out.length > 1) { out.pop(); json = JSON.stringify(out); }
+    return json;
+  }
+  function syncSessionState(force) {
+    const ses = ST.session;
+    if (!ses || !ses.ref || !ses.ready) return;
+    try {
+      const cur = { slideIndex: ST.idx, revealed: currentRevealed() };
+      const last = ses.lastState || {};
+      if (!force && last.slideIndex === cur.slideIndex && last.revealed === cur.revealed) return;
+      ses.lastState = cur;
+      ses.ref.update({ lastSeen: Q.serverTs(), slideIndex: cur.slideIndex, revealed: cur.revealed }).catch(() => {});
+    } catch (_) {}
+  }
+  async function initLiveSession() {
+    if (ST.session || !Q.fb.ready || !Q.fb.db || !ST.quiz) return;
+    try {
+      const user = await resolveAuthUser();
+      const sessionId = randomSessionId();
+      const ownerUid = String((ST.quiz && ST.quiz.ownerUid) || '').slice(0, 128);
+      let ownerLabel = ownerUid;
+      let viewerName = '';
+      if (user) {
+        let myProfile = null;
+        try { myProfile = (await Q.fb.db.ref('users/' + user.uid).once('value')).val() || null; } catch (_) { myProfile = null; }
+        if (myProfile && myProfile.name) viewerName = String(myProfile.name).slice(0, 60);
+        try {
+          if (ownerUid && user.uid === ownerUid) {
+            ownerLabel = String(user.email || viewerName || user.uid);
+          } else if (ownerUid) {
+            // 관리자만 다른 사람의 프로필(이메일)을 읽을 수 있다 — 일반 시청자는 읽지 않는다(불필요한 거부 방지).
+            const myRole = (await Q.fb.db.ref('roles/' + user.uid).once('value')).val();
+            if (myRole === 'admin') {
+              const ou = (await Q.fb.db.ref('users/' + ownerUid).once('value')).val();
+              if (ou && ou.email) ownerLabel = String(ou.email);
+            }
+          }
+        } catch (_) {}
+      }
+      const joinedAt = Q.serverTs();
+      const rec = {
+        sessionId: sessionId,
+        quizId: ST.quizId,
+        quizTitle: String(ST.quiz.title || '').slice(0, 80),
+        templateId: String(ST.quiz.templateId || '').slice(0, 40),
+        ownerUid: ownerUid,
+        ownerLabel: String(ownerLabel || ownerUid || '').slice(0, 160),
+        ip: String((ST.ipInfo && (ST.ipInfo.ip || ST.ipInfo.ip6)) || 'unknown').slice(0, 64),
+        viewerUid: user ? String(user.uid).slice(0, 128) : '',
+        viewerEmail: user ? String(user.email || '').slice(0, 160) : '',
+        viewerName: user ? viewerName : '',
+        joinedAt: joinedAt,
+        lastSeen: joinedAt,
+        active: true,
+        slideIndex: ST.idx,
+        slideCount: ST.slides.length,
+        revealed: currentRevealed(),
+        hasPassword: ST.quiz.hasPassword === true,
+        slideLabels: buildSlideLabels(),
+      };
+      const ref = Q.fb.db.ref('liveSessions/' + sessionId);
+      ST.session = { id: sessionId, ref: ref, ready: false, lastState: { slideIndex: ST.idx, revealed: currentRevealed() } };
+      await ref.set(rec);
+      ST.session.ready = true;
+      ST.session.hb = setInterval(() => {
+        if (!ST.session || !ST.session.ref) return;
+        try { ST.session.ref.update({ lastSeen: Q.serverTs() }).catch(() => {}); } catch (_) {}
+      }, 15000);
+      try { ref.onDisconnect().update({ lastSeen: Q.serverTs(), active: false }); } catch (_) {}
+      try {
+        window.addEventListener('pagehide', () => {
+          try { ref.update({ lastSeen: Q.serverTs(), active: false }).catch(() => {}); } catch (_) {}
+        });
+      } catch (_) {}
+      subscribeRemoteCommands(sessionId);
+    } catch (e) {
+      ST.session = null;
+      try { console.warn('[Quiz play] live session failed', e); } catch (_) {}
+    }
+  }
+  function subscribeRemoteCommands(sessionId) {
+    try {
+      const cmdRef = Q.fb.db.ref('remoteCommands/' + sessionId);
+      ST.remote = { baselineDone: false, seen: {}, ref: cmdRef, handler: null };
+      const handler = (snap) => {
+        const val = snap.val() || {};
+        const keys = Object.keys(val).sort();
+        if (!ST.remote.baselineDone) {
+          keys.forEach((k) => { ST.remote.seen[k] = true; });
+          ST.remote.baselineDone = true;
+          return;
+        }
+        let applied = false;
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (ST.remote.seen[k]) continue;
+          ST.remote.seen[k] = true;
+          try { applyRemoteCommand(val[k]); applied = true; } catch (_) {}
+        }
+        if (applied) syncSessionState(true);
+      };
+      ST.remote.handler = handler;
+      cmdRef.on('value', handler, (err) => { try { console.warn('[Quiz play] remote command listen failed', err); } catch (_) {} });
+    } catch (_) {}
+  }
+  function applyRemoteCommand(cmd) {
+    if (!cmd || typeof cmd !== 'object') return;
+    const type = String(cmd.type || '');
+    if (type === 'next') nextSlide();
+    else if (type === 'prev') prevSlide();
+    else if (type === 'cover') goTo(0);
+    else if (type === 'end') goTo(ST.slides.length - 1);
+    else if (type === 'goto') goTo(Math.max(0, Math.min(ST.slides.length - 1, Math.floor(Number(cmd.slideIndex) || 0))));
+    else if (type === 'reveal') setReveal(true);
+    else if (type === 'hide') setReveal(false);
+    else if (type === 'toggleReveal') setReveal(!currentRevealed());
+    else if (type === 'fx') {
+      const fx = String(cmd.fx || '');
+      if (fx === 'curtain-open') openCurtainFx(); else playFx(fx);
+    } else if (type === 'clearFx') clearFx();
   }
 
   /* ── 초기화 ──────────────────────────────────────────────────────────── */

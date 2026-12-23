@@ -324,11 +324,13 @@ def start_server():
 
 
 def make_context(browser, seed_json, base, uid=None, config="mock", ip_v4="203.0.113.7",
-                 ip_v6="2001:db8::1", slow_ip=False, ip_fail=False, hang_ip=False, viewport=None):
+                 ip_v6="2001:db8::1", slow_ip=False, ip_fail=False, hang_ip=False, viewport=None, bridge=False):
     ctx = browser.new_context(viewport=viewport or DEFAULT_VIEWPORT, accept_downloads=True)
     init = f"window.__QUIZ_MOCK_SEED = {seed_json};"
     if uid:
         init += f"window.__MOCK_AUTH_UID = '{uid}';"
+    if bridge:
+        init += "window.__QUIZ_MOCK_BRIDGE = true;"
     if hang_ip:
         # IP 조회 API 가 응답하지 않는 상황 재현 (fetch 는 pending, 2.5초 타임아웃으로만 풀려야 함)
         init += ";(function(){ var _f = window.fetch; window.fetch = function(u){ if (String(u).indexOf('ipify') >= 0) return new Promise(function(){}); return _f.apply(this, arguments); }; })();"
@@ -780,7 +782,7 @@ def main():
         wname = page.evaluate("window.name")
         C.check("admin (no users row): / never showed 승인 대기 status panel before redirect (no flash)", "statusPanel-visible" not in wname and "doc:/;" in wname, wname)
         adm_tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
-        C.check("admin (no users row): all 6 tabs visible (full console access)", adm_tabs == ["quizzes", "permissions", "users", "ip", "logs", "templates"], str(adm_tabs))
+        C.check("admin (no users row): all 7 tabs visible (full console access)", adm_tabs == ["quizzes", "remote", "permissions", "users", "ip", "logs", "templates"], str(adm_tabs))
         C.check("admin (no users row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
         no_denied(page, "(admin without users row: auto-approve creation + console)")
         ctx.close()
@@ -867,7 +869,7 @@ def main():
         page.wait_for_selector("#console", state="visible")
         page.wait_for_selector("#quizList .quiz-card")
         aa_tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
-        C.check("admin (approved row): console opens with 관리자 badge and all 6 tabs", "관리자" in page.inner_text("#userRoleBadge") and aa_tabs == ["quizzes", "permissions", "users", "ip", "logs", "templates"], str(aa_tabs))
+        C.check("admin (approved row): console opens with 관리자 badge and all 7 tabs", "관리자" in page.inner_text("#userRoleBadge") and aa_tabs == ["quizzes", "remote", "permissions", "users", "ip", "logs", "templates"], str(aa_tabs))
         aa_cards = page.evaluate("Array.from(document.querySelectorAll('#quizList .quiz-card')).map(c => c.dataset.quizId)")
         C.check("admin (approved row): sees ALL quizzes incl admin-owned and soft-deleted", len(aa_cards) == 8 and "quiz-charades" in aa_cards, str(len(aa_cards)))
         aa_reads = page.evaluate("window.__mockReads || []")
@@ -905,7 +907,7 @@ def main():
         adm_bad = [k for k, v in adm_ffs.items() if "Pretendard" not in v or any(x in v for x in ("Galmuri", "DungGeunMo", "210 ", "Arcade"))]
         C.check("font /admin/: console chrome strictly Pretendard (no pixel font leak)", len(adm_bad) == 0, str({k: adm_ffs[k] for k in adm_bad}))
         tabs = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
-        C.check("admin: all 6 tabs visible", tabs == ["quizzes", "permissions", "users", "ip", "logs", "templates"], str(tabs))
+        C.check("admin: all 7 tabs visible (incl. 📡 실시간 원격 제어)", tabs == ["quizzes", "remote", "permissions", "users", "ip", "logs", "templates"], str(tabs))
         cards = page.locator("#quizList .quiz-card")
         C.check("admin: quiz list shows ALL quizzes (8 incl. soft-deleted)", cards.count() == 8, str(cards.count()))
         C.check("admin: soft-deleted quiz dimmed with 복구 button", page.locator(".quiz-card.deleted [data-act='restore']").count() == 1 and page.locator(".quiz-card.deleted").count() == 1)
@@ -1084,7 +1086,8 @@ def main():
         C.set_group("admin-permissions")
         page.click("#adminTabs .tab[data-tab='permissions']")
         page.wait_for_selector("#permMatrix")
-        C.check("permissions: 12 permission rows + 1 locked export row", page.locator("#permMatrix tbody tr").count() == 13, str(page.locator("#permMatrix tbody tr").count()))
+        C.check("permissions: 13 permission rows + 1 locked export row (~14)", page.locator("#permMatrix tbody tr").count() == 14, str(page.locator("#permMatrix tbody tr").count()))
+        C.check("permissions: new remoteControl row present — admin locked ON, subadmin toggleable, user column locked '위임 불가 (항상 OFF)'", page.locator("#permMatrix tr[data-perm='remoteControl']").count() == 1 and page.locator("#permMatrix tr[data-perm='remoteControl'] input[data-role='subadmin']").count() == 1 and page.locator("#permMatrix tr[data-perm='remoteControl'] input[data-role='user']").count() == 0 and "위임 불가" in page.inner_text("#permMatrix tr[data-perm='remoteControl']"))
         C.check("permissions: new delegable moderation perms timeoutUser + banUser rows present (admin locked ON)", page.locator("#permMatrix tr[data-perm='timeoutUser']").count() == 1 and page.locator("#permMatrix tr[data-perm='banUser']").count() == 1)
         C.check("permissions: admin column checkboxes all checked & disabled (locked ON)", page.evaluate("Array.from(document.querySelectorAll('#permMatrix tr:not([data-locked]) td:nth-child(2) input')).every(i => i.checked && i.disabled)"))
         export_row = page.locator("#permMatrix tr[data-perm='export']")
@@ -1170,6 +1173,26 @@ def main():
         C.check("permissions reauth: permission.update audit recorded reauthenticated:true", len(upd_audits) == 1 and upd_audits[0].get("reauthenticated") is True, str(upd_audits[:1]))
         C.check("permissions reauth: success status notes 비밀번호 재인증 완료", "재인증" in page.inner_text("#permStatus"), page.inner_text("#permStatus"))
         C.check("permissions reauth: no hard delete in re-auth flow", not any(o.get("op") == "remove" or (o.get("op") == "set" and o.get("value") is None) for o in crit_ops))
+
+        # ── remoteControl (실시간 원격 제어) — 중요 권한 재인증 + user 고정 OFF 저장 확인
+        page.locator("label.switch:has(input[data-role='subadmin'][data-perm='remoteControl']) .track").click()
+        page.wait_for_timeout(120)
+        rc_draft = page.evaluate("({sub: document.querySelector(\"input[data-role='subadmin'][data-perm='remoteControl']\").checked, usrInputs: document.querySelectorAll(\"input[data-role='user'][data-perm='remoteControl']\").length})")
+        C.check("permissions: subadmin.remoteControl toggle ON recorded in draft; no user toggle exists (locked)", rc_draft == {"sub": True, "usrInputs": 0}, str(rc_draft))
+        ops_before_rcp = len(ops(page))
+        page.click("#permSaveBtn")
+        page.wait_for_selector("#modalBackdrop #reauthInput", timeout=4000)
+        C.check("permissions reauth: toggling subadmin.remoteControl opens password re-auth listing 실시간 원격 제어", page.locator("#reauthList li").count() == 1 and "실시간 원격 제어" in page.inner_text("#reauthList"), page.inner_text("#reauthList"))
+        page.fill("#reauthInput", "admin1234")
+        page.click("#reauthOk")
+        page.wait_for_selector("#modalBackdrop", state="detached", timeout=5000)
+        page.wait_for_timeout(500)
+        rc_perm = [o for o in ops_since(page, ops_before_rcp) if o["path"] == "permissions"]
+        saved_rc = rc_perm[0]["value"] if rc_perm else {}
+        C.check("permissions: saving remoteControl ON writes 13-key matrix — admin.remoteControl=true, subadmin.remoteControl=true, user.remoteControl=false",
+                len(rc_perm) == 1 and saved_rc.get("admin", {}).get("remoteControl") is True and saved_rc.get("subadmin", {}).get("remoteControl") is True and saved_rc.get("user", {}).get("remoteControl") is False and len(saved_rc.get("subadmin", {})) == 13,
+                str(list(saved_rc.get("subadmin", {}).keys())))
+        C.check("permissions: saved remoteControl matrix passes the harsh rules (0 denials)", len(denied(page)) == 0, str(denied(page)[:3]))
 
         # ── 관리자: 회원가입 승인 / 사용자 관리
         C.set_group("admin-users")
@@ -3637,6 +3660,332 @@ def main():
         C.check("feat admin(no users row): 0 console errors", len(errs) == 0, " | ".join(errs[:2]))
         no_hard_delete(page, "(feat admin no users row)")
         no_denied(page, "(feat admin no users row: reorder + autoApprove + timeout)")
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
+        # L. 📡 실시간 원격 제어 — /play/ 클라이언트 ↔ /admin/ 원격 제어 E2E
+        #    (두 페이지가 같은 컨텍스트의 localStorage 브리지로 같은 mock DB 공유 · 규칙 강제)
+        # ══════════════════════════════════════════════════════════════════
+        C.set_group("remote-e2e-admin")
+
+        def valid_ses_key(k):
+            return isinstance(k, str) and k.startswith("ses_") and 16 <= len(k) - 4 <= 48 and all(c.isalnum() or c in "_-" for c in k[4:])
+
+        def seed_ses(sid):
+            now_ms = int(time.time() * 1000)
+            return {"sessionId": sid, "quizId": "quiz-relay", "quizTitle": "릴레이 맞히기", "templateId": "relay-quiz",
+                    "ownerUid": "uid-user", "ownerLabel": "uid-user", "ip": "203.0.113.7", "viewerUid": "", "viewerEmail": "", "viewerName": "",
+                    "joinedAt": now_ms - 5000, "lastSeen": now_ms - 500, "active": True, "slideIndex": 0, "slideCount": 6,
+                    "revealed": False, "hasPassword": False, "slideLabels": "[]"}
+
+        def seed_cmd(cmd_id, issued_by="uid-admin", issued_by_email="admin@quiz.test"):
+            return {"cmdId": cmd_id, "type": "next", "slideIndex": 0, "fx": "", "issuedBy": issued_by, "issuedByEmail": issued_by_email,
+                    "issuedAt": int(time.time() * 1000) - 2000, "seq": 1}
+
+        SID_A = "ses_aaaaaaaaaaaaaaaaaaaaaaaa"
+        SID_B = "ses_bbbbbbbbbbbbbbbbbbbbbbbb"
+
+        ctx, _st = make_context(browser, seed_json, base, uid=None, config="mock", bridge=True, viewport={"width": 1440, "height": 1000})
+        play_errs, admin_errs = [], []
+        play = open_page(ctx, play_errs)
+        adm = open_page(ctx, admin_errs)
+        adm.add_init_script("window.__MOCK_AUTH_UID = 'uid-admin';")
+
+        # 1) /play/ 클라이언트 오픈 → liveSessions 자동 등록
+        play.goto(base + "play/?q=quiz-relay")
+        play.wait_for_selector("#playPlayer", state="visible", timeout=8000)
+        play.wait_for_function("Object.keys((window.__mockGet('liveSessions') || {})).length === 1", timeout=8000)
+        ses_all = play.evaluate("window.__mockGet('liveSessions')")
+        ses_id = list(ses_all.keys())[0]
+        ses = ses_all[ses_id]
+        C.check("remote: /play/ client auto-registers liveSessions/{ses_…} with crypto-random key", valid_ses_key(ses_id) and len(ses_id) >= 28, ses_id)
+        C.check("remote: session stores IP · template · quizTitle · creator · viewer(guest) · slide 0/6 · joinedAt/lastSeen/active/revealed",
+                ses.get("ip") == "203.0.113.7" and ses.get("templateId") == "relay-quiz" and ses.get("quizTitle") == "릴레이 맞히기"
+                and ses.get("ownerUid") == "uid-user" and ses.get("ownerLabel") == "uid-user"
+                and ses.get("viewerUid") == "" and ses.get("viewerEmail") == "" and ses.get("viewerName") == ""
+                and ses.get("slideIndex") == 0 and ses.get("slideCount") == 6 and ses.get("active") is True and ses.get("revealed") is False
+                and ses.get("joinedAt", 0) > 0 and ses.get("lastSeen", 0) > 0 and ses.get("hasPassword") is False,
+                str({k: ses.get(k) for k in ("ip", "templateId", "quizTitle", "ownerUid", "ownerLabel", "viewerUid", "viewerEmail", "slideIndex", "slideCount", "active", "revealed")}))
+        labels = json.loads(ses.get("slideLabels") or "[]")
+        C.check("remote: slideLabels carries safe slide summaries (6 slides; #3 제시어 + prompt snippet 사필, answers not included)",
+                isinstance(labels, list) and len(labels) == 6 and labels[2].get("n") == 3 and labels[2].get("k") == "제시어" and "사필" in labels[2].get("t", "") and "귀정" not in (ses.get("slideLabels") or ""), str(labels[:3]))
+        C.check("remote: /play/ registers onDisconnect (active:false) without hard delete", play.evaluate("window.__mockRuleChecks") > 0 and play.evaluate("typeof window.__mockFireDisconnect === 'function'"))
+        C.check("remote: /play/ session registration made 0 PERMISSION_DENIED", len(denied(play)) == 0, str(denied(play)[:3]))
+
+        # 2) 관리자 → 📡 실시간 원격 제어 탭
+        adm.goto(base + "admin/")
+        adm.wait_for_selector("#console", state="visible")
+        adm.wait_for_selector("#quizList .quiz-card")
+        adm_tabs = adm.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("remote admin: 📡 실시간 원격 제어 tab visible (admin)", adm_tabs == ["quizzes", "remote", "permissions", "users", "ip", "logs", "templates"] and "실시간 원격 제어" in adm.inner_text("#adminTabs .tab[data-tab='remote']"), str(adm_tabs))
+        adm.click("#adminTabs .tab[data-tab='remote']")
+        adm.wait_for_selector("#remoteList .remote-row[data-session-id='" + ses_id + "']", timeout=8000)
+        row = adm.locator("#remoteList .remote-row[data-session-id='" + ses_id + "']")
+        rtxt = row.inner_text()
+        C.check("remote admin: live list row shows all 7 required fields — IP · template · quiz name · entered time · slide · creator · viewer",
+                "203.0.113.7" in rtxt and "릴레이 맞히기" in rtxt and "relay-quiz" in rtxt and "1 / 6" in rtxt and ("user@quiz.test" in rtxt or "uid-user" in rtxt) and "비로그인 (게스트)" in rtxt and row.locator("[data-field='joined']").count() == 1,
+                rtxt[:260])
+        C.check("remote admin: quiz creator resolved to creator email/name (admin reads users) — fallback would be ownerUid",
+                "user@quiz.test" in row.locator("[data-field='owner']").inner_text(), row.locator("[data-field='owner']").inner_text())
+        C.check("remote admin: row shows Korean template label + id, 🟢 접속 중 badge, summary 접속 중 1대",
+                "릴레이 맞히기" in row.locator("[data-field='template']").inner_text() and "relay-quiz" in row.locator("[data-field='template']").inner_text()
+                and "접속 중" in row.locator("[data-field='status']").inner_text() and "접속 중 1대" in adm.inner_text("#remoteSummary"), adm.inner_text("#remoteSummary"))
+
+        # 3) 클라이언트 선택 → 원격 제어 패널
+        row.locator("[data-remote-open]").click()
+        adm.wait_for_selector("#remotePanelHost .remote-panel")
+        C.check("remote admin: tapping client opens control panel (prev/next/cover/end · reveal/hide · clearFx · 6 FX buttons)",
+                adm.locator("#remotePanelHost [data-rcmd='prev']").count() == 1 and adm.locator("#remotePanelHost [data-rcmd='next']").count() == 1
+                and adm.locator("#remotePanelHost [data-rcmd='cover']").count() == 1 and adm.locator("#remotePanelHost [data-rcmd='end']").count() == 1
+                and adm.locator("#remotePanelHost [data-rcmd='reveal']").count() == 1 and adm.locator("#remotePanelHost [data-rcmd='hide']").count() == 1
+                and adm.locator("#remotePanelHost [data-rcmd='clearFx']").count() == 1 and adm.locator("#remotePanelHost [data-rcmd='fx']").count() == 6)
+
+        # 4) 다음 슬라이드
+        n_ops = len(ops(adm))
+        adm.locator("#remotePanelHost [data-rcmd='next']").click()
+        play.wait_for_function("document.querySelector('#playPos').textContent.startsWith('2 / 6')", timeout=8000)
+        C.check("remote admin→client: 다음 슬라이드 ▶ advances client to 2 / 6", "2 / 6" in play.inner_text("#playPos"), play.inner_text("#playPos"))
+        cmd_ops = [o for o in ops_since(adm, n_ops) if o["path"].startswith("remoteCommands/" + ses_id + "/")]
+        C.check("remote admin: command appended to remoteCommands/{sessionId}/{cmdId} (type=next · issuedBy=uid-admin · issuedByEmail · issuedAt · seq · cmdId===key)",
+                len(cmd_ops) == 1 and cmd_ops[0]["value"].get("type") == "next" and cmd_ops[0]["value"].get("issuedBy") == "uid-admin"
+                and cmd_ops[0]["value"].get("issuedByEmail") == "admin@quiz.test" and cmd_ops[0]["value"].get("cmdId") == cmd_ops[0]["path"].split("/")[-1]
+                and cmd_ops[0]["value"].get("issuedAt", 0) > 0 and cmd_ops[0]["value"].get("seq", 0) >= 1, str(cmd_ops[:1])[:240])
+        play.wait_for_function("(window.__mockGet('liveSessions/" + ses_id + "') || {}).slideIndex === 1", timeout=8000)
+        adm.wait_for_function("document.querySelector('#remoteLiveState') && document.querySelector('#remoteLiveState').dataset.liveSlide === '1'", timeout=8000)
+        C.check("remote admin: client updates liveSessions.slideIndex → 1; panel live state shows 2 / 6", "2 / 6" in adm.inner_text("#remoteLiveState") and play.evaluate("window.__mockGet('liveSessions/" + ses_id + "').slideIndex") == 1)
+        C.check("remote admin: 전송됨 toast feedback + #remoteSent shows sent command", adm.locator("#remoteSent[data-sent='1']").count() == 1 and "전송됨" in adm.inner_text("#remoteSent") and "다음 슬라이드" in adm.inner_text("#remoteSent"), adm.inner_text("#remoteSent"))
+        C.check("remote admin: client row live-updates to current slide 2 / 6", "2 / 6" in adm.locator("#remoteList .remote-row[data-session-id='" + ses_id + "'] [data-field='slide']").inner_text())
+
+        # 5) 이전 슬라이드
+        adm.locator("#remotePanelHost [data-rcmd='prev']").click()
+        play.wait_for_function("document.querySelector('#playPos').textContent.startsWith('1 / 6')", timeout=8000)
+        play.wait_for_function("(window.__mockGet('liveSessions/" + ses_id + "') || {}).slideIndex === 0", timeout=8000)
+        C.check("remote admin→client: ◀ 이전 슬라이드 steps client back to 1 / 6", "1 / 6" in play.inner_text("#playPos"), play.inner_text("#playPos"))
+
+        # 6) 엔딩 · 처음(표지)
+        adm.locator("#remotePanelHost [data-rcmd='end']").click()
+        play.wait_for_function("document.querySelector('#playPos').textContent.startsWith('6 / 6')", timeout=8000)
+        C.check("remote admin→client: 엔딩 jumps client to last slide 6 / 6", "6 / 6" in play.inner_text("#playPos"))
+        adm.locator("#remotePanelHost [data-rcmd='cover']").click()
+        play.wait_for_function("document.querySelector('#playPos').textContent.startsWith('1 / 6')", timeout=8000)
+        C.check("remote admin→client: 처음(표지) jumps client back to 1 / 6", "1 / 6" in play.inner_text("#playPos"))
+
+        # 7) 전체 슬라이드 목록 보기 → 슬라이드 점프 (goto #3)
+        adm.click("#remoteSlidesToggle")
+        adm.wait_for_selector("#remoteSlideList .remote-slide-item")
+        C.check("remote admin: 전체 슬라이드 목록 보기 lists 6 slides with safe summaries (사필 at #3)",
+                adm.locator("#remoteSlideList .remote-slide-item").count() == 6 and "사필" in adm.locator("#remoteSlideList [data-slide-item='3']").inner_text(), adm.locator("#remoteSlideList [data-slide-item='3']").inner_text())
+        adm.locator("#remoteSlideList [data-slide-item='3']").click()
+        play.wait_for_function("document.querySelector('#playPos').textContent.startsWith('3 / 6')", timeout=8000)
+        C.check("remote admin→client: slide jump (goto #3) moves client straight to 3 / 6 (사필 prompt on screen)", "3 / 6" in play.inner_text("#playPos") and "사필" in play.inner_text("#playStage"), play.inner_text("#playPos"))
+        play.wait_for_function("(window.__mockGet('liveSessions/" + ses_id + "') || {}).slideIndex === 2", timeout=8000)
+
+        # 8) 정답 보기 / 숨기기
+        adm.locator("#remotePanelHost [data-rcmd='reveal']").click()
+        play.wait_for_function("document.querySelector('#playStage').innerText.includes('귀정')", timeout=8000)
+        play.wait_for_function("(window.__mockGet('liveSessions/" + ses_id + "') || {}).revealed === true", timeout=8000)
+        C.check("remote admin→client: 정답 보기 reveals answer 귀정 + liveSessions.revealed=true", "귀정" in play.inner_text("#playStage") and play.evaluate("window.__mockGet('liveSessions/" + ses_id + "').revealed") is True, play.inner_text("#playStage")[:80])
+        adm.locator("#remotePanelHost [data-rcmd='hide']").click()
+        play.wait_for_function("!document.querySelector('#playStage').innerText.includes('귀정')", timeout=8000)
+        play.wait_for_function("(window.__mockGet('liveSessions/" + ses_id + "') || {}).revealed === false", timeout=8000)
+        C.check("remote admin→client: 정답 숨기기 hides 귀정 again + liveSessions.revealed=false", "귀정" not in play.inner_text("#playStage"))
+
+        # 9) FX 애니메이션 (마이크 · 커튼 · 방울 · 컨페티 · 박수 · 지우기)
+        def click_fx(fx):
+            adm.locator("#remotePanelHost [data-rcmd='fx'][data-fx='" + fx + "']").click()
+
+        click_fx("mic-drop")
+        play.wait_for_function("!!document.querySelector('#playFxLayer [data-fx=\"mic-drop\"]')", timeout=8000)
+        C.check("remote FX: 🎤 마이크 떨어뜨리기 overlay appears on client (SVG mic + screen shake)",
+                play.locator("#playFxLayer [data-fx='mic-drop']").count() == 1 and play.locator("#playFxLayer [data-fx='mic-drop'] svg").count() == 1 and play.evaluate("document.querySelector('#playPlayer').classList.contains('fx-shake')"))
+        C.check("remote FX: overlay layer is pointer-events:none (viewers never blocked)", play.evaluate("getComputedStyle(document.querySelector('#playFxLayer')).pointerEvents") == "none")
+        play.wait_for_function("!document.querySelector('#playFxLayer [data-fx=\"mic-drop\"]')", timeout=6000)
+        C.check("remote FX: mic-drop auto-cleans after finishing", play.locator("#playFxLayer [data-fx='mic-drop']").count() == 0)
+
+        click_fx("curtain")
+        play.wait_for_function("!!document.querySelector('#playFxLayer [data-fx=\"curtain\"]')", timeout=8000)
+        play.wait_for_timeout(1000)
+        C.check("remote FX: 🎭 커튼 쳐지기 closes theater curtain overlay and STAYS on screen (2 panels + valance)",
+                play.locator("#playFxLayer [data-fx='curtain']").count() == 1 and play.locator("#playFxLayer [data-fx='curtain'] .fx-curtain-panel").count() == 2 and play.locator("#playFxLayer [data-fx='curtain'] .fx-curtain-valance").count() == 1)
+        click_fx("curtain-open")
+        play.wait_for_function("!document.querySelector('#playFxLayer [data-fx=\"curtain\"]')", timeout=8000)
+        C.check("remote FX: 🎭 커튼 열기 opens and removes curtain overlay", play.locator("#playFxLayer [data-fx='curtain']").count() == 0)
+
+        click_fx("bubbles")
+        play.wait_for_function("document.querySelectorAll('#playFxLayer [data-fx=\"bubbles\"] .fx-bubble').length >= 10", timeout=8000)
+        C.check("remote FX: 🫧 방울 올라오기 spawns colorful bubbles rising from the bottom", play.locator("#playFxLayer [data-fx='bubbles'] .fx-bubble").count() >= 10)
+        play.wait_for_function("!document.querySelector('#playFxLayer [data-fx=\"bubbles\"]')", timeout=7000)
+        C.check("remote FX: bubbles auto-clean after popping", play.locator("#playFxLayer [data-fx='bubbles']").count() == 0)
+
+        click_fx("confetti")
+        play.wait_for_function("document.querySelectorAll('#playFxLayer [data-fx=\"confetti\"] .fx-confetti-piece').length >= 30", timeout=8000)
+        C.check("remote FX: 🎉 컨페티 폭죽 rains confetti pieces on client", play.locator("#playFxLayer [data-fx='confetti'] .fx-confetti-piece").count() >= 30)
+
+        click_fx("applause")
+        play.wait_for_function("!!document.querySelector('#playFxLayer [data-fx=\"applause\"]')", timeout=8000)
+        C.check("remote FX: 👏 박수 · 응원 shows clapping overlay on client", play.locator("#playFxLayer [data-fx='applause'] .fx-clap").count() >= 10 and "짝짝짝" in play.inner_text("#playFxLayer [data-fx='applause']"))
+
+        click_fx("curtain")
+        play.wait_for_function("!!document.querySelector('#playFxLayer [data-fx=\"curtain\"]')", timeout=8000)
+        adm.locator("#remotePanelHost [data-rcmd='clearFx']").click()
+        play.wait_for_function("document.querySelector('#playFxLayer').children.length === 0", timeout=8000)
+        C.check("remote FX: 🧹 효과 지우기 clears ALL overlays (incl. curtain) on client", play.locator("#playFxLayer").evaluate("el => el.children.length") == 0)
+
+        # 10) 미리보기 스크린샷 ① 관리자 원격 제어 패널 (슬라이드 목록 열림)
+        clear_toasts(adm)
+        adm.wait_for_timeout(250)
+        adm.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-remote-panel.png"))
+        #    ② 클라이언트 화면의 커튼 FX
+        click_fx("curtain")
+        play.wait_for_function("!!document.querySelector('#playFxLayer [data-fx=\"curtain\"]')", timeout=8000)
+        play.wait_for_timeout(950)
+        clear_toasts(play)
+        play.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-remote-fx.png"))
+        click_fx("curtain-open")
+        play.wait_for_function("!document.querySelector('#playFxLayer [data-fx=\"curtain\"]')", timeout=8000)
+
+        # 11) 45초 이상 하트비트 없는 세션은 목록에서 숨겨짐 (stale filter) → 복귀하면 다시 보임
+        adm.evaluate("(() => { const p = 'liveSessions/" + ses_id + "'; window.__mockUpdate(p, Object.assign(window.__mockGet(p), { lastSeen: Date.now() - 60000 })); return 1; })()")
+        adm.wait_for_function("document.querySelectorAll('#remoteList .remote-row').length === 0", timeout=8000)
+        C.check("remote admin: stale session (lastSeen > 45s) hidden by default · summary notes 최근 비활성 1대", "최근 비활성 1대" in adm.inner_text("#remoteSummary"), adm.inner_text("#remoteSummary"))
+        adm.evaluate("(() => { const p = 'liveSessions/" + ses_id + "'; window.__mockUpdate(p, Object.assign(window.__mockGet(p), { lastSeen: Date.now() })); return 1; })()")
+        adm.wait_for_selector("#remoteList .remote-row[data-session-id='" + ses_id + "']", timeout=8000)
+        C.check("remote admin: fresh heartbeat brings the client back into the active list", adm.locator("#remoteList .remote-row[data-session-id='" + ses_id + "']").count() == 1)
+
+        # 12) onDisconnect 시뮬레이션 → active:false (하드 삭제 없음) → 기본 숨김 → 최근 비활성 토글에서 ⚪ 비활성 으로 보임
+        disc_res = play.evaluate("window.__mockFireDisconnect()")
+        C.check("remote: onDisconnect fires update(active:false, lastSeen) under rules (allowed · 0 denies)", isinstance(disc_res, list) and len(disc_res) == 1 and disc_res[0] is True and len(denied(play)) == 0, f"{disc_res}/{denied(play)[:3]}")
+        play.wait_for_function("(window.__mockGet('liveSessions/" + ses_id + "') || {}).active === false", timeout=8000)
+        ses_after = play.evaluate("window.__mockGet('liveSessions/" + ses_id + "')")
+        C.check("remote: disconnected session record is kept with active:false (NO hard delete)", bool(ses_after) and ses_after.get("active") is False)
+        adm.wait_for_function("document.querySelectorAll('#remoteList .remote-row').length === 0", timeout=8000)
+        C.check("remote admin: inactive client hidden from active list by default", adm.locator("#remoteList .remote-row").count() == 0)
+        adm.check("#remotePeekInactive")
+        adm.wait_for_selector("#remoteList .remote-row[data-session-id='" + ses_id + "']", timeout=8000)
+        C.check("remote admin: 최근 비활성 클라이언트 보기 toggle reveals it marked ⚪ 비활성", "비활성" in adm.locator("#remoteList .remote-row[data-session-id='" + ses_id + "'] [data-field='status']").inner_text())
+
+        # 13) 게스트(/play/)는 명령 쓰기·세션 목록 조회 불가 (규칙 차단)
+        clear_denied(play)
+        w_guest_cmd = sdk_write_ts(play, "remoteCommands/" + ses_id + "/cmd-guest-1", {"cmdId": "cmd-guest-1", "type": "next", "slideIndex": 0, "fx": "", "issuedBy": "", "issuedByEmail": "", "seq": 1}, {"issuedAt": 0})
+        r_guest_sessions = sdk_read(play, "liveSessions")
+        C.check("remote guest(/play/): writing a remote command DENIED and listing liveSessions DENIED by rules", w_guest_cmd == "PERMISSION_DENIED" and r_guest_sessions == "PERMISSION_DENIED", f"{w_guest_cmd}/{r_guest_sessions}")
+        clear_denied(play)
+
+        C.check("remote admin session: 0 console errors", len(admin_errs) == 0, " | ".join(admin_errs[:3]))
+        C.check("remote /play/ session: 0 console errors", len(play_errs) == 0, " | ".join(play_errs[:3]))
+        no_denied(adm, "(remote admin E2E session)")
+        no_denied(play, "(remote /play/ client E2E session)")
+        no_hard_delete(adm, "(remote admin E2E session)")
+        no_hard_delete(play, "(remote client E2E session)")
+        ctx.close()
+
+        # ── 원격 제어 역할별 접근 (subadmin ON/OFF · user · pending/미승인) ──
+        C.set_group("remote-roles")
+
+        # 1) subadmin remoteControl ON → 탭 보임 + 실제로 클라이언트 제어 가능 (issuedBy=uid-sub)
+        sub_on_seed = json.loads(seed_json)
+        sub_on_seed["db"]["permissions"]["subadmin"]["remoteControl"] = True
+        ctx, _st = make_context(browser, json.dumps(sub_on_seed, ensure_ascii=False), base, uid=None, config="mock", bridge=True, viewport={"width": 1440, "height": 1000})
+        sub_errs = []
+        play2 = open_page(ctx, sub_errs)
+        subp = open_page(ctx, sub_errs)
+        subp.add_init_script("window.__MOCK_AUTH_UID = 'uid-sub';")
+        play2.goto(base + "play/?q=quiz-relay")
+        play2.wait_for_selector("#playPlayer", state="visible", timeout=8000)
+        play2.wait_for_function("Object.keys((window.__mockGet('liveSessions') || {})).length === 1", timeout=8000)
+        sid2 = list(play2.evaluate("window.__mockGet('liveSessions')").keys())[0]
+        subp.goto(base + "admin/")
+        subp.wait_for_selector("#console", state="visible")
+        sub_tabs = subp.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("remote subadmin(remoteControl ON): sees 📡 실시간 원격 제어 tab (quizzes/remote/users/templates)", sub_tabs == ["quizzes", "remote", "users", "templates"], str(sub_tabs))
+        subp.click("#adminTabs .tab[data-tab='remote']")
+        subp.wait_for_selector("#remoteList .remote-row[data-session-id='" + sid2 + "']", timeout=8000)
+        subp.locator("#remoteList .remote-row[data-session-id='" + sid2 + "'] [data-remote-open]").click()
+        subp.wait_for_selector("#remotePanelHost .remote-panel")
+        subp.locator("#remotePanelHost [data-rcmd='next']").click()
+        play2.wait_for_function("document.querySelector('#playPos').textContent.startsWith('2 / 6')", timeout=8000)
+        C.check("remote subadmin(ON)→client: can advance client slide to 2 / 6", "2 / 6" in play2.inner_text("#playPos"), play2.inner_text("#playPos"))
+        subp.locator("#remotePanelHost [data-rcmd='fx'][data-fx='mic-drop']").click()
+        play2.wait_for_function("!!document.querySelector('#playFxLayer [data-fx=\"mic-drop\"]')", timeout=8000)
+        C.check("remote subadmin(ON)→client: can send FX (mic-drop overlay appears)", play2.locator("#playFxLayer [data-fx='mic-drop']").count() == 1)
+        sub_cmds = [o for o in ops(subp) if o["path"].startswith("remoteCommands/")]
+        C.check("remote subadmin(ON): commands recorded with issuedBy=uid-sub · issuedByEmail=sub@quiz.test", len(sub_cmds) == 2 and all(o["value"].get("issuedBy") == "uid-sub" and o["value"].get("issuedByEmail") == "sub@quiz.test" for o in sub_cmds), str(len(sub_cmds)))
+        C.check("remote subadmin(ON): 0 console errors", len(sub_errs) == 0, " | ".join(sub_errs[:2]))
+        no_denied(subp, "(remote subadmin ON page)")
+        no_denied(play2, "(remote subadmin ON play client)")
+        no_hard_delete(subp, "(remote subadmin ON)")
+        no_hard_delete(play2, "(remote subadmin ON client)")
+        ctx.close()
+
+        # 2) subadmin remoteControl OFF → 탭 없음 + 규칙 DENIED (목록·세션 읽기 · 명령 쓰기 · 세션 비활성화)
+        base_off_seed = json.loads(seed_json)
+        base_off_seed["db"]["permissions"]["subadmin"]["remoteControl"] = False
+        base_off_seed["db"]["liveSessions"] = {SID_A: seed_ses(SID_A)}
+        base_off_seed["db"]["remoteCommands"] = {SID_A: {"cmd-seed-1": seed_cmd("cmd-seed-1")}}
+        ctx, _st = make_context(browser, json.dumps(base_off_seed, ensure_ascii=False), base, uid="uid-sub", config="mock")
+        s_off_errs = []
+        page = open_page(ctx, s_off_errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        tabs_off = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("remote subadmin(remoteControl OFF): no 📡 tab (quizzes/users/templates only)", tabs_off == ["quizzes", "users", "templates"], str(tabs_off))
+        clear_denied(page)
+        r_s1 = sdk_read(page, "liveSessions")
+        r_s2 = sdk_read(page, "liveSessions/" + SID_A)
+        r_c1 = sdk_read(page, "remoteCommands")
+        w_c = sdk_write_ts(page, "remoteCommands/" + SID_A + "/cmd-off-1", {"cmdId": "cmd-off-1", "type": "next", "slideIndex": 0, "fx": "", "issuedBy": "uid-sub", "issuedByEmail": "sub@quiz.test", "seq": 2}, {"issuedAt": 0})
+        w_end = sdk_write_ts(page, "liveSessions/" + SID_A, dict(seed_ses(SID_A), active=False), {"lastSeen": 0})
+        C.check("remote subadmin(OFF): liveSessions parent/child reads DENIED · remoteCommands parent listing DENIED · exact-key child read ALLOW(unguessable key) in rules", r_s1 == "PERMISSION_DENIED" and r_s2 == "PERMISSION_DENIED" and r_c1 == "PERMISSION_DENIED" and sdk_read(page, "remoteCommands/" + SID_A) == "ALLOW", f"{r_s1}/{r_s2}/{r_c1}")
+        C.check("remote subadmin(OFF): sending remote command DENIED · marking session inactive DENIED by rules", w_c == "PERMISSION_DENIED" and w_end == "PERMISSION_DENIED", f"{w_c}/{w_end}")
+        C.check("remote subadmin(OFF): 0 console errors", len(s_off_errs) == 0, " | ".join(s_off_errs[:2]))
+        clear_denied(page)
+        no_denied(page, "(remote subadmin OFF cleared)")
+        ctx.close()
+
+        # 3) plain user (even with corrupted matrix user.remoteControl=true) → 탭 없음 + 규칙 DENIED
+        user_rc_seed = json.loads(seed_json)
+        user_rc_seed["db"]["permissions"]["user"]["remoteControl"] = True
+        user_rc_seed["db"]["liveSessions"] = {SID_A: seed_ses(SID_A)}
+        user_rc_seed["db"]["remoteCommands"] = {SID_A: {"cmd-seed-1": seed_cmd("cmd-seed-1")}}
+        ctx, _st = make_context(browser, json.dumps(user_rc_seed, ensure_ascii=False), base, uid="uid-user", config="mock")
+        u_errs = []
+        page = open_page(ctx, u_errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        tabs_u = page.evaluate("Array.from(document.querySelectorAll('#adminTabs .tab')).filter(b => !b.hidden).map(b => b.dataset.tab)")
+        C.check("remote user: 📡 tab NOT shown for plain user (even if user.remoteControl is forced true in DB)", tabs_u == ["quizzes", "templates"], str(tabs_u))
+        clear_denied(page)
+        r_us = sdk_read(page, "liveSessions")
+        r_uc = sdk_read(page, "remoteCommands")
+        w_uc = sdk_write_ts(page, "remoteCommands/" + SID_A + "/cmd-user-1", {"cmdId": "cmd-user-1", "type": "next", "slideIndex": 0, "fx": "", "issuedBy": "uid-user", "issuedByEmail": "user@quiz.test", "seq": 2}, {"issuedAt": 0})
+        w_uf = sdk_write_ts(page, "permissions/user/remoteControl", False)
+        C.check("remote user: liveSessions/remoteCommands reads DENIED · command write DENIED · cannot rewrite permissions/user/remoteControl", r_us == "PERMISSION_DENIED" and r_uc == "PERMISSION_DENIED" and w_uc == "PERMISSION_DENIED" and w_uf == "PERMISSION_DENIED", f"{r_us}/{r_uc}/{w_uc}/{w_uf}")
+        C.check("remote user: 0 console errors", len(u_errs) == 0, " | ".join(u_errs[:2]))
+        clear_denied(page)
+        no_denied(page, "(remote user cleared)")
+        ctx.close()
+
+        # 4) subadmin(remoteControl ON) 권한 상승 시도 — roles/permissions/admin 변경 불가 + spoof/타입 오류/덮어쓰기 불가
+        esc_seed = json.loads(json.dumps(sub_on_seed))
+        esc_seed["db"]["liveSessions"] = {SID_A: seed_ses(SID_A)}
+        esc_seed["db"]["remoteCommands"] = {SID_A: {"cmd-seed-1": seed_cmd("cmd-seed-1")}}
+        ctx, _st = make_context(browser, json.dumps(esc_seed, ensure_ascii=False), base, uid="uid-sub", config="mock")
+        esc_errs = []
+        page = open_page(ctx, esc_errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        clear_denied(page)
+        e_roles = sdk_write(page, "roles/uid-sub", "admin")
+        e_perm = sdk_write(page, "permissions/subadmin", {"viewQuizzes": True})
+        e_perm_admin = sdk_write(page, "permissions/admin/remoteControl", False)
+        e_admin_target = sdk_write_ts(page, "remoteCommands/" + SID_A + "/cmd-spoof-1", {"cmdId": "cmd-spoof-1", "type": "next", "slideIndex": 0, "fx": "", "issuedBy": "uid-admin", "issuedByEmail": "admin@quiz.test", "seq": 2}, {"issuedAt": 0})
+        e_bad_type = sdk_write_ts(page, "remoteCommands/" + SID_A + "/cmd-bad-1", {"cmdId": "cmd-bad-1", "type": "selfdestruct", "slideIndex": 0, "fx": "", "issuedBy": "uid-sub", "issuedByEmail": "sub@quiz.test", "seq": 2}, {"issuedAt": 0})
+        e_unknown = sdk_write_ts(page, "remoteCommands/" + SID_A + "/cmd-bad-2", {"cmdId": "cmd-bad-2", "type": "next", "slideIndex": 0, "fx": "", "issuedBy": "uid-sub", "issuedByEmail": "sub@quiz.test", "seq": 2, "evil": 1}, {"issuedAt": 0})
+        e_overwrite = sdk_write_ts(page, "remoteCommands/" + SID_A + "/cmd-seed-1", {"cmdId": "cmd-seed-1", "type": "next", "slideIndex": 0, "fx": "", "issuedBy": "uid-sub", "issuedByEmail": "sub@quiz.test", "seq": 2}, {"issuedAt": 0})
+        C.check("remote escalation: subadmin(ON) cannot write roles / permissions / permissions/admin/* (no privilege escalation)", e_roles == "PERMISSION_DENIED" and e_perm == "PERMISSION_DENIED" and e_perm_admin == "PERMISSION_DENIED", f"{e_roles}/{e_perm}/{e_perm_admin}")
+        C.check("remote escalation: command with spoofed issuedBy · invalid type · unknown field · overwrite existing command all DENIED", e_admin_target == "PERMISSION_DENIED" and e_bad_type == "PERMISSION_DENIED" and e_unknown == "PERMISSION_DENIED" and e_overwrite == "PERMISSION_DENIED", f"{e_admin_target}/{e_bad_type}/{e_unknown}/{e_overwrite}")
+        clear_denied(page)
+        no_denied(page, "(remote escalation cleared)")
         ctx.close()
 
         browser.close()

@@ -113,6 +113,25 @@ database.rules.json
 - **제재 · 운영 기록** (`moderationLogs`): `timeout.set/clear · ban.set/clear · ipban.set/clear · autoApprove.toggle · status.flip` — **append-only(수정·삭제 불가)**, 읽기는 관리자 또는 `viewLogs` 권한. `접속 · 운영 로그` 탭의 `제재 기록` 세그먼트에서 볼 수 있어요.
 - **위임 권한**: `권한 관리` 매트릭스에 `timeoutUser`(이용 제한) · `banUser`(계정 차단/해제) 가 추가됐어요(기본 OFF, admin 고정 ON, 계층 불변식 적용, 변경 시 재인증). 비관리자는 일반 사용자(user 역할) 계정만, 위임받은 해당 권한 범위에서만 다룰 수 있고 admin·부관리자 계정은 절대 불가예요.
 
+## 📡 실시간 원격 제어 · FX 애니메이션 (2026-12-24)
+
+관리자가 `/play/` 로 열린 송출 화면을 실시간으로 보고, 클라이언트를 선택해 원격으로 조작해요.
+
+- **접근 권한** (`permissions/{role}.remoteControl`): **관리자 고정 ON** · **부관리자는 관리자가 `권한 관리` 에서 켰을 때만**(기본 OFF) · **일반 사용자(user) 는 항상 OFF**(매트릭스에서 위임 불가, 규칙에서도 `user.remoteControl !== true` 강제). 중요 권한이라 토글 변경 시 관리자 비밀번호 재인증을 요구해요.
+- **`/admin/` 의 새 탭 `📡 실시간 원격 제어`**: 접속 중인 클라이언트 목록을 실시간(`on('value')`)으로 받아요.
+  - 각 행에 ① IP ② 템플릿(`릴레이 맞히기` / `몸으로 말해요` + templateId) ③ 퀴즈 이름 ④ 입장 시각 ⑤ 현재 슬라이드(`n / 전체`) ⑥ 퀴즈 제작자 ⑦ 로그인 시청자(없으면 `비로그인 (게스트)`)를 표시.
+  - 기본은 `active !== false` 이고 `now - lastSeen <= 45초` 인 활성 클라이언트만 보여요. `최근 비활성 클라이언트 보기` 체크박스로 최근 비활성을 확인할 수 있어요.
+- **원격 제어 패널** (클라이언트 선택): `◀ 이전 슬라이드` · `다음 슬라이드 ▶` · `처음(표지)` · `엔딩` · `전체 슬라이드 목록 보기`(번호 + 종류 + 짧은 제시어로 원하는 슬라이드 바로 `goto`) · `정답 보기` / `정답 숨기기` / `정답 토글` · `효과 지우기`. 명령을 보내면 `전송됨` 토스트와 `#remoteSent` 피드백이 남고, 슬라이드·정답 상태는 실시간으로 갱신돼요.
+- **FX 애니메이션** (`/play/` 의 `#playFxLayer`, 순수 CSS + SVG/DOM, `pointer-events: none`):
+  - 🎤 `mic-drop` 마이크가 떨어져 착지·바운스 + 화면 흔들림 (자동 정리)
+  - 🎭 `curtain` / `curtain-open` 극장 커튼이 닫히고 **열거나 효과를 지울 때까지 유지**
+  - 🫧 `bubbles` 방울이 아래에서 올라오며 터짐 (자동 정리) · 🎉 `confetti` 컨페티 폭죽 · 👏 `applause` 박수/응원 (자동 정리)
+- **RTDB 구조와 규칙** (하드 삭제 없음 · 모두 `$other: {".validate": false}`):
+  - `liveSessions/{sessionId}` — 키 `^ses_[A-Za-z0-9_-]{16,48}$`(crypto 랜덤 `ses_`+24 hex). `/play/` 가 입장 시 등록하고 15초 하트비트(`lastSeen`) · 슬라이드/정답 변경 시 상태를 갱신하며, `onDisconnect().update({ active:false, lastSeen })` 로 끊김을 표시해요. 규칙은 생성 시 `joinedAt/lastSeen === now · active:true · revealed:false · slideIndex:0 · 실제 존재하는 삭제되지 않은 퀴즈`, 갱신 시 메타(세션ID·퀴즈·제목·템플릿·제작자·IP·시청자·joinedAt·슬라이드 수·비밀번호 여부·슬라이드 라벨) 불변 + `lastSeen === now` + 뷰어 신원 유지(로그인 시 `viewerUid === auth.uid`, 게스트는 `''`)를 강제해요. 읽기는 관리자 또는 `remoteControl` 이 켜진 승인된 부관리자만. 컨트롤러는 기존 세션을 `active:false` 로 내리는 것만 가능해요.
+  - `remoteCommands/{sessionId}/{cmdId}` — append-only(`data.exists() === false` 에서만 생성). 부모 읽기는 컨트롤러만, 자식(`{sessionId}`) 읽기는 정확한 추측 불가 세션 키를 아는 `/play/` 클라이언트만. 쓰기는 `ADMIN` 또는 `remoteControl` 이 켜진 승인된 부관리자만(비로그인·일반 사용자·권한 OFF 부관리자 불가). 필드는 `cmdId · type(prev|next|goto|reveal|hide|toggleReveal|fx|clearFx|cover|end) · slideIndex · fx(""|mic-drop|curtain|curtain-open|bubbles|confetti|applause) · issuedBy · issuedByEmail · issuedAt · seq`, `issuedBy === auth.uid` · `issuedAt === now` · `seq >= 1` 강제.
+  - 비밀번호 퀴즈는 `slideLabels` 에 슬라이드 번호만 담아(제목·제시어 비노출) 목록에서도 번호로 점프할 수 있어요.
+- **미리보기**: `downloads/quiz-preview-remote-panel.png` (관리자 패널) · `downloads/quiz-preview-remote-fx.png` (클라이언트 커튼 FX).
+
 ## 기본 폰트
 
 - 사이트 크롬(`/`, `/admin/`, `/play/` 컨트롤·게이트·모달)은 중계 온과 같은 **Pretendard**(`pretendard-dynamic-subset.css`)를 사용해요.

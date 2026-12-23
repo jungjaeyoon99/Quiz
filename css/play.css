@@ -148,6 +148,158 @@ body.play-page::before { display: none; }
 .play-ov-item .k { font-size: 10.5px; color: rgba(255,255,255,.55); }
 .play-ov-item .t { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.35; }
 
+/* ══════════════════════════════════════════════════════════════════════
+   원격 제어 FX 애니메이션 (순수 CSS + SVG/DOM · 포인터 이벤트 차단 없음)
+   ══════════════════════════════════════════════════════════════════════ */
+.play-fx-layer {
+  position: absolute; inset: 0; z-index: 7;
+  overflow: hidden; pointer-events: none;
+}
+.play-fx-layer .fx-item { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.play-fx-layer .fx-item * { pointer-events: none; }
+
+/* 화면 흔들림 (마이크 착지) */
+.play-player.fx-shake { animation: fxShake .58s cubic-bezier(.36,.07,.19,.97) both; }
+@keyframes fxShake {
+  0%, 100% { transform: translate(0, 0); }
+  12% { transform: translate(-10px, 6px) rotate(-.4deg); }
+  26% { transform: translate(9px, -7px) rotate(.35deg); }
+  42% { transform: translate(-8px, 4px); }
+  58% { transform: translate(6px, -4px); }
+  74% { transform: translate(-4px, 2px); }
+  88% { transform: translate(2px, -1px); }
+}
+
+/* 🎤 마이크 떨어뜨리기 */
+.fx-mic-drop .fx-mic {
+  position: absolute; left: 50%; bottom: 5%;
+  transform: translate(-50%, -180vh) rotate(-24deg);
+  animation: fxMicFall 1s cubic-bezier(.5,.05,.8,.4) forwards, fxMicBounce .68s cubic-bezier(.2,.8,.3,1) 1s forwards;
+  filter: drop-shadow(0 18px 22px rgba(0,0,0,.55));
+  will-change: transform;
+}
+@keyframes fxMicFall {
+  0% { transform: translate(-50%, -180vh) rotate(-24deg); }
+  80% { transform: translate(-50%, 0) rotate(8deg); }
+  100% { transform: translate(-50%, -5vh) rotate(14deg); }
+}
+@keyframes fxMicBounce {
+  0% { transform: translate(-50%, -5vh) rotate(14deg); }
+  42% { transform: translate(-50%, -17vh) rotate(22deg); }
+  100% { transform: translate(-50%, -3vh) rotate(12deg); }
+}
+.fx-mic-drop .fx-mic-impact {
+  position: absolute; left: 50%; bottom: 7%; width: 26vw; height: 26vw; max-width: 320px; max-height: 320px;
+  transform: translate(-50%, 50%) scale(.2); border-radius: 50%;
+  background: radial-gradient(circle, rgba(255,236,170,.9) 0%, rgba(250,97,45,.5) 34%, rgba(250,97,45,0) 68%);
+  opacity: 0; animation: fxImpact .65s ease-out 1.2s forwards;
+}
+@keyframes fxImpact {
+  0% { opacity: .95; transform: translate(-50%, 50%) scale(.2); }
+  100% { opacity: 0; transform: translate(-50%, 50%) scale(1.35); }
+}
+
+/* 🎭 커튼 (닫힘 유지 → curtain-open / clearFx 전까지) */
+.fx-curtain .fx-curtain-panel {
+  position: absolute; top: 0; bottom: 0; width: 52%;
+  background:
+    repeating-linear-gradient(90deg, rgba(0,0,0,.22) 0, rgba(0,0,0,.22) 12px, rgba(255,255,255,.06) 24px, rgba(0,0,0,0) 48px, rgba(0,0,0,.18) 60px),
+    linear-gradient(180deg, #8f1622, #6b0d16 55%, #3f0710);
+  will-change: transform;
+}
+.fx-curtain .fx-curtain-panel.left {
+  left: 0; border-right: 3px solid rgba(0,0,0,.5);
+  box-shadow: 18px 0 40px -12px rgba(0,0,0,.65);
+  animation: fxCurtainLeftIn .75s cubic-bezier(.2,.8,.2,1) forwards;
+}
+.fx-curtain .fx-curtain-panel.right {
+  right: 0; border-left: 3px solid rgba(0,0,0,.5);
+  box-shadow: -18px 0 40px -12px rgba(0,0,0,.65);
+  animation: fxCurtainRightIn .75s cubic-bezier(.2,.8,.2,1) forwards;
+}
+.fx-curtain .fx-curtain-valance {
+  position: absolute; top: 0; left: 0; right: 0; height: 9%; min-height: 34px;
+  background: linear-gradient(180deg, #c2202f, #7a0f19 70%, #4a0710);
+  border-bottom: 3px solid #e8b84a;
+  box-shadow: 0 10px 26px rgba(0,0,0,.55);
+  animation: fxCurtainValance .55s ease-out forwards;
+}
+.fx-curtain.opening .fx-curtain-panel.left { animation: fxCurtainLeftOut .8s cubic-bezier(.4,0,.2,1) forwards; }
+.fx-curtain.opening .fx-curtain-panel.right { animation: fxCurtainRightOut .8s cubic-bezier(.4,0,.2,1) forwards; }
+.fx-curtain.opening .fx-curtain-valance { animation: fxCurtainValanceOut .5s ease-in forwards; }
+@keyframes fxCurtainLeftIn { from { transform: translateX(-102%); } to { transform: translateX(0); } }
+@keyframes fxCurtainRightIn { from { transform: translateX(102%); } to { transform: translateX(0); } }
+@keyframes fxCurtainLeftOut { from { transform: translateX(0); } to { transform: translateX(-102%); } }
+@keyframes fxCurtainRightOut { from { transform: translateX(0); } to { transform: translateX(102%); } }
+@keyframes fxCurtainValance { from { transform: translateY(-100%); } to { transform: translateY(0); } }
+@keyframes fxCurtainValanceOut { from { transform: translateY(0); } to { transform: translateY(-110%); } }
+
+/* 🫧 방울 (올라오며 터짐) */
+.fx-bubbles .fx-bubble {
+  position: absolute; bottom: -80px; border-radius: 50%;
+  border: 1.5px solid rgba(255,255,255,.65);
+  box-shadow: inset -6px -8px 14px rgba(255,255,255,.35), inset 6px 8px 16px rgba(255,255,255,.12), 0 0 14px rgba(255,255,255,.18);
+  opacity: 0;
+  animation: fxBubbleRise 3s ease-in forwards;
+  will-change: transform, opacity;
+}
+.fx-bubbles .fx-bubble::after {
+  content: ''; position: absolute; left: 16%; top: 14%; width: 24%; height: 24%; border-radius: 50%;
+  background: rgba(255,255,255,.75); filter: blur(.5px);
+}
+@keyframes fxBubbleRise {
+  0% { transform: translateY(0) scale(.55) translateX(0); opacity: 0; }
+  8% { opacity: .92; }
+  50% { transform: translateY(-46vh) scale(1) translateX(12px); opacity: .85; }
+  78% { transform: translateY(-74vh) scale(1.06) translateX(-8px); opacity: .82; }
+  88% { transform: translateY(-79vh) scale(1.32) translateX(0); opacity: .65; box-shadow: 0 0 0 10px rgba(255,255,255,.28), inset 0 0 8px rgba(255,255,255,.3); }
+  100% { transform: translateY(-81vh) scale(0) translateX(0); opacity: 0; box-shadow: 0 0 0 26px rgba(255,255,255,0); }
+}
+
+/* 🎉 컨페티 폭죽 */
+.fx-confetti .fx-confetti-piece {
+  position: absolute; top: -24px; border-radius: 2px; opacity: 0;
+  animation: fxConfettiFall 2.4s linear forwards;
+  will-change: transform, opacity;
+}
+@keyframes fxConfettiFall {
+  0% { opacity: 0; transform: translateY(-20px) rotate(0deg); }
+  6% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(108vh) rotate(760deg); }
+}
+
+/* 👏 박수 · 응원 */
+.fx-applause .fx-applause-banner {
+  position: absolute; left: 50%; top: 12%; transform: translate(-50%, -18px) scale(.9);
+  padding: 12px 26px; border-radius: 999px;
+  background: rgba(20,16,12,.72); border: 1px solid rgba(255,255,255,.24);
+  color: #ffe9a8; font-size: clamp(22px, 3.2vw, 42px); font-weight: 800; letter-spacing: .02em;
+  box-shadow: 0 22px 50px -20px rgba(0,0,0,.85), 0 0 0 6px rgba(250,97,45,.18);
+  animation: fxApplauseBanner 2.5s cubic-bezier(.2,.8,.2,1) forwards;
+  white-space: nowrap;
+}
+.fx-applause .fx-clap {
+  position: absolute; bottom: -60px; opacity: 0;
+  animation: fxClapFloat 2.2s ease-out forwards;
+  filter: drop-shadow(0 8px 12px rgba(0,0,0,.5));
+}
+@keyframes fxApplauseBanner {
+  0% { opacity: 0; transform: translate(-50%, -18px) scale(.82); }
+  12% { opacity: 1; transform: translate(-50%, 0) scale(1.04); }
+  82% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -14px) scale(.96); }
+}
+@keyframes fxClapFloat {
+  0% { opacity: 0; transform: translateY(0) rotate(-8deg) scale(.8); }
+  14% { opacity: 1; }
+  80% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(-86vh) rotate(10deg) scale(1.1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .play-fx-layer .fx-item * { animation-duration: .01s !important; animation-iteration-count: 1 !important; }
+}
+
 @media (max-width: 640px) {
   .play-title-chip { max-width: 55vw; }
   .play-hint { display: none; }

@@ -20,6 +20,7 @@
     sharesByQuiz: {}, sharedList: [], shareMap: {}, hasShares: false,
     permDirty: false, logSub: 'access', logFilter: { event: '', ip: '', quizId: '', includeDeleted: false },
     reorderMode: 'both', myModeration: null, usersById: {}, moderationMap: {}, autoApproveSignup: false,
+    remoteSessions: {}, remoteSelected: '', remotePeekInactive: false, remoteShowSlides: false, remoteLastSent: null, remoteSeq: 0,
   };
   let E = null; // 편집기 상태
   let profileWatcherAttached = false;
@@ -298,6 +299,8 @@
     if (permRef && permHandler) { try { permRef.off('value', permHandler); } catch (_) {} }
     if (shareIndexRef && shareIndexHandler) { try { shareIndexRef.off('value', shareIndexHandler); } catch (_) {} }
     if (modSelfRef && modSelfHandler) { try { modSelfRef.off('value', modSelfHandler); } catch (_) {} }
+    stopRemoteListener();
+    S.remoteSessions = {}; S.remoteSelected = ''; S.remoteShowSlides = false;
     profileRef = null; profileHandler = null; permRef = null; permHandler = null;
     shareIndexRef = null; shareIndexHandler = null;
     modSelfRef = null; modSelfHandler = null;
@@ -308,6 +311,7 @@
     const p = S.perms || {};
     return {
       quizzes: S.isAdmin || S.hasShares === true || ['viewQuizzes', 'createQuiz', 'editOwnQuiz', 'deleteOwnQuiz', 'editAnyQuiz', 'deleteAnyQuiz'].some((k) => p[k] === true),
+      remote: S.isAdmin || (S.role === 'subadmin' && p.remoteControl === true),
       permissions: S.isAdmin,
       users: S.isAdmin || p.approveUsers === true,
       ip: S.isAdmin || p.manageIpRules === true,
@@ -342,7 +346,9 @@
     S.tab = name;
     $$('#adminTabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
     $$('.tab-panel').forEach((p) => { p.hidden = p.id !== 'tab-' + name; });
+    if (name !== 'remote') stopRemoteListener();
     if (name === 'quizzes') { $('#quizEditorView').hidden = true; $('#quizListView').hidden = false; renderQuizList(); }
+    else if (name === 'remote') renderRemote();
     else if (name === 'permissions') renderPermissions();
     else if (name === 'users') renderUsers();
     else if (name === 'ip') renderIp();
@@ -2068,12 +2074,15 @@
     if (!S.permDirty) permDraft = JSON.parse(JSON.stringify(base));
     const rows = Q.PERMS.map((p) => {
       const subOn = permDraft.subadmin[p.key] === true;
-      const usrOn = permDraft.user[p.key] === true;
-      return '<tr data-perm="' + p.key + '">' +
+      const usrOn = p.userFixedFalse === true ? false : permDraft.user[p.key] === true;
+      const userCell = p.userFixedFalse === true
+        ? '<td class="locked-cell"><span class="lock-badge">🔒 위임 불가 (항상 OFF)</span></td>'
+        : '<td><label class="switch"><input type="checkbox" data-role="user" data-perm="' + p.key + '"' + (usrOn ? ' checked' : '') + (subOn ? '' : ' disabled') + ' aria-label="일반 사용자 ' + Q.esc(p.label) + '" /><span class="track"></span></label></td>';
+      return '<tr data-perm="' + p.key + '"' + (p.userFixedFalse === true ? ' data-user-fixed-false="1"' : '') + '>' +
         '<td class="perm-label"><strong>' + Q.esc(p.label) + '</strong><span>' + Q.esc(p.desc) + '</span></td>' +
         '<td class="locked-cell"><label class="check-row" style="justify-content:center;"><input type="checkbox" checked disabled aria-label="관리자 ' + Q.esc(p.label) + ' 항상 켜짐" /> <span class="lock-badge">🔒 고정</span></label></td>' +
         '<td><label class="switch"><input type="checkbox" data-role="subadmin" data-perm="' + p.key + '"' + (subOn ? ' checked' : '') + ' aria-label="부관리자 ' + Q.esc(p.label) + '" /><span class="track"></span></label></td>' +
-        '<td><label class="switch"><input type="checkbox" data-role="user" data-perm="' + p.key + '"' + (usrOn ? ' checked' : '') + (subOn ? '' : ' disabled') + ' aria-label="일반 사용자 ' + Q.esc(p.label) + '" /><span class="track"></span></label></td>' +
+        userCell +
         '</tr>';
     }).join('');
     const exportRow = Q.ADMIN_ONLY.map((p) =>
@@ -2093,7 +2102,7 @@
     }).join('');
 
     host.innerHTML =
-      '<div class="panel-head"><div><h1>🛡️ 권한 관리</h1><p class="muted small">역할 계층은 <strong>관리자 &gt; 부관리자 &gt; 일반 사용자</strong> 예요. 부모 역할이 끈 권한은 자식 역할이 절대 가질 수 없어요(자동 연쇄 OFF). 관리자 권한은 끌 수 없고, 내보내기는 관리자 전용이에요.<br />중요 권한(모든 퀴즈 편집·삭제, 퀴즈 비밀번호 설정, IP 접근 제어, 회원가입 승인, 이용 제한·차단, 로그 보기)을 바꾸면 저장할 때 <strong>관리자 비밀번호로 한 번 더 확인</strong>해요.</p></div>' +
+      '<div class="panel-head"><div><h1>🛡️ 권한 관리</h1><p class="muted small">역할 계층은 <strong>관리자 &gt; 부관리자 &gt; 일반 사용자</strong> 예요. 부모 역할이 끈 권한은 자식 역할이 절대 가질 수 없어요(자동 연쇄 OFF). 관리자 권한은 끌 수 없고, 내보내기는 관리자 전용이며 <strong>실시간 원격 제어</strong>는 관리자 고정 ON · 부관리자만 위임 가능 · 일반 사용자는 항상 OFF 예요.<br />중요 권한(모든 퀴즈 편집·삭제, 퀴즈 비밀번호 설정, IP 접근 제어, 회원가입 승인, 이용 제한·차단, 로그 보기, 실시간 원격 제어)을 바꾸면 저장할 때 <strong>관리자 비밀번호로 한 번 더 확인</strong>해요.</p></div>' +
       '<div class="row-wrap"><button class="btn btn-sm btn-ghost" id="permReloadBtn" type="button">DB에서 다시 불러오기</button><button class="btn btn-sm btn-primary" id="permSaveBtn" type="button">권한 저장</button></div></div>' +
       '<div class="card pad"><div class="matrix-wrap"><table class="matrix" id="permMatrix"><thead><tr><th>권한</th><th>관리자 (최상위 · 고정 ON)</th><th>부관리자 (subadmin)</th><th>일반 사용자 (user)</th></tr></thead>' +
       '<tbody>' + rows + exportRow + '</tbody></table></div>' +
@@ -2125,6 +2134,11 @@
       $('#permStatus').textContent = '저장하지 않은 변경사항이 있어요.';
       $('#permStatus').style.color = 'var(--warn)';
     });
+    // user 固定 OFF 권한(remoteControl)은 user 토글을 만들지 않는다(이중 안전장치).
+    matrix.addEventListener('change', (e) => {
+      const inp = e.target.closest('input[data-role="user"][data-perm]');
+      if (inp && Q.PERM_USER_FIXED_FALSE.indexOf(inp.dataset.perm) >= 0) { inp.checked = false; }
+    });
     $('#permReloadBtn').addEventListener('click', async () => {
       S.permDirty = false; permDraft = null;
       await refreshPermissionsFromDb();
@@ -2142,7 +2156,7 @@
   }
 
   /* 중요 권한: 바뀌면(ON/OFF) 저장 전에 관리자 비밀번호 재인증을 요구한다. */
-  const CRITICAL_PERMS = ['editAnyQuiz', 'deleteAnyQuiz', 'setQuizPassword', 'manageIpRules', 'approveUsers', 'timeoutUser', 'banUser', 'viewLogs'];
+  const CRITICAL_PERMS = ['editAnyQuiz', 'deleteAnyQuiz', 'setQuizPassword', 'manageIpRules', 'approveUsers', 'timeoutUser', 'banUser', 'viewLogs', 'remoteControl'];
   let permSaving = false;
 
   function criticalPermChanges(out) {
@@ -3111,6 +3125,213 @@
     });
   }
   /* ═══════════════════════════════════════════════════════════════════════
+     📡 실시간 원격 제어 — liveSessions / remoteCommands
+     · admin(고정 ON) 또는 remoteControl 이 켜진 승인된 부관리자만 탭 표시 + 규칙 허용.
+     · 원격 명령은 append-only remoteCommands/{sessionId}/{cmdId} 에 쓰고,
+       /play/ 클라이언트가 실시간으로 구독해 즉시 적용한다.
+     ═══════════════════════════════════════════════════════════════════════ */
+  const RC_STALE_MS = 45000;
+  const RC_FX = [
+    { id: 'mic-drop', label: '🎤 마이크 떨어뜨리기' },
+    { id: 'curtain', label: '🎭 커튼 쳐지기' },
+    { id: 'curtain-open', label: '🎭 커튼 열기' },
+    { id: 'bubbles', label: '🫧 방울 올라오기' },
+    { id: 'confetti', label: '🎉 컨페티 폭죽' },
+    { id: 'applause', label: '👏 박수 · 응원' },
+  ];
+  const RC_CMD_TYPES = ['prev', 'next', 'goto', 'reveal', 'hide', 'toggleReveal', 'fx', 'clearFx', 'cover', 'end'];
+  let remoteRef = null, remoteHandler = null;
+
+  function canRemoteControl() {
+    return !!(S.isAdmin || (S.role === 'subadmin' && S.perms && S.perms.remoteControl === true));
+  }
+  function rcActive(s, now) {
+    if (!s) return false;
+    if (s.active === false) return false;
+    return (now - (Number(s.lastSeen) || 0)) <= RC_STALE_MS;
+  }
+  function rcOwnerText(s) {
+    const u = S.usersMap && S.usersMap[s.ownerUid];
+    if (u && u.email) return u.email + (u.name ? ' (' + u.name + ')' : '');
+    return s.ownerLabel || s.ownerUid || '알 수 없음';
+  }
+  function rcViewerText(s) {
+    if (s.viewerUid) {
+      const base = s.viewerEmail || s.viewerName || s.viewerUid;
+      return (s.viewerName && s.viewerEmail) ? base + ' (' + s.viewerName + ')' : base;
+    }
+    return '비로그인 (게스트)';
+  }
+  function rcSlideLabels(s) {
+    try { const a = JSON.parse(s.slideLabels || '[]'); return Array.isArray(a) ? a : []; } catch (_) { return []; }
+  }
+  function rcCmdLabel(type, extra) {
+    extra = extra || {};
+    const map = { prev: '◀ 이전 슬라이드', next: '다음 슬라이드 ▶', cover: '처음(표지)', end: '엔딩', reveal: '정답 보기', hide: '정답 숨기기', toggleReveal: '정답 토글', clearFx: '효과 지우기' };
+    if (type === 'goto') return '슬라이드 ' + ((Number(extra.slideIndex) || 0) + 1) + '로 이동';
+    if (type === 'fx') { const f = RC_FX.find((x) => x.id === extra.fx); return '효과 · ' + (f ? f.label : String(extra.fx || '')); }
+    return map[type] || type;
+  }
+  function stopRemoteListener() {
+    if (remoteRef && remoteHandler) { try { remoteRef.off('value', remoteHandler); } catch (_) {} }
+    remoteRef = null; remoteHandler = null;
+  }
+  function attachRemoteListener() {
+    if (remoteRef || !canRemoteControl()) return;
+    try {
+      remoteRef = Q.fb.db.ref('liveSessions');
+      remoteHandler = (snap) => {
+        S.remoteSessions = snap.val() || {};
+        drawRemote();
+      };
+      remoteRef.on('value', remoteHandler, () => {
+        const list = $('#remoteList');
+        if (list) list.innerHTML = '<div class="notice danger small">실시간 세션 목록을 불러오지 못했어요. 규칙 게시 여부와 권한을 확인해 주세요.</div>';
+      });
+    } catch (_) {}
+  }
+  async function renderRemote() {
+    const host = $('#tab-remote');
+    if (!host) return;
+    stopRemoteListener();
+    if (!canRemoteControl()) {
+      host.innerHTML = '<div class="empty-note">📡 실시간 원격 제어 권한이 없어요. 관리자가 <strong>권한 관리 → 실시간 원격 제어</strong>를 켜면 사용할 수 있어요.</div>';
+      return;
+    }
+    try { await ensureManifest(); } catch (_) {}
+    host.innerHTML =
+      '<div class="panel-head"><div><h1>📡 실시간 원격 제어</h1><p class="muted small">지금 <code>/play/</code> 로 열려 있는 송출 화면에 실시간으로 연결돼요. 클라이언트를 선택해 슬라이드를 넘기거나 정답을 공개하고, FX 애니메이션(마이크 드롭 · 커튼 · 방울 · 컨페티 · 박수)을 보낼 수 있어요. 접속이 끈기거나 45초 이상 하트비트가 없으면 목록에서 사라져요.</p></div>' +
+      '<div class="row-wrap"><label class="check-row" style="margin-bottom:0;"><input type="checkbox" id="remotePeekInactive"' + (S.remotePeekInactive ? ' checked' : '') + ' /> 최근 비활성 클라이언트 보기</label><button class="btn btn-sm btn-ghost" id="remoteReloadBtn" type="button">새로고침</button></div></div>' +
+      '<div class="remote-summary small muted" id="remoteSummary">연결된 클라이언트를 찾는 중…</div>' +
+      '<div class="remote-layout">' +
+        '<div class="remote-list" id="remoteList"></div>' +
+        '<div class="remote-panel-host" id="remotePanelHost"></div>' +
+      '</div>';
+    const peek = $('#remotePeekInactive');
+    if (peek) peek.addEventListener('change', () => { S.remotePeekInactive = peek.checked; drawRemote(); });
+    const rel = $('#remoteReloadBtn');
+    if (rel) rel.addEventListener('click', () => { stopRemoteListener(); attachRemoteListener(); });
+    attachRemoteListener();
+    drawRemote();
+  }
+  function drawRemote() {
+    if (!canRemoteControl()) return;
+    const listHost = $('#remoteList');
+    const panelHost = $('#remotePanelHost');
+    const sum = $('#remoteSummary');
+    if (!listHost || !panelHost) return;
+    const now = Date.now();
+    const all = Object.entries(S.remoteSessions || {}).map(([id, v]) => Object.assign({ sessionId: id }, v || {}));
+    const activeList = all.filter((s) => rcActive(s, now)).sort((a, b) => (Number(b.joinedAt) || 0) - (Number(a.joinedAt) || 0));
+    const inactiveList = all.filter((s) => !rcActive(s, now)).sort((a, b) => (Number(b.lastSeen) || 0) - (Number(a.lastSeen) || 0));
+    if (S.remoteSelected && !all.some((s) => s.sessionId === S.remoteSelected)) { S.remoteSelected = ''; S.remoteShowSlides = false; }
+    const shown = S.remotePeekInactive ? activeList.concat(inactiveList) : activeList;
+    if (sum) sum.textContent = '접속 중 ' + activeList.length + '대' + (inactiveList.length ? ' · 최근 비활성 ' + inactiveList.length + '대' + (S.remotePeekInactive ? '' : ' (체크하면 표시)') : '');
+    if (!shown.length) {
+      listHost.innerHTML = '<div class="empty-note">' + (S.remotePeekInactive ? '표시할 클라이언트가 없어요. /play/?q={퀴즈ID} 를 열면 자동으로 연결돼요.' : '지금 접속 중인 /play/ 클라이언트가 없어요. /play/?q={퀴즈ID} 를 열면 자동으로 연결돼요.') + '</div>';
+    } else {
+      listHost.innerHTML = shown.map((s) => {
+        const on = rcActive(s, now);
+        const slideTxt = (Number(s.slideCount) || 0) > 0 ? ((Number(s.slideIndex) || 0) + 1) + ' / ' + (Number(s.slideCount) || 0) : '—';
+        return '<article class="remote-row card' + (on ? '' : ' inactive') + (S.remoteSelected === s.sessionId ? ' selected' : '') + '" data-session-id="' + Q.esc(s.sessionId) + '" data-active="' + (on ? '1' : '0') + '">' +
+          '<div class="remote-row-head">' +
+            '<span class="badge ' + (on ? 'ok' : '') + '" data-field="status">' + (on ? '🟢 접속 중' : '⚪ 비활성') + '</span>' +
+            '<strong class="remote-quiz-title" data-field="quiz">' + Q.esc(s.quizTitle || '(제목 없음)') + '</strong>' +
+            '<span class="badge accent" data-field="template">' + Q.esc(templateName(s.templateId)) + ' <code>' + Q.esc(s.templateId || '') + '</code></span>' +
+            (s.hasPassword === true ? '<span class="badge warn">🔒 비밀번호</span>' : '') +
+            '<span class="grow"></span>' +
+            '<button class="btn btn-sm btn-primary" data-remote-open="1" type="button">' + (S.remoteSelected === s.sessionId ? '🎮 제어 중' : '🎮 원격 제어') + '</button>' +
+          '</div>' +
+          '<div class="remote-fields">' +
+            '<span data-field="ip"><b>IP</b><code>' + Q.esc(s.ip || 'unknown') + '</code></span>' +
+            '<span data-field="slide"><b>현재 슬라이드</b>' + Q.esc(slideTxt) + (s.revealed === true ? ' · 👁 정답 공개' : '') + '</span>' +
+            '<span data-field="joined"><b>입장 시각</b>' + Q.esc(Q.fmtTs(s.joinedAt)) + '</span>' +
+            '<span data-field="owner"><b>퀴즈 제작자</b>' + Q.esc(rcOwnerText(s)) + '</span>' +
+            '<span data-field="viewer"><b>로그인 시청자</b>' + Q.esc(rcViewerText(s)) + '</span>' +
+            '<span data-field="lastSeen"><b>하트비트</b>' + Q.esc(Q.timeAgo(Number(s.lastSeen) || now)) + '</span>' +
+          '</div>' +
+        '</article>';
+      }).join('');
+    }
+    const sel = all.find((s) => s.sessionId === S.remoteSelected);
+    if (!sel) {
+      panelHost.innerHTML = '<div class="card pad remote-empty-panel"><h2 class="sec-title">🎮 원격 제어</h2><p class="small muted">목록에서 제어할 클라이언트를 선택하세요. 선택하면 슬라이드 이동 · 정답 공개 · FX 효과 버튼이 열려요.</p></div>';
+      return;
+    }
+    const on = rcActive(sel, now);
+    const count = Math.max(0, Number(sel.slideCount) || 0);
+    const cur = Math.max(0, Math.min(Math.max(0, count - 1), Number(sel.slideIndex) || 0));
+    const labels = rcSlideLabels(sel);
+    const slideItems = [];
+    for (let i = 0; i < count; i++) {
+      const lab = labels.find((x) => Number(x.n) === i + 1) || labels[i] || null;
+      const k = lab && lab.k ? String(lab.k) : '';
+      let t = lab && lab.t ? String(lab.t) : '';
+      if (!t && sel.hasPassword === true) t = '🔒 비밀번호 퀴즈 · 내용은 숨김';
+      if (!t && !k) t = '슬라이드 ' + (i + 1);
+      slideItems.push('<button class="remote-slide-item' + (i === cur ? ' current' : '') + '" data-rcmd="goto" data-slide="' + i + '" type="button" data-slide-item="' + (i + 1) + '">' +
+        '<span class="n">' + (i + 1) + '</span>' + (k ? '<span class="k">' + Q.esc(k) + '</span>' : '') + '<span class="t">' + Q.esc(t) + '</span></button>');
+    }
+    const slideHtml = S.remoteShowSlides
+      ? '<div class="remote-slide-list" id="remoteSlideList">' + (slideItems.length ? slideItems.join('') : '<p class="small muted">슬라이드 정보가 없어요.</p>') + '</div>'
+      : '';
+    const sent = S.remoteLastSent
+      ? '<div class="remote-sent" id="remoteSent" data-sent="1">✅ 전송됨 · <strong>' + Q.esc(S.remoteLastSent.label) + '</strong> · ' + Q.esc(Q.fmtTs(S.remoteLastSent.at)) + '</div>'
+      : '<div class="remote-sent" id="remoteSent">명령을 보내면 여기에 표시돼요.</div>';
+    panelHost.innerHTML =
+      '<div class="card pad remote-panel" data-session-id="' + Q.esc(sel.sessionId) + '">' +
+        '<div class="sec-head"><h2 class="sec-title">🎮 원격 제어 · ' + Q.esc(sel.quizTitle || '') + ' <span class="badge ' + (on ? 'ok' : '') + '">' + (on ? '🟢 접속 중' : '⚪ 비활성') + '</span></h2><button class="btn btn-xs btn-ghost" data-remote-close="1" type="button">선택 해제</button></div>' +
+        '<div class="remote-live-state small" id="remoteLiveState" data-live-slide="' + cur + '" data-live-count="' + count + '" data-live-revealed="' + (sel.revealed === true ? '1' : '0') + '">' +
+          '현재 슬라이드 <strong>' + (count > 0 ? (cur + 1) + ' / ' + count : '—') + '</strong> · ' + (sel.revealed === true ? '👁 정답 공개됨' : '정답 숨김') + ' · 시청자 <strong>' + Q.esc(rcViewerText(sel)) + '</strong> · IP <code>' + Q.esc(sel.ip || 'unknown') + '</code>' +
+        '</div>' +
+        sent +
+        '<div class="remote-section"><h3>슬라이드 이동</h3><div class="remote-btn-row">' +
+          '<button class="btn btn-sm" data-rcmd="prev" type="button">◀ 이전 슬라이드</button>' +
+          '<button class="btn btn-sm btn-primary" data-rcmd="next" type="button">다음 슬라이드 ▶</button>' +
+          '<button class="btn btn-sm" data-rcmd="cover" type="button">처음(표지)</button>' +
+          '<button class="btn btn-sm" data-rcmd="end" type="button">엔딩</button>' +
+          '<button class="btn btn-sm' + (S.remoteShowSlides ? ' btn-primary' : '') + '" id="remoteSlidesToggle" data-remote-act="toggle-slides" type="button">' + (S.remoteShowSlides ? '전체 슬라이드 목록 닫기' : '전체 슬라이드 목록 보기') + '</button>' +
+        '</div>' + slideHtml + '</div>' +
+        '<div class="remote-section"><h3>정답 · 효과</h3><div class="remote-btn-row">' +
+          '<button class="btn btn-sm" data-rcmd="reveal" type="button">👁 정답 보기</button>' +
+          '<button class="btn btn-sm" data-rcmd="hide" type="button">🙈 정답 숨기기</button>' +
+          '<button class="btn btn-sm" data-rcmd="toggleReveal" type="button">🔁 정답 토글</button>' +
+          '<button class="btn btn-sm btn-danger" data-rcmd="clearFx" type="button">🧹 효과 지우기</button>' +
+        '</div></div>' +
+        '<div class="remote-section"><h3>FX 애니메이션</h3><div class="remote-btn-row remote-fx-row">' +
+          RC_FX.map((f) => '<button class="btn btn-sm" data-rcmd="fx" data-fx="' + f.id + '" type="button">' + Q.esc(f.label) + '</button>').join('') +
+        '</div></div>' +
+      '</div>';
+  }
+  async function sendRemoteCommand(sessionId, type, opts) {
+    opts = opts || {};
+    if (!canRemoteControl()) { Q.toast('실시간 원격 제어 권한이 없어요', 'err'); return false; }
+    const session = (S.remoteSessions || {})[sessionId];
+    if (!session) { Q.toast('선택한 클라이언트를 찾을 수 없어요', 'err'); return false; }
+    if (RC_CMD_TYPES.indexOf(type) < 0) return false;
+    const validFx = ['', 'mic-drop', 'curtain', 'curtain-open', 'bubbles', 'confetti', 'applause'];
+    const fx = (type === 'fx' && validFx.indexOf(opts.fx) >= 0) ? opts.fx : '';
+    if (type === 'fx' && !fx) return false;
+    const slideIndex = type === 'goto' ? clampInt(opts.slideIndex, 0, 500) : 0;
+    S.remoteSeq = Math.max((S.remoteSeq || 0) + 1, Date.now());
+    try {
+      const pushed = Q.fb.db.ref('remoteCommands/' + sessionId).push();
+      const cmdId = (pushed && pushed.key) ? String(pushed.key) : ('cmd_' + Date.now().toString(36) + '_' + (S.remoteSeq % 100000));
+      const rec = {
+        cmdId: cmdId, type: type, slideIndex: slideIndex, fx: fx,
+        issuedBy: S.user.uid, issuedByEmail: String(S.user.email || '').slice(0, 160),
+        issuedAt: Q.serverTs(), seq: S.remoteSeq,
+      };
+      await Q.fb.db.ref('remoteCommands/' + sessionId + '/' + cmdId).set(rec);
+      const label = rcCmdLabel(type, { slideIndex: slideIndex, fx: fx });
+      S.remoteLastSent = { label: label, at: Date.now(), cmdId: cmdId };
+      Q.toast('전송됨 · ' + label, 'ok');
+      drawRemote();
+      return true;
+    } catch (e) { toastErr('원격 명령 전송 실패', e); return false; }
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
      템플릿 목록
      ═══════════════════════════════════════════════════════════════════════ */
   async function renderTemplates() {
@@ -3196,6 +3417,25 @@
      ═══════════════════════════════════════════════════════════════════════ */
   function bindGlobalEvents() {
     $$('#adminTabs .tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+    const remoteTab = $('#tab-remote');
+    if (remoteTab) remoteTab.addEventListener('click', async (e) => {
+      const cmdBtn = e.target.closest('[data-rcmd]');
+      if (cmdBtn) {
+        if (!canRemoteControl() || !S.remoteSelected) return;
+        const type = cmdBtn.dataset.rcmd;
+        if (type === 'fx') await sendRemoteCommand(S.remoteSelected, 'fx', { fx: cmdBtn.dataset.fx || '' });
+        else if (type === 'goto') await sendRemoteCommand(S.remoteSelected, 'goto', { slideIndex: Number(cmdBtn.dataset.slide) || 0 });
+        else await sendRemoteCommand(S.remoteSelected, type, {});
+        return;
+      }
+      if (e.target.closest('[data-remote-act="toggle-slides"]')) { S.remoteShowSlides = !S.remoteShowSlides; drawRemote(); return; }
+      if (e.target.closest('[data-remote-close]')) { S.remoteSelected = ''; S.remoteShowSlides = false; drawRemote(); return; }
+      const card = e.target.closest('#remoteList [data-session-id]');
+      if (card) {
+        const sid = card.dataset.sessionId;
+        if (sid !== S.remoteSelected) { S.remoteSelected = sid; S.remoteShowSlides = false; drawRemote(); }
+      }
+    });
     document.addEventListener('click', (e) => {
       const close = e.target.closest && e.target.closest('[data-close-modal]');
       if (close) Q.closeModal();
