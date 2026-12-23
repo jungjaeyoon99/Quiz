@@ -2199,6 +2199,53 @@ check('moderation × remote: banned subadmin still cannot control when permissio
   return canReadPath(r, 'uid-subadmin', 'liveSessions') === false && tryWrite(r, 'uid-subadmin', 'remoteCommands/' + SES_ID + '/cmd-mod-3', mkCmd({ cmdId: 'cmd-mod-3', issuedBy: 'uid-subadmin', issuedByEmail: 'sub@quiz.test' })) === false;
 })());
 
+/* 2026-12-24 04시 감사 라운드2 — 생성 시 남은 표시 메타(slideCount · ownerLabel · viewerName · 비밀번호 퀴즈 slideLabels) 바인딩 회귀 검증 */
+check('liveSessions create: spoofed slideCount DENIED (must equal quiz.slideCount)', rcCreate(R_RC_ADMIN, null, { slideCount: 499 }) === false && rcCreate(R_RC_ADMIN, null, { slideCount: 2 }) === false && rcCreate(R_RC_ADMIN, null, { slideCount: 3 }) === true);
+check('liveSessions create: spoofed ownerLabel DENIED; ownerUid / owner e-mail from users allowed', (function () {
+  const ownEmail = rcCreate(R_RC_ADMIN, 'uid-admin', { sessionId: RC_NEW_ID2, ownerLabel: 'admin@quiz.test' }) === true;
+  const ownerEmailCanonical = rcCreate(R_RC_ADMIN, null, { ownerLabel: 'admin@quiz.test' }) === true;
+  const badSpoof = rcCreate(R_RC_ADMIN, null, { ownerLabel: 'spoof@evil.test' }) === false;
+  const badHtml = rcCreate(R_RC_ADMIN, null, { ownerLabel: '<b>spoof</b>' }) === false;
+  const badOtherEmail = rcCreate(R_RC_ADMIN, 'uid-user', { ownerLabel: 'user@quiz.test' }) === false;
+  const asUid = rcCreate(R_RC_ADMIN, null, { ownerLabel: 'uid-admin' }) === true && rcCreate(R_RC_ADMIN, 'uid-user', { ownerLabel: 'uid-admin' }) === true;
+  return ownEmail && ownerEmailCanonical && badSpoof && badHtml && badOtherEmail && asUid;
+})());
+check('liveSessions create: owner viewing own quiz may use own auth token e-mail even when users/{ownerUid}.email differs (clause 3); non-owner cannot', (function () {
+  const r = rcRoot({ mutate: (rr) => { rr.users['uid-user'].email = 'old-user@quiz.test'; } });
+  const base = { quizId: 'quiz-pw', quizTitle: '비밀번호 퀴즈', templateId: 'charades', ownerUid: 'uid-user', hasPassword: true, slideCount: 2, slideLabels: '[{"n":1},{"n":2}]' };
+  const own = rcCreate(r, 'uid-user', Object.assign({}, base, { ownerLabel: 'user@quiz.test' })) === true;
+  const other = rcCreate(r, 'uid-admin', Object.assign({}, base, { ownerLabel: 'user@quiz.test' })) === false;
+  const viaUsers = rcCreate(r, 'uid-admin', Object.assign({}, base, { ownerLabel: 'old-user@quiz.test' })) === true;
+  return own && other && viaUsers;
+})());
+check('liveSessions create: viewerName bound (guest must be ""; logged-in viewer must be "" or own users/{uid}.name)', (function () {
+  const guestName = rcCreate(R_RC_ADMIN, null, { viewerName: '주입된 이름' }) === false;
+  const authedSpoof = rcCreate(R_RC_ADMIN, 'uid-user', { viewerName: '관리자' }) === false;
+  const authedOwn = rcCreate(R_RC_ADMIN, 'uid-user', { viewerName: '사용자' }) === true; // users/uid-user.name
+  const authedEmpty = rcCreate(R_RC_ADMIN, 'uid-user', { viewerName: '' }) === true;
+  return guestName && authedSpoof && authedOwn && authedEmpty;
+})());
+check('liveSessions create: password-quiz slideLabels must be numeric-only JSON ([{"n":N},…]) — any content label DENIED; non-password quiz labels unchanged', (function () {
+  const base = { quizId: 'quiz-pw', quizTitle: '비밀번호 퀴즈', templateId: 'charades', ownerUid: 'uid-user', hasPassword: true, slideCount: 2, ownerLabel: 'uid-user' };
+  const okNums = rcCreate(R_RC_ADMIN, null, Object.assign({}, base, { slideLabels: '[{"n":1},{"n":2}]' })) === true;
+  const okEmpty = rcCreate(R_RC_ADMIN, null, Object.assign({}, base, { slideLabels: '[]' })) === true;
+  const leakPrompt = rcCreate(R_RC_ADMIN, null, Object.assign({}, base, { slideLabels: '[{"n":1},{"n":2,"k":"제시어","t":"비밀 제시어"}]' })) === false;
+  const leakText = rcCreate(R_RC_ADMIN, null, Object.assign({}, base, { slideLabels: '[{"n":1,"t":"비밀 정답"}]' })) === false;
+  const garbage = rcCreate(R_RC_ADMIN, null, Object.assign({}, base, { slideLabels: '비밀 제시어' })) === false;
+  const pubQuizLabels = rcCreate(R_RC_ADMIN, null, { slideLabels: '[{"n":1,"k":"제시어","t":"사필"}]' }) === true;
+  return okNums && okEmpty && leakPrompt && leakText && garbage && pubQuizLabels;
+})());
+check('liveSessions create binding structure: slideCount===quiz.slideCount · ownerLabel ∈ {ownerUid, users/ownerUid.email, owner token e-mail} · viewerName bound · password slideLabels numeric regex', (function () {
+  const w = R.liveSessions.$sessionId['.write'];
+  const q = "root.child('quizzes').child(newData.child('quizId').val())";
+  return w.includes("newData.child('slideCount').val() === " + q + ".child('slideCount').val()") &&
+    w.includes("newData.child('ownerLabel').val() === " + q + ".child('ownerUid').val()") &&
+    w.includes("root.child('users').child(" + q + ".child('ownerUid').val()).child('email').val()") &&
+    w.includes("newData.child('hasPassword').val() !== true || newData.child('slideLabels').val().matches(/") &&
+    w.includes('[0-9]{1,3}') &&
+    w.includes("newData.child('viewerName').val() === root.child('users').child(auth.uid).child('name').val()");
+})());
+
 function rcProbe(root, uid) {
   const acting = uid || 'nobody';
   const email = uid === 'uid-admin' ? 'admin@quiz.test' : uid === 'uid-subadmin' ? 'sub@quiz.test' : uid === 'uid-user' ? 'user@quiz.test' : (uid ? uid + '@quiz.test' : '');

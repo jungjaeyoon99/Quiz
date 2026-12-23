@@ -1105,8 +1105,11 @@ moderationLogs = {
 # · 쓰기: newData.exists() 필수 — 하드 삭제(null)는 admin 포함 누구도 불가.
 #     (1) /play/ 클라이언트의 생성 + 하트비트/슬라이드 상태 갱신 (비로그인 게스트 포함)
 #         · 생성: joinedAt/lastSeen === now, active === true, revealed === false, slideIndex === 0,
-#           실제 존재하는 삭제되지 않은 '게시된' 퀴즈만 + quizTitle/templateId/ownerUid/hasPassword 는 그 퀴즈 레코드와 일치,
-#           로그인 시 viewerUid === auth.uid · viewerEmail === auth.token.email, 게스트는 viewerUid/viewerEmail === ''.
+#           실제 존재하는 삭제되지 않은 '게시된' 퀴즈만 + quizTitle/templateId/ownerUid/hasPassword/slideCount 는 그 퀴즈 레코드와 일치,
+#           ownerLabel 은 ownerUid · users/{ownerUid}.email · (소유자 본인) auth.token.email 중 하나만,
+#           비밀번호 퀴즈의 slideLabels 는 숫자-only JSON([{"n":1},…])만 허용(내용 비노출 불변식을 규칙으로 강제),
+#           로그인 시 viewerUid === auth.uid · viewerEmail === auth.token.email · viewerName ∈ { '', 본인 users.name },
+#           게스트는 viewerUid/viewerEmail/viewerName === ''.
 #         · 갱신: 메타(세션ID·퀴즈·제목·템플릿·제작자·IP·시청자·joinedAt·슬라이드 수·비밀번호 여부·슬라이드 라벨) 불변,
 #           lastSeen === now, 뷰어 신원 불변(로그인 시 viewerUid === auth.uid, 게스트는 '').
 #     (2) ADMIN 또는 remoteControl 이 켜진 승인된 부관리자가 기존 세션을 active:false 로 내리는 경우만
@@ -1152,6 +1155,21 @@ ses_validate = (
     "&& (newData.child('slideLabels').isString() && newData.child('slideLabels').val().length <= 4000)"
 )
 ses_same = " && ".join(f"newData.child('{f}').val() === data.child('{f}').val()" for f in SES_IMMUTABLE)
+# 2026-12-24 감사 라운드2 — 생성 시 남은 표시 메타도 실제 레코드에 바인딩(원격 제어 패널 스푸핑 차단):
+#   · slideCount === quizzes/{quizId}.slideCount (가짜 슬라이드 수·이동 버튼 스푸핑 차단)
+#   · ownerLabel ∈ { ownerUid, users/{ownerUid}.email, (소유자 본인일 때) auth.token.email } — /play/ 가 채우는 값과 동일
+#   · viewerName: 게스트는 '', 로그인 시청자는 본인 users/{uid}.name 또는 ''
+#   · 비밀번호 퀴즈(hasPassword === true)의 slideLabels 는 숫자만 담은 JSON([{"n":1},…])만 허용 — '내용 비노출' 불변식을 규칙으로 강제
+SES_OWNER = SES_EXISTING + ".child('ownerUid')"
+SES_SECRET_LABELS_RE = r'^\[(\{"n":[0-9]{1,3}\})?(,\{"n":[0-9]{1,3}\})*\]$'
+ses_create_bind = (
+    f"newData.child('slideCount').val() === {SES_EXISTING}.child('slideCount').val() "
+    f"&& (newData.child('ownerLabel').val() === {SES_OWNER}.val() "
+    f"|| newData.child('ownerLabel').val() === root.child('users').child({SES_OWNER}.val()).child('email').val() "
+    f"|| (auth != null && auth.uid === {SES_OWNER}.val() && newData.child('ownerLabel').val() === auth.token.email)) "
+    "&& (auth != null ? (newData.child('viewerName').val() === '' || newData.child('viewerName').val() === root.child('users').child(auth.uid).child('name').val()) : newData.child('viewerName').val() === '') "
+    "&& (newData.child('hasPassword').val() !== true || newData.child('slideLabels').val().matches(/" + SES_SECRET_LABELS_RE + "/))"
+)
 ses_client_create = (
     "(data.exists() === false "
     "&& newData.child('joinedAt').val() === now "
@@ -1160,7 +1178,7 @@ ses_client_create = (
     "&& newData.child('revealed').val() === false "
     "&& newData.child('slideIndex').val() === 0 "
     "&& (auth != null ? (newData.child('viewerUid').val() === auth.uid && newData.child('viewerEmail').val() === auth.token.email) : (newData.child('viewerUid').val() === '' && newData.child('viewerEmail').val() === '')) "
-    f"&& {SES_EXISTING}.exists() && {SES_EXISTING}.child('deleted').val() !== true && {ses_quiz_meta})"
+    f"&& {SES_EXISTING}.exists() && {SES_EXISTING}.child('deleted').val() !== true && {ses_quiz_meta} && {ses_create_bind})"
 )
 ses_client_update = (
     "(data.exists() === true "
