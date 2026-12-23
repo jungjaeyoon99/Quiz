@@ -70,6 +70,26 @@ database.rules.json
   `quizContent/{id}` 목록 읽기는 admin 전용, 특정 해시 경로만 `data.exists()` 와 함께 읽힘.
 - **중요 권한 재인증**: `권한 관리`에서 `editAnyQuiz · deleteAnyQuiz · setQuizPassword · manageIpRules · approveUsers · viewLogs` 중 하나라도 바뀌면(켜짐/꺼짐) 저장 전에 관리자 비밀번호로 재인증(`reauthenticateWithCredential`)해요. 오답이면 `비밀번호가 올바르지 않아요` 인라인 오류 + `auditLogs` 에 `perm.reauth_fail` 기록, 저장은 보류돼요. 성공 시 `permission.update` 감사 로그에 `reauthenticated: true` 가 남습니다.
 
+## 관리자 전용 퀴즈 공유 (보기 · 편집 · 삭제)
+
+관리자(`roles/{uid} === 'admin'`)는 **어떤 퀴즈든**(본인 소유·다른 사용자 소유 모두) 다른 사용자에게 공유할 수 있어요.
+공유 UI 는 관리자에게만 보이고(퀴즈 카드의 `👥 공유` 버튼 · 편집기 헤더의 `👥 공유` 버튼), 비관리자는 공유를 만들거나 다른 사람의 공유 기록을 읽을 수 없어요(규칙으로도 차단).
+
+- **대상 검색**: 관리자 모달에서 **이메일 또는 UID**(대소문자 무시 부분일치 + 정확한 UID 직접 조회)로 사용자를 찾아요.
+- **공유 권한은 정확히 3개** — `보기(view)` · `편집(edit)` · `삭제(delete)`. 편집·삭제를 켜면 보기는 자동으로 포함(체크 고정)돼요.
+  - `보기`: 퀴즈 메타·내용을 읽기 전용으로 열람(받은 사람의 `/admin/` → **공유받은 퀴즈** 섹션, 편집기 읽기 전용 · 저장/순서 변경 불가).
+  - `편집`: 퀴즈 메타(게시 상태 포함)·내용·슬라이드 순서 편집/저장. `ownerUid` · `createdAt` · 비밀번호 필드 · `ipMode`(권한 없을 때)는 바꿀 수 없어요.
+  - `삭제`: 퀴즈 soft delete(`deleted:true + deletedAt + deletedBy`) 와 복구. 삭제만 있는 사용자는 제목·내용·슬라이드를 바꿀 수 없어요(규칙에서 다른 필드 불변 강제).
+  - 비밀번호 퀴즈를 공유 편집할 때는 비밀번호를 입력해 기존 64-hex 해시 경로에 그대로 저장하고 `hasPassword/passwordSalt/passwordUpdatedAt` 는 유지돼요.
+- **공유 해제는 soft delete**: `quizShares/{quizId}/{targetUid}` 와 `userSharedQuizzes/{targetUid}/{quizId}` 에 `deleted:true + deletedAt + deletedBy` 를 기록(하드 삭제 불가). 같은 대상을 다시 공유하면 같은 레코드를 `deleted:false` 로 재활성화하며 원래 `createdAt/createdBy` 는 유지돼요.
+- **받은 사람 목록**: 비관리자는 `/quizzes` 전체 목록(관리자 전용)을 읽지 않고, 자기 인덱스 `userSharedQuizzes/{uid}` 로 공유받은 퀴즈 id 만 받아 `quizzes/{id}` · `quizContent/{id}/{key}` 를 개별 읽기 해요(활성 공유: `deleted === false && (view || edit || delete)`). 해제된 공유는 목록에 뜨지 않고 읽기/쓰기 모두 거부돼요.
+- **감사 로그**: `quiz.share` · `quiz.share_update` · `quiz.share_revoke` — 관리자만 기록 가능(비관리자 위조 차단).
+- **관리자 전권 유지**: 관리자는 공유 여부와 무관하게 모든 퀴즈를 편집·저장·순서 변경·soft delete·복구할 수 있어요.
+
+### 슬라이드 순서 조절
+
+편집기의 슬라이드 목록에서 **↑ / ↓ 버튼** 과 **드래그 앤 드롭**(데스크톱 HTML5 드래그, 모바일·터치에서는 `⋮⋮` 핸들 드래그)으로 순서를 바꿔요. 저장하면 활성 슬라이드는 `order: 0, 1, 2, …` 로 순차 기록되고, 숨겨진 휴지통 슬라이드는 그 뒤 번호로 남아 `deletedAt/deletedBy` 가 깨지지 않아요. 공유 `보기` 전용 편집기에서는 버튼·드래그가 모두 비활성화돼요.
+
 ## 기본 폰트
 
 - 사이트 크롬(`/`, `/admin/`, `/play/` 컨트롤·게이트·모달)은 중계 온과 같은 **Pretendard**(`pretendard-dynamic-subset.css`)를 사용해요.

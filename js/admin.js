@@ -17,13 +17,20 @@
     user: null, role: 'user', profile: null, perms: null, permissionsRaw: null, isAdmin: false,
     tab: 'quizzes', manifest: null, templates: {}, ready: false,
     quizScope: 'mine', quizAll: [], usersMap: {}, rolesMap: {},
+    sharesByQuiz: {}, sharedList: [], shareMap: {}, hasShares: false,
     permDirty: false, logSub: 'access', logFilter: { event: '', ip: '', quizId: '', includeDeleted: false },
   };
   let E = null; // 편집기 상태
   let profileWatcherAttached = false;
   let permWatchAttached = false;
+  let shareIndexWatcherAttached = false;
   let profileRef = null, profileHandler = null, permRef = null, permHandler = null;
+  let shareIndexRef = null, shareIndexHandler = null;
   let logRef = null, logHandler = null;
+  let shareModal = null; // 공유 모달 상태 (관리자 전용)
+  let slideDragSid = null, slideTouchDrag = null;
+
+  function hasConsoleAccess() { return Q.hasAnyAdminAccess(S.perms) || S.hasShares === true; }
 
   /* ═══════════════════════════════════════════════════════════════════════
      상태 화면 / 초기화
@@ -79,10 +86,21 @@
       // 승인 대기/권한 없음 화면에서도 실시간으로 반영되도록 먼저 감시를 붙인다.
       attachWatchers(user);
 
+      // 공유받은 퀴즈 인덱스 실시간 감시 (비관리자 — 자기 인덱스만 읽음, 규칙 허용)
+      if (!isAdminRole) {
+        try {
+          const idx = (await Q.fb.db.ref('userSharedQuizzes/' + user.uid).once('value')).val() || {};
+          S.hasShares = Object.values(idx).some((v) => v && v.deleted !== true);
+        } catch (_) { S.hasShares = false; }
+        attachShareIndexWatcher(user);
+      } else {
+        S.hasShares = false;
+      }
+
       // 관리자 역할(roles/{uid} === 'admin')은 users/{uid} 가 아직 없거나 pending/deleted 여도
       // 절대 '승인 대기 중이에요' 화면을 보지 않고 콘솔로 바로 들어간다.
       if (!isAdminRole && (!profile || profile.status !== 'approved' || profile.deleted === true)) { S.ready = false; showDenied(profile, user); return; }
-      if (!Q.hasAnyAdminAccess(S.perms)) {
+      if (!hasConsoleAccess()) {
         S.ready = false;
         $('#nopermEmail').textContent = user.email || '';
         $('#nopermUid').textContent = user.uid || '';
@@ -118,7 +136,7 @@
         }
         S.perms = Q.computePerms(S.role, p, S.permissionsRaw);
         if (p.status !== 'approved' || p.deleted === true) { S.ready = false; showDenied(p, S.user); return; }
-        if (!Q.hasAnyAdminAccess(S.perms)) {
+        if (!hasConsoleAccess()) {
           S.ready = false;
           $('#nopermEmail').textContent = (S.user && S.user.email) || '';
           $('#nopermUid').textContent = (S.user && S.user.uid) || '';
@@ -139,8 +157,8 @@
         if (!S.user) return;
         S.perms = Q.computePerms(S.role, S.profile, S.permissionsRaw);
         if (!S.ready) {
-          // 권한 없음 화면이던 사용자에게 관리자가 권한을 켜면 자동으로 콘솔을 연다.
-          if (S.isAdmin || (S.profile && S.profile.status === 'approved' && S.profile.deleted !== true && Q.hasAnyAdminAccess(S.perms))) {
+          // 권한 없음 화면이던 사용자에게 관리자가 권한을 켜거나 퀴즈를 공유하면 자동으로 콘솔을 연다.
+          if (S.isAdmin || (S.profile && S.profile.status === 'approved' && S.profile.deleted !== true && hasConsoleAccess())) {
             S.ready = true; showConsole();
           }
           return;
@@ -152,17 +170,39 @@
       permRef.on('value', permHandler);
     }
   }
+  function attachShareIndexWatcher(user) {
+    if (shareIndexWatcherAttached) return;
+    shareIndexWatcherAttached = true;
+    shareIndexRef = Q.fb.db.ref('userSharedQuizzes/' + user.uid);
+    shareIndexHandler = (snap) => {
+      const idx = snap.val() || {};
+      const next = Object.values(idx).some((v) => v && v.deleted !== true);
+      const changed = next !== S.hasShares;
+      S.hasShares = next;
+      if (!S.user || S.isAdmin) return;
+      if (!S.ready) {
+        if (S.profile && S.profile.status === 'approved' && S.profile.deleted !== true && hasConsoleAccess()) { S.ready = true; showConsole(); }
+        return;
+      }
+      if (!changed) return;
+      applyTabVisibility();
+      if (S.tab === 'quizzes' && $('#quizEditorView') && $('#quizEditorView').hidden === true) renderQuizList();
+    };
+    shareIndexRef.on('value', shareIndexHandler);
+  }
   function detachWatchers() {
     if (profileRef && profileHandler) { try { profileRef.off('value', profileHandler); } catch (_) {} }
     if (permRef && permHandler) { try { permRef.off('value', permHandler); } catch (_) {} }
+    if (shareIndexRef && shareIndexHandler) { try { shareIndexRef.off('value', shareIndexHandler); } catch (_) {} }
     profileRef = null; profileHandler = null; permRef = null; permHandler = null;
-    profileWatcherAttached = false; permWatchAttached = false;
+    shareIndexRef = null; shareIndexHandler = null;
+    profileWatcherAttached = false; permWatchAttached = false; shareIndexWatcherAttached = false;
   }
 
   function tabAccess() {
     const p = S.perms || {};
     return {
-      quizzes: S.isAdmin || ['viewQuizzes', 'createQuiz', 'editOwnQuiz', 'deleteOwnQuiz', 'editAnyQuiz', 'deleteAnyQuiz'].some((k) => p[k] === true),
+      quizzes: S.isAdmin || S.hasShares === true || ['viewQuizzes', 'createQuiz', 'editOwnQuiz', 'deleteOwnQuiz', 'editAnyQuiz', 'deleteAnyQuiz'].some((k) => p[k] === true),
       permissions: S.isAdmin,
       users: S.isAdmin || p.approveUsers === true,
       ip: S.isAdmin || p.manageIpRules === true,
@@ -250,18 +290,40 @@
   function canAuthorQuiz() {
     return S.isAdmin || (S.perms.createQuiz === true && (S.perms.editOwnQuiz === true || S.perms.editAnyQuiz === true));
   }
+  /* ── 공유받은 퀴즈 권한 도우미 (관리자 전용 공유) ─────────────────────── */
+  function shareOf(q) {
+    if (!q) return null;
+    if (q._share) return q._share;
+    return (S.shareMap && S.shareMap[q.id]) ? S.shareMap[q.id] : null;
+  }
+  function shareActive(sh) {
+    return !!(sh && sh.deleted === false && (sh.view === true || sh.edit === true || sh.delete === true));
+  }
+  function canViewShared(q) { return !!(q && q._shared === true && shareActive(shareOf(q))); }
+  function canEditShared(q) { const sh = shareOf(q); return !!(q && q._shared === true && shareActive(sh) && sh.edit === true); }
+  function canDeleteShared(q) { const sh = shareOf(q); return !!(q && q._shared === true && shareActive(sh) && sh.delete === true); }
+  function activeShareCount(quizId) {
+    const m = S.sharesByQuiz && S.sharesByQuiz[quizId];
+    if (!m) return 0;
+    return Object.values(m).filter((s) => s && s.deleted !== true && (s.view === true || s.edit === true || s.delete === true)).length;
+  }
+
   function canEditQuiz(q) {
     if (S.isAdmin) return true;
     if (!q || q.deleted === true) return false;
+    if (q._shared === true) return canEditShared(q);
     return S.perms.editAnyQuiz === true || (isOwn(q) && S.perms.editOwnQuiz === true);
   }
   function canDeleteQuiz(q) {
     if (S.isAdmin) return true;
+    if (q && q._shared === true) return canDeleteShared(q);
     return S.perms.deleteAnyQuiz === true || (isOwn(q) && S.perms.deleteOwnQuiz === true);
   }
 
   async function fetchQuizzes() {
     let list = [];
+    S.sharedList = [];
+    S.shareMap = {};
     if (S.isAdmin) {
       // 전체 목록(/quizzes) 읽기는 관리자 전용이다.
       const snap = await Q.fb.db.ref('quizzes').once('value');
@@ -277,12 +339,36 @@
           return v ? Object.assign({ id }, v) : null;
         } catch (_) { return null; }
       }))).filter(Boolean);
+      // 공유받은 퀴즈: 자기 인덱스(userSharedQuizzes/{uid}) + 자기 공유 레코드 + 개별 quiz 메타만 읽는다.
+      try {
+        const sIdx = (await Q.fb.db.ref('userSharedQuizzes/' + S.user.uid).once('value')).val() || {};
+        const sIds = Object.keys(sIdx).filter((id) => sIdx[id] && sIdx[id].deleted !== true);
+        const rows = await Promise.all(sIds.map(async (id) => {
+          try {
+            const sh = (await Q.fb.db.ref('quizShares/' + id + '/' + S.user.uid).once('value')).val();
+            if (!shareActive(sh)) return null;
+            const q = (await Q.fb.db.ref('quizzes/' + id).once('value')).val();
+            if (!q) return null;
+            S.shareMap[id] = sh;
+            return Object.assign({ id }, q, { _shared: true, _share: sh });
+          } catch (_) { return null; }
+        }));
+        S.sharedList = rows.filter(Boolean);
+      } catch (_) { S.sharedList = []; }
     }
     if (S.isAdmin) {
       try {
         const us = (await Q.fb.db.ref('users').once('value')).val() || {};
         S.usersMap = us;
       } catch (_) {}
+      try {
+        const rl = (await Q.fb.db.ref('roles').once('value')).val() || {};
+        S.rolesMap = rl;
+      } catch (_) {}
+      try {
+        const sh = (await Q.fb.db.ref('quizShares').once('value')).val() || {};
+        S.sharesByQuiz = sh;
+      } catch (_) { S.sharesByQuiz = {}; }
     }
     S.quizAll = list;
     S.hasAllRead = S.isAdmin;
@@ -343,6 +429,7 @@
       if (q.hasPassword === true) badges.push('<span class="badge warn">🔒 비밀번호</span>');
       if (deleted) badges.push('<span class="badge danger">🗑️ 휴지통 (soft delete)</span>');
       if (S.isAdmin && !isOwn(q)) badges.push('<span class="badge">소유자 · ' + Q.esc(ownerLabel(q)) + '</span>');
+      if (S.isAdmin) { const n = activeShareCount(q.id); if (n > 0) badges.push('<span class="badge accent">👥 공유 ' + n + '명</span>'); }
       const font = Q.fontPreset(q.fontFamily);
       return '<article class="quiz-card card' + (deleted ? ' deleted' : '') + '" data-quiz-id="' + Q.esc(q.id) + '">' +
         (thumb ? '<img class="quiz-thumb" src="' + Q.esc(thumb) + '" alt="' + Q.esc(templateName(q.templateId)) + ' 배경" loading="lazy" />' : '') +
@@ -355,6 +442,51 @@
         (del ? '<button class="btn btn-sm btn-danger" data-act="delete" type="button">휴지통으로</button>' : '') +
         (restore ? '<button class="btn btn-sm btn-ok" data-act="restore" type="button">복구</button>' : '') +
         (share ? '<button class="btn btn-sm" data-act="share" type="button">🔗 링크</button><button class="btn btn-sm" data-act="qr" type="button">📱 QR</button>' : '') +
+        (S.isAdmin && !deleted ? '<button class="btn btn-sm" data-act="shareusers" type="button">👥 공유</button>' : '') +
+        '</div></article>';
+    }).join('');
+    renderSharedQuizList();
+  }
+
+  /* 비관리자: 관리자가 공유해 준 퀴즈 섹션 (공유받은 퀴즈) */
+  function renderSharedQuizList() {
+    const section = $('#sharedQuizSection');
+    const host = $('#sharedQuizList');
+    if (!section || !host) return;
+    if (S.isAdmin) { section.hidden = true; host.innerHTML = ''; return; }
+    let list = (S.sharedList || []).slice();
+    list = list.filter((q) => q.deleted !== true || canDeleteShared(q));
+    list.sort((a, b) => {
+      if ((a.deleted === true) !== (b.deleted === true)) return a.deleted === true ? 1 : -1;
+      return (b.updatedAt || 0) - (a.updatedAt || 0);
+    });
+    section.hidden = list.length === 0;
+    host.innerHTML = list.map((q) => {
+      const deleted = q.deleted === true;
+      const sh = shareOf(q) || {};
+      const canEdit = !deleted && canEditShared(q);
+      const canDel = canDeleteShared(q);
+      const thumb = templateThumb(q.templateId);
+      const badges = [];
+      badges.push('<span class="badge accent">👥 공유받음</span>');
+      badges.push('<span class="badge accent">' + Q.esc(templateName(q.templateId)) + '</span>');
+      badges.push(q.published === true ? '<span class="badge ok">게시됨</span>' : '<span class="badge">임시 저장</span>');
+      if (q.hasPassword === true) badges.push('<span class="badge warn">🔒 비밀번호</span>');
+      if (deleted) badges.push('<span class="badge danger">🗑️ 휴지통 (soft delete)</span>');
+      if (sh.view === true) badges.push('<span class="badge">👁 보기</span>');
+      if (sh.edit === true) badges.push('<span class="badge ok">✏️ 편집</span>');
+      if (sh.delete === true) badges.push('<span class="badge danger">🗑 삭제</span>');
+      if (sh.edit !== true) badges.push('<span class="badge warn">읽기 전용</span>');
+      const font = Q.fontPreset(q.fontFamily);
+      return '<article class="quiz-card card' + (deleted ? ' deleted' : '') + '" data-quiz-id="' + Q.esc(q.id) + '" data-shared="1">' +
+        (thumb ? '<img class="quiz-thumb" src="' + Q.esc(thumb) + '" alt="' + Q.esc(templateName(q.templateId)) + ' 배경" loading="lazy" />' : '') +
+        '<div class="quiz-card-top"><h3>' + Q.esc(q.title || '(제목 없음)') + '</h3></div>' +
+        '<div class="badges">' + badges.join('') + '</div>' +
+        '<div class="meta"><span>🖌 ' + Q.esc(font.name.split(' (')[0]) + '</span><span>📄 슬라이드 ' + (Number(q.slideCount) || 0) + '장</span><span>🕒 ' + Q.fmtTs(q.updatedAt) + '</span></div>' +
+        '<div class="actions">' +
+        (!deleted ? '<button class="btn btn-sm' + (canEdit ? ' btn-primary' : '') + '" data-act="edit" type="button">' + (canEdit ? '편집' : '보기') + '</button>' : '') +
+        (!deleted && canDel ? '<button class="btn btn-sm btn-danger" data-act="delete" type="button">휴지통으로</button>' : '') +
+        (deleted && canDel ? '<button class="btn btn-sm btn-ok" data-act="restore" type="button">복구</button>' : '') +
         '</div></article>';
     }).join('');
   }
@@ -411,6 +543,386 @@
     );
     const btn = document.getElementById('qrCopyBtn');
     if (btn) btn.addEventListener('click', async () => { try { await navigator.clipboard.writeText(link); Q.toast('복사했어요'); } catch (_) { window.prompt('복사하세요:', link); } });
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════
+     관리자 전용 퀴즈 공유 모달 (보기 · 편집 · 삭제 + 공유 해제/재활성화)
+     ═══════════════════════════════════════════════════════════════════════ */
+  function shareUserInfo(uid) {
+    const m = shareModal || {};
+    const u = (m.users && m.users[uid]) || (m.extraUsers && m.extraUsers[uid]) || (S.usersMap && S.usersMap[uid]) || {};
+    const role = Q.roleOf(m.roles ? m.roles[uid] : (S.rolesMap && S.rolesMap[uid]));
+    return {
+      uid,
+      email: u.email || '',
+      name: u.name || '',
+      role,
+      roleLabel: Q.ROLE_LABEL[role] || role,
+      status: u.deleted === true ? 'deleted' : (u.status || ''),
+    };
+  }
+  function shareStatusBadge(u) {
+    if (u.status === 'deleted') return '<span class="badge danger">휴지통</span>';
+    if (u.status === 'approved') return '<span class="badge ok">승인됨</span>';
+    if (u.status === 'pending') return '<span class="badge warn">대기</span>';
+    if (u.status === 'rejected') return '<span class="badge danger">거부됨</span>';
+    return '';
+  }
+
+  async function openShareModal(quizId, quizMeta) {
+    if (!S.isAdmin) { Q.toast('공유는 관리자만 사용할 수 있어요', 'err'); return; }
+    const quiz = quizMeta || findQuiz(quizId) || { id: quizId, title: quizId };
+    let users = {}, roles = {}, shares = {};
+    try {
+      const [uSnap, rSnap, sSnap] = await Promise.all([
+        Q.fb.db.ref('users').once('value'),
+        Q.fb.db.ref('roles').once('value'),
+        Q.fb.db.ref('quizShares/' + quizId).once('value'),
+      ]);
+      users = uSnap.val() || {}; roles = rSnap.val() || {}; shares = sSnap.val() || {};
+    } catch (e) { toastErr('공유 정보를 불러오지 못했어요', e); return; }
+    S.usersMap = users; S.rolesMap = roles;
+    shareModal = { quizId, quizTitle: quiz.title || '(제목 없음)', users, roles, shares, target: null, query: '', extraUsers: {}, searchResults: [], seq: 0, error: '', draftPerms: null };
+    Q.openModal(
+      '<div class="modal-head"><h2>👥 퀴즈 공유 <span class="badge accent">관리자 전용</span></h2><button class="btn btn-sm btn-ghost" id="shareCloseBtn" type="button">닫기</button></div>' +
+      '<p class="small muted">「<strong>' + Q.esc(shareModal.quizTitle) + '</strong>」 — 공유는 <strong>관리자만</strong> 만들 수 있어요. 대상을 <strong>이메일 또는 UID</strong>로 검색해 <strong>보기 · 편집 · 삭제</strong> 권한을 부여하세요. 공유 해제는 soft delete(deleted:true)로 기록되고, 같은 대상을 다시 공유하면 같은 기록이 재활성화돼요.</p>' +
+      '<div class="share-grid">' +
+        '<div class="share-col">' +
+          '<h3 class="sec-title">대상 사용자 검색</h3>' +
+          '<label class="field"><span>이메일 또는 UID</span><input type="text" id="shareSearch" class="input input-sm" placeholder="예) user@quiz.test 또는 uid-user" autocomplete="off" /></label>' +
+          '<div id="shareSearchResults" class="share-result-list"></div>' +
+          '<div id="shareTargetPanel" class="share-target" hidden></div>' +
+        '</div>' +
+        '<div class="share-col">' +
+          '<h3 class="sec-title">현재 공유 중 <span class="badge" id="shareActiveCount">0명</span></h3>' +
+          '<div id="shareCurrentList" class="share-current-list"></div>' +
+        '</div>' +
+      '</div>',
+      { wide: true, onDismiss: () => { shareModal = null; renderQuizList(); } }
+    );
+    const closeShare = () => { Q.closeModal(); shareModal = null; renderQuizList(); };
+    $('#shareCloseBtn').addEventListener('click', closeShare);
+    const search = $('#shareSearch');
+    search.addEventListener('input', () => { if (shareModal) { shareModal.query = search.value; scheduleShareSearch(); } });
+    search.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || !shareModal) return;
+      e.preventDefault();
+      const m = shareModal; const seq = ++m.seq; const q = m.query;
+      doShareSearch(q).then((res) => { if (shareModal === m && m.seq === seq) { m.searchResults = res; renderShareSearchResults(); } });
+    });
+    renderShareSearchResults();
+    renderShareCurrentList();
+    setTimeout(() => { try { search.focus(); } catch (_) {} }, 30);
+  }
+
+  async function doShareSearch(query) {
+    if (!shareModal) return [];
+    const q = String(query || '').trim();
+    if (!q) return [];
+    const ql = q.toLowerCase();
+    const out = [];
+    const seen = {};
+    Object.entries(shareModal.users || {}).forEach(([uid, u]) => {
+      if (!u || typeof u !== 'object') return;
+      const email = String(u.email || '');
+      if (email.toLowerCase().indexOf(ql) >= 0 || uid.toLowerCase().indexOf(ql) >= 0) { out.push(Object.assign({ uid }, u)); seen[uid] = true; }
+    });
+    // 정확한 UID 직접 입력 지원: /users 맵에 없어도 users/{uid} 를 관리자가 한 번 조회한다.
+    if (/^[A-Za-z0-9_-]{1,64}$/.test(q) && !seen[q] && !(shareModal.users && shareModal.users[q])) {
+      try {
+        const v = (await Q.fb.db.ref('users/' + q).once('value')).val();
+        if (v && typeof v === 'object') { shareModal.extraUsers[q] = Object.assign({ email: '' }, v); out.push(Object.assign({ uid: q }, v)); }
+      } catch (_) {}
+    }
+    out.sort((a, b) => {
+      const ae = String(a.email || '').toLowerCase() === ql || a.uid === q;
+      const be = String(b.email || '').toLowerCase() === ql || b.uid === q;
+      if (ae !== be) return ae ? -1 : 1;
+      return String(a.email || '').localeCompare(String(b.email || ''));
+    });
+    return out;
+  }
+
+  function scheduleShareSearch() {
+    const m = shareModal;
+    if (!m) return;
+    const seq = ++m.seq;
+    const q = m.query;
+    setTimeout(async () => {
+      if (shareModal !== m || m.seq !== seq) return;
+      const res = await doShareSearch(q);
+      if (shareModal !== m || m.seq !== seq) return;
+      m.searchResults = res;
+      renderShareSearchResults();
+    }, 60);
+  }
+
+  function renderShareSearchResults() {
+    if (!shareModal) return;
+    const host = $('#shareSearchResults');
+    if (!host) return;
+    const q = String(shareModal.query || '').trim();
+    const res = shareModal.searchResults || [];
+    if (!q) { host.innerHTML = '<div class="share-empty">이메일 또는 UID를 입력하면 일치하는 사용자가 여기에 표시돼요.</div>'; return; }
+    if (!res.length) { host.innerHTML = '<div class="share-empty">일치하는 사용자가 없어요. 이메일 일부 또는 정확한 UID를 입력해 보세요.</div>'; return; }
+    host.innerHTML = res.map((u) => {
+      const uid = u.uid;
+      const info = shareUserInfo(uid);
+      const sh = shareModal.shares[uid];
+      const stateBadge = sh ? (sh.deleted === true ? '<span class="badge">해제됨</span>' : '<span class="badge ok">공유 중</span>') : '';
+      const sel = shareModal.target === uid ? ' selected' : '';
+      return '<button class="share-result' + sel + '" type="button" data-share-uid="' + Q.esc(uid) + '">' +
+        '<span class="who"><span class="email">' + Q.esc(info.email || '(이메일 없음)') + '</span>' +
+        '<span class="uid">UID ' + Q.esc(uid) + (info.name ? ' · ' + Q.esc(info.name) : '') + '</span></span>' +
+        '<span class="badge ' + (info.role === 'admin' ? 'accent' : info.role === 'subadmin' ? 'warn' : '') + '">' + Q.esc(info.roleLabel) + '</span>' +
+        shareStatusBadge(info) + stateBadge +
+        '</button>';
+    }).join('');
+    $$('#shareSearchResults [data-share-uid]').forEach((b) => b.addEventListener('click', () => selectShareTarget(b.dataset.shareUid)));
+  }
+
+  function selectShareTarget(uid) {
+    if (!shareModal) return;
+    shareModal.target = uid;
+    shareModal.draftUid = null;
+    shareModal.draftPerms = null;
+    shareModal.error = '';
+    renderShareSearchResults();
+    renderShareTargetPanel();
+  }
+
+  function bindSharePermInputs(container, perms, onChange) {
+    $$('input[data-share-perm]', container).forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const key = inp.dataset.sharePerm;
+        const on = inp.checked;
+        if (key === 'view') {
+          if (!on) { perms.view = true; perms.edit = false; perms.delete = false; }
+          else perms.view = true;
+        } else {
+          perms[key] = on;
+          if (on) perms.view = true;
+        }
+        onChange();
+      });
+    });
+  }
+
+  function renderShareTargetPanel() {
+    if (!shareModal) return;
+    const panel = $('#shareTargetPanel');
+    if (!panel) return;
+    const uid = shareModal.target;
+    if (!uid) { panel.hidden = true; panel.innerHTML = ''; return; }
+    const info = shareUserInfo(uid);
+    const old = shareModal.shares[uid] || null;
+    let perms;
+    if (shareModal.draftPerms && shareModal.draftUid === uid) {
+      perms = shareModal.draftPerms;
+    } else {
+      perms = old ? { view: old.view === true, edit: old.edit === true, delete: old.delete === true } : { view: true, edit: false, delete: false };
+      if (perms.edit || perms.delete) perms.view = true;
+      shareModal.draftUid = uid;
+      shareModal.draftPerms = perms;
+    }
+    const applyLabel = old ? (old.deleted === true ? '공유 다시 활성화' : '권한 저장') : '공유하기';
+    panel.hidden = false;
+    panel.innerHTML =
+      '<div class="who"><strong>' + Q.esc(info.email || '(이메일 없음)') + '</strong> · ' + Q.esc(info.name || '—') + '<br>' +
+        '<span class="uid">UID ' + Q.esc(uid) + '</span> <span class="badge ' + (info.role === 'admin' ? 'accent' : info.role === 'subadmin' ? 'warn' : '') + '">' + Q.esc(info.roleLabel) + '</span> ' + shareStatusBadge(info) +
+        (old && old.deleted === true ? ' <span class="badge">이전 공유 해제됨</span>' : '') + '</div>' +
+      '<div class="share-perm-row" id="sharePermRow">' +
+        Q.SHARE_PERMS.map((p) => '<label class="' + ((p.key === 'view' && (perms.edit || perms.delete)) ? 'locked' : '') + '" id="sharePermLabel_' + p.key + '">' +
+          '<input type="checkbox" data-share-perm="' + p.key + '"' + (perms[p.key] ? ' checked' : '') + (p.key === 'view' && (perms.edit || perms.delete) ? ' disabled' : '') + ' /> ' + Q.esc(p.label) + '</label>').join('') +
+      '</div>' +
+      '<div class="share-error" id="shareError"></div>' +
+      '<div class="row-wrap"><button class="btn btn-sm btn-primary" id="shareApplyBtn" type="button">' + applyLabel + '</button>' +
+      (old && old.deleted !== true ? '<button class="btn btn-sm btn-danger" id="shareTargetRevokeBtn" type="button">공유 해제</button>' : '') +
+      '<span class="small muted">보기는 기본 — 편집·삭제를 켜면 보기가 자동으로 포함돼요.</span></div>';
+    bindSharePermInputs(panel, shareModal.draftPerms, () => { renderShareTargetPanel(); });
+    $('#shareApplyBtn').addEventListener('click', applyShareFromTarget);
+    const rb = $('#shareTargetRevokeBtn');
+    if (rb) rb.addEventListener('click', () => revokeShare(uid));
+  }
+
+  function renderShareCurrentList() {
+    if (!shareModal) return;
+    const host = $('#shareCurrentList');
+    if (!host) return;
+    const entries = Object.entries(shareModal.shares || {})
+      .map(([uid, sh]) => Object.assign({ uid }, sh))
+      .filter((s) => s && typeof s === 'object');
+    const active = entries.filter((s) => s.deleted !== true);
+    const revoked = entries.filter((s) => s.deleted === true);
+    const countEl = $('#shareActiveCount');
+    if (countEl) countEl.textContent = active.length + '명';
+    const rowHtml = (s, mode) => {
+      const info = shareUserInfo(s.uid);
+      const perms = { view: s.view === true, edit: s.edit === true, delete: s.delete === true };
+      const viewLocked = perms.edit || perms.delete;
+      const permHtml = Q.SHARE_PERMS.map((p) => {
+        const disabled = mode === 'revoked' ? ' disabled' : (p.key === 'view' && viewLocked ? ' disabled' : '');
+        return '<label class="check-row" style="font-size:12px;">' +
+          '<input type="checkbox" data-current-uid="' + Q.esc(s.uid) + '" data-current-perm="' + p.key + '"' + (perms[p.key] ? ' checked' : '') + disabled + ' /> ' + Q.esc(p.label) + '</label>';
+      }).join('');
+      if (mode === 'revoked') {
+        return '<div class="share-row revoked" data-share-row="' + Q.esc(s.uid) + '">' +
+          '<div class="top"><span class="email">' + Q.esc(info.email || '(이메일 없음)') + '</span>' +
+          '<span class="badge">해제됨 (soft delete)</span><span class="grow"></span>' +
+          '<button class="btn btn-xs" data-share-react="' + Q.esc(s.uid) + '" type="button">다시 공유</button></div>' +
+          '<div class="uid">UID ' + Q.esc(s.uid) + ' · ' + Q.esc(info.roleLabel) + '</div>' +
+          '<div class="share-perm-row">' + permHtml + '</div>' +
+          '</div>';
+      }
+      return '<div class="share-row" data-share-row="' + Q.esc(s.uid) + '">' +
+        '<div class="top"><span class="email">' + Q.esc(info.email || '(이메일 없음)') + '</span>' +
+        '<span class="badge ' + (info.role === 'admin' ? 'accent' : info.role === 'subadmin' ? 'warn' : '') + '">' + Q.esc(info.roleLabel) + '</span>' +
+        shareStatusBadge(info) + '<span class="grow"></span>' +
+        '<button class="btn btn-xs btn-danger" data-share-revoke="' + Q.esc(s.uid) + '" type="button">공유 해제</button></div>' +
+        '<div class="uid">UID ' + Q.esc(s.uid) + ' · ' + Q.esc(info.name || '—') + '</div>' +
+        '<div class="share-perm-row">' + permHtml + '</div>' +
+        '</div>';
+    };
+    let html = '';
+    if (!active.length) html += '<div class="share-empty">아직 공유 중인 사용자가 없어요. 왼쪽에서 이메일 또는 UID로 검색해 공유해 보세요.</div>';
+    else html += active.map((s) => rowHtml(s, 'active')).join('');
+    if (revoked.length) {
+      html += '<h3 class="sec-title" style="margin-top:10px;font-size:13px;">해제된 공유 (soft delete 보관) <span class="badge">' + revoked.length + '</span></h3>';
+      html += revoked.map((s) => rowHtml(s, 'revoked')).join('');
+    }
+    host.innerHTML = html;
+    $$('#shareCurrentList [data-share-revoke]').forEach((b) => b.addEventListener('click', () => revokeShare(b.dataset.shareRevoke)));
+    $$('#shareCurrentList [data-share-react]').forEach((b) => b.addEventListener('click', () => reactivateShare(b.dataset.shareReact)));
+    $$('#shareCurrentList input[data-current-perm]').forEach((inp) => {
+      if (inp.disabled) return;
+      inp.addEventListener('change', () => onCurrentPermChange(inp.dataset.currentUid, inp.dataset.currentPerm, inp.checked));
+    });
+  }
+
+  async function refreshShareModalState(quizId) {
+    if (!shareModal) return;
+    try { shareModal.shares = (await Q.fb.db.ref('quizShares/' + quizId).once('value')).val() || {}; } catch (_) {}
+    S.sharesByQuiz[quizId] = shareModal.shares;
+    shareModal.draftUid = null;
+    shareModal.draftPerms = null;
+    renderShareSearchResults();
+    renderShareCurrentList();
+    if (shareModal.target) renderShareTargetPanel();
+  }
+
+  async function applyShare(uid, perms, opts) {
+    if (!S.isAdmin || !shareModal) return false;
+    const quizId = shareModal.quizId;
+    const old = shareModal.shares[uid] || null;
+    const isNew = !old;
+    const ts = Q.serverTs();
+    const rec = {
+      targetUid: uid,
+      view: perms.view === true,
+      edit: perms.edit === true,
+      delete: perms.delete === true,
+      deleted: false,
+      createdAt: (old && typeof old.createdAt === 'number' && old.createdAt > 0) ? old.createdAt : ts,
+      updatedAt: ts,
+      createdBy: (old && typeof old.createdBy === 'string' && old.createdBy) ? old.createdBy : S.user.uid,
+      updatedBy: S.user.uid,
+    };
+    if (old && typeof old.deletedAt === 'number' && old.deletedAt > 0) rec.deletedAt = old.deletedAt;
+    if (old && typeof old.deletedBy === 'string' && old.deletedBy) rec.deletedBy = old.deletedBy;
+    const idx = { quizId, granted: true, deleted: false, updatedAt: ts, updatedBy: S.user.uid };
+    const updates = {};
+    updates['quizShares/' + quizId + '/' + uid] = rec;
+    updates['userSharedQuizzes/' + uid + '/' + quizId] = idx;
+    try {
+      await Q.fb.db.ref().update(updates);
+    } catch (e) {
+      toastErr('공유 저장 실패', e);
+      const err = $('#shareError'); if (err) err.textContent = '공유 저장에 실패했어요';
+      return false;
+    }
+    const info = shareUserInfo(uid);
+    const permText = ['view', 'edit', 'delete'].filter((k) => perms[k] === true).map((k) => ({ view: '보기', edit: '편집', delete: '삭제' }[k])).join('·') || '권한 없음';
+    await Q.logAudit(isNew ? 'quiz.share' : 'quiz.share_update', {
+      actorRole: 'admin', quizId, targetUid: uid, targetEmail: info.email || '',
+      detail: (isNew ? '공유 부여: ' : (old && old.deleted === true ? '공유 재활성화: ' : '공유 권한 변경: ')) + permText,
+    });
+    await refreshShareModalState(quizId);
+    Q.toast(isNew ? '공유했어요' : (old && old.deleted === true ? '공유를 다시 활성화했어요' : '공유 권한을 저장했어요'), 'ok');
+    return true;
+  }
+
+  async function applyShareFromTarget() {
+    if (!shareModal || !shareModal.target) return;
+    const d = shareModal.draftPerms || { view: true, edit: false, delete: false };
+    if (!d.view && !d.edit && !d.delete) {
+      const err = $('#shareError'); if (err) err.textContent = '최소 [보기] 권한을 선택하세요. 공유를 해제하려면 [공유 해제]를 눌러 주세요.';
+      return;
+    }
+    const btn = $('#shareApplyBtn'); if (btn) btn.disabled = true;
+    await applyShare(shareModal.target, d, {});
+    if (btn) btn.disabled = false;
+  }
+
+  async function revokeShare(uid) {
+    if (!S.isAdmin || !shareModal) return;
+    const quizId = shareModal.quizId;
+    const old = shareModal.shares[uid];
+    if (!old || old.deleted === true) { Q.toast('이미 해제된 공유예요'); return; }
+    const info = shareUserInfo(uid);
+    if (!confirm('「' + (info.email || uid) + '」 님의 공유를 해제할까요?\n\nsoft delete(deleted:true)로 보관되고, 같은 사용자에게 다시 공유하면 같은 기록이 재활성화돼요.')) return;
+    const ts = Q.serverTs();
+    const rec = {
+      targetUid: uid,
+      view: old.view === true,
+      edit: old.edit === true,
+      delete: old.delete === true,
+      deleted: true,
+      createdAt: old.createdAt,
+      updatedAt: ts,
+      createdBy: old.createdBy || S.user.uid,
+      updatedBy: S.user.uid,
+      deletedAt: ts,
+      deletedBy: S.user.uid,
+    };
+    const idx = { quizId, granted: true, deleted: true, updatedAt: ts, updatedBy: S.user.uid };
+    const updates = {};
+    updates['quizShares/' + quizId + '/' + uid] = rec;
+    updates['userSharedQuizzes/' + uid + '/' + quizId] = idx;
+    try {
+      await Q.fb.db.ref().update(updates);
+    } catch (e) { toastErr('공유 해제 실패', e); return; }
+    await Q.logAudit('quiz.share_revoke', {
+      actorRole: 'admin', quizId, targetUid: uid, targetEmail: info.email || '',
+      detail: '공유 해제 (soft delete)',
+    });
+    await refreshShareModalState(quizId);
+    Q.toast('공유를 해제했어요 (soft delete · 다시 공유 가능)');
+  }
+
+  async function reactivateShare(uid) {
+    if (!S.isAdmin || !shareModal) return;
+    const old = shareModal.shares[uid];
+    if (!old) return;
+    let perms = { view: old.view === true, edit: old.edit === true, delete: old.delete === true };
+    if (!perms.view && !perms.edit && !perms.delete) perms = { view: true, edit: false, delete: false };
+    if (perms.edit || perms.delete) perms.view = true;
+    await applyShare(uid, perms, {});
+  }
+
+  function onCurrentPermChange(uid, key, on) {
+    if (!shareModal) return;
+    const sh = shareModal.shares[uid];
+    if (!sh) return;
+    const perms = { view: sh.view === true, edit: sh.edit === true, delete: sh.delete === true };
+    if (key === 'view') {
+      if (!on) { Q.toast('최소 [보기] 권한이 필요해요. 공유를 없애려면 [공유 해제]를 누르세요.', 'err'); renderShareCurrentList(); return; }
+      perms.view = true;
+    } else {
+      perms[key] = on;
+      if (on) perms.view = true;
+      else if (!perms.edit && !perms.delete) perms.view = true;
+    }
+    applyShare(uid, perms, {});
   }
 
   async function duplicateQuiz(q) {
@@ -580,12 +1092,16 @@
       Object.entries(content.slides).forEach(([sid, s]) => { if (s && typeof s === 'object') allSlides.push(slideFromDb(sid, s)); });
     }
     allSlides.sort((a, b) => (a.order - b.order) || (Number(a.id) - Number(b.id)));
+    const isShared = quiz._shared === true;
+    const sh = isShared ? (quiz._share || shareOf(quiz) || null) : null;
+    const readOnly = isShared && !(sh && sh.edit === true);
     E = {
       isNew: false, id: quiz.id, meta: JSON.parse(JSON.stringify(quiz)),
       original: JSON.parse(JSON.stringify(quiz)),
       allSlides, contentKey: contentKey || 'public',
       previousContentKey: contentKey || 'public', previousHasPassword: quiz.hasPassword === true,
       previewIdx: 0, reveal: false, template: tpl, dirty: false,
+      readOnly, shared: isShared, share: sh,
     };
     showEditor();
   }
@@ -637,6 +1153,8 @@
   function showEditor() {
     $('#quizListView').hidden = true;
     $('#quizEditorView').hidden = false;
+    const ro = E.readOnly === true;
+    const sharedEdit = E.shared === true && !!(E.share && E.share.edit === true);
     const pwAllowed = S.isAdmin || S.perms.setQuizPassword === true;
     const ipAllowed = S.isAdmin || S.perms.manageIpRules === true;
     // 폼 채우기
@@ -655,32 +1173,47 @@
     $('#edRandomize').checked = E.meta.settings.randomize === true;
     const ipSel = $('#edIpMode');
     ipSel.value = ['global', 'allow', 'block'].indexOf(E.meta.ipMode) >= 0 ? E.meta.ipMode : 'global';
-    ipSel.disabled = !ipAllowed;
-    $('#edIpModeHint').textContent = ipAllowed ? '퀴즈별 IP 목록은 [IP 접근 제어] 탭에서 관리해요.' : 'IP 규칙 변경에는 [manageIpRules] 권한이 필요해요 (현재 읽기 전용).';
+    ipSel.disabled = !ipAllowed || ro;
+    $('#edIpModeHint').textContent = ro ? '읽기 전용 모드예요 (공유 보기 권한).'
+      : (ipAllowed ? '퀴즈별 IP 목록은 [IP 접근 제어] 탭에서 관리해요.' : 'IP 규칙 변경에는 [manageIpRules] 권한이 필요해요 (현재 읽기 전용).');
     // 비밀번호
     $('#edPwEnabled').checked = E.meta.hasPassword === true;
-    $('#edPwEnabled').disabled = !pwAllowed;
+    $('#edPwEnabled').disabled = !pwAllowed || ro;
     $('#edPwInput').value = '';
-    $('#edPwNotice').hidden = pwAllowed;
+    $('#edPwNotice').hidden = pwAllowed || ro;
     $('#edPwBadge').textContent = E.meta.hasPassword === true ? '켜짐 · 해시 경로 저장' : '꺼짐';
     $('#edPwBadge').className = 'badge ' + (E.meta.hasPassword === true ? 'ok' : '');
     $('#edPwInputLabel').textContent = E.meta.hasPassword === true ? '비밀번호 변경 (비우면 그대로 유지)' : '새 비밀번호 (4자 이상)';
-    $('#edPwInput').disabled = !pwAllowed || !$('#edPwEnabled').checked;
-    $('#edPwFields').style.opacity = ($('#edPwEnabled').checked && pwAllowed) ? '1' : '.55';
+    $('#edPwInput').disabled = !pwAllowed || !$('#edPwEnabled').checked || ro;
+    $('#edPwFields').style.opacity = ($('#edPwEnabled').checked && pwAllowed && !ro) ? '1' : '.55';
+    // 읽기 전용(공유 보기 전용) — 입력·편집 컨트롤 전체 잠금
+    ['#edTitle', '#edSubtitle', '#edBrand', '#edTemplate', '#edFont', '#edTimer', '#edRevealMode', '#edShowProgress', '#edRandomize'].forEach((sel) => { const el = $(sel); if (el) el.disabled = ro; });
+    $('#edAddKind').disabled = ro;
+    $('#edAddSlideBtn').disabled = ro;
+    $('#edReadOnlyBadge').hidden = !ro;
+    $('#edOrderHint').hidden = ro;
     // 내보내기 (관리자 전용)
     $('#edExportAdmin').hidden = !S.isAdmin;
     $('#edExportLocked').hidden = S.isAdmin;
     // 상단 버튼
     $('#editorBackBtn').hidden = false;
-    $('#editorSaveBtn').disabled = false;
+    $('#editorSaveBtn').hidden = ro;
+    $('#editorSaveBtn').disabled = ro;
     $('#editorSaveBtn').textContent = E.isNew ? '저장' : '저장';
+    const shareAdminBtn = $('#editorShareAdminBtn');
+    if (shareAdminBtn) shareAdminBtn.hidden = !S.isAdmin || E.isNew === true || ro;
     const pubBtn = $('#editorPublishBtn');
-    pubBtn.hidden = !(S.isAdmin || canAuthorQuiz() || (E.meta && (S.perms.editOwnQuiz || S.perms.editAnyQuiz)));
+    pubBtn.hidden = ro || !(S.isAdmin || sharedEdit || canAuthorQuiz() || (E.meta && (S.perms.editOwnQuiz || S.perms.editAnyQuiz)));
     pubBtn.textContent = E.meta.published === true ? '게시 내리기' : '게시하기';
     pubBtn.className = 'btn btn-sm ' + (E.meta.published === true ? '' : 'btn-primary');
-    $('#edPresetCard').hidden = !E.isNew;
+    $('#edPresetCard').hidden = !E.isNew || ro;
     $('#edFontHint').textContent = Q.fontPreset(E.meta.fontFamily).note || '';
-    $('#edSaveNotice').hidden = true;
+    if (ro) {
+      $('#edSaveNotice').textContent = '👁 읽기 전용 (공유 보기 View 권한) — 편집·저장·삭제·순서 변경은 할 수 없어요.';
+      $('#edSaveNotice').hidden = false;
+    } else {
+      $('#edSaveNotice').hidden = true;
+    }
     updateShareUi();
     renderSlideList();
     renderPreview();
@@ -700,6 +1233,8 @@
 
   function renderSlideList() {
     const host = $('#edSlideList');
+    const ro = !E || E.readOnly === true;
+    host.classList.toggle('readonly', ro);
     const act = activeSlides();
     const { total } = promptStats();
     $('#edSlideCount').textContent = act.length + '장' + (deletedSlidesCount() ? ' · 휴지통 ' + deletedSlidesCount() + '장 보관' : '');
@@ -713,15 +1248,16 @@
       else if (s.kind === 'rules') { kindBadge = '<span class="badge">규칙</span>'; title = s.prompt || '게임 규칙'; sub = (s.body || '').split('\n')[0] || ''; }
       else if (s.kind === 'cover') { kindBadge = '<span class="badge ok">표지</span>'; title = '표지 — ' + (E.meta.title || '(제목 없음)'); sub = E.meta.subtitle || ''; }
       else if (s.kind === 'end') { kindBadge = '<span class="badge ok">엔딩</span>'; title = s.prompt ? '엔딩 — ' + s.prompt.replace(/\n/g, ' ') : '엔딩'; sub = E.meta.title || ''; }
-      return '<div class="slide-row' + (i === E.previewIdx ? ' selected' : '') + '" data-sid="' + Q.esc(s.id) + '">' +
+      return '<div class="slide-row' + (i === E.previewIdx ? ' selected' : '') + '" data-sid="' + Q.esc(s.id) + '" draggable="' + (ro ? 'false' : 'true') + '">' +
         '<span class="idx">' + (i + 1) + '</span>' +
-        '<button class="grip" data-act="select" type="button">' + kindBadge +
+        '<button class="grip" data-act="select" type="button">' +
+        '<span class="drag-handle" aria-hidden="true" title="드래그해서 순서 바꾸기">⋮⋮</span>' + kindBadge +
         '<span class="info"><span class="t">' + Q.esc(title) + '</span>' + (sub ? '<span class="s">' + Q.esc(sub) + '</span>' : '') + '</span></button>' +
         '<span class="ops">' +
-        '<button class="btn btn-ghost" data-act="up" type="button" title="위로" ' + (i === 0 ? 'disabled' : '') + '>↑</button>' +
-        '<button class="btn btn-ghost" data-act="down" type="button" title="아래로" ' + (i === act.length - 1 ? 'disabled' : '') + '>↓</button>' +
-        '<button class="btn btn-ghost" data-act="edit" type="button" title="수정">✏️</button>' +
-        '<button class="btn btn-ghost" data-act="delete" type="button" title="휴지통으로 (soft delete)">🗑</button>' +
+        '<button class="btn btn-ghost" data-act="up" type="button" title="위로" ' + (ro || i === 0 ? 'disabled' : '') + '>↑</button>' +
+        '<button class="btn btn-ghost" data-act="down" type="button" title="아래로" ' + (ro || i === act.length - 1 ? 'disabled' : '') + '>↓</button>' +
+        '<button class="btn btn-ghost" data-act="edit" type="button" title="수정" ' + (ro ? 'disabled' : '') + '>✏️</button>' +
+        '<button class="btn btn-ghost" data-act="delete" type="button" title="휴지통으로 (soft delete)" ' + (ro ? 'disabled' : '') + '>🗑</button>' +
         '</span></div>';
     }).join('');
     $('#edSlideCount').dataset.total = String(total || 0);
@@ -816,6 +1352,9 @@
     });
     $('#edAddSlideBtn').addEventListener('click', () => addSlide($('#edAddKind').value));
     $('#edSlideList').addEventListener('click', onSlideListClick);
+    bindSlideReorderDrag();
+    const shareAdminBtn = $('#editorShareAdminBtn');
+    if (shareAdminBtn) shareAdminBtn.addEventListener('click', () => { if (S.isAdmin && E) openShareModal(E.id, E.meta); });
     $('#editorBackBtn').addEventListener('click', async () => {
       if (E && E.dirty && !confirm('저장하지 않은 변경사항이 있어요. 목록으로 돌아갈까요?')) return;
       E = null;
@@ -844,6 +1383,86 @@
     $('#edExportPptx').addEventListener('click', exportPptx);
   }
 
+  /* 슬라이드 순서 조절 — 데스크톱 HTML5 드래그 앤 드롭 + 모바일/터치(⋮⋮ 핸들) 드래그.
+     ↑/↓ 버튼은 renderSlideList/onSlideListClick 에서 처리한다. 읽기 전용에서는 모두 비활성. */
+  function bindSlideReorderDrag() {
+    const slideHost = $('#edSlideList');
+    if (!slideHost) return;
+    slideHost.addEventListener('dragstart', (e) => {
+      if (!E || E.readOnly === true) { e.preventDefault(); return; }
+      const row = e.target.closest && e.target.closest('.slide-row');
+      if (!row) return;
+      slideDragSid = row.dataset.sid;
+      row.classList.add('dragging');
+      try { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', slideDragSid); } catch (_) {}
+    });
+    slideHost.addEventListener('dragover', (e) => {
+      if (!E || E.readOnly === true || !slideDragSid) return;
+      const row = e.target.closest && e.target.closest('.slide-row');
+      if (!row) return;
+      e.preventDefault();
+      try { e.dataTransfer.dropEffect = 'move'; } catch (_) {}
+      $$('.slide-row.drop-target', slideHost).forEach((r) => { if (r !== row) r.classList.remove('drop-target'); });
+      if (row.dataset.sid !== slideDragSid) row.classList.add('drop-target');
+    });
+    slideHost.addEventListener('drop', (e) => {
+      if (!E || E.readOnly === true) return;
+      const row = e.target.closest && e.target.closest('.slide-row');
+      let fromSid = slideDragSid;
+      try { if (!fromSid && e.dataTransfer) fromSid = e.dataTransfer.getData('text/plain'); } catch (_) {}
+      clearSlideDragMarks();
+      slideDragSid = null;
+      if (!row || !fromSid) return;
+      e.preventDefault();
+      const act = activeSlides();
+      const fromIdx = act.findIndex((s) => s.id === fromSid);
+      const toIdx = act.findIndex((s) => s.id === row.dataset.sid);
+      if (fromIdx >= 0 && toIdx >= 0) reorderActive(fromIdx, toIdx);
+    });
+    slideHost.addEventListener('dragend', () => { slideDragSid = null; clearSlideDragMarks(); });
+    // 모바일/터치: ⋮⋮ 핸들에서만 드래그 시작해 목록 스크롤과 충돌하지 않는다.
+    slideHost.addEventListener('touchstart', (e) => {
+      if (!E || E.readOnly === true) return;
+      const handle = e.target.closest && e.target.closest('.drag-handle');
+      if (!handle || e.touches.length !== 1) return;
+      const row = handle.closest('.slide-row');
+      if (!row) return;
+      slideTouchDrag = { sid: row.dataset.sid, y: e.touches[0].clientY, active: false };
+    }, { passive: true });
+    slideHost.addEventListener('touchmove', (e) => {
+      if (!slideTouchDrag || !E || E.readOnly === true || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      if (!slideTouchDrag.active && Math.abs(t.clientY - slideTouchDrag.y) > 8) {
+        slideTouchDrag.active = true;
+        slideHost.querySelectorAll('.slide-row').forEach((r) => { if (r.dataset.sid === slideTouchDrag.sid) r.classList.add('dragging'); });
+      }
+      if (!slideTouchDrag.active) return;
+      if (e.cancelable) e.preventDefault();
+      const el = document.elementFromPoint(t.clientX, t.clientY);
+      const row = el && el.closest ? el.closest('.slide-row') : null;
+      $$('.slide-row.drop-target', slideHost).forEach((r) => { if (r !== row) r.classList.remove('drop-target'); });
+      if (row && row.dataset.sid !== slideTouchDrag.sid) row.classList.add('drop-target');
+    }, { passive: false });
+    const endTouchDrag = (e) => {
+      if (!slideTouchDrag) return;
+      const td = slideTouchDrag;
+      slideTouchDrag = null;
+      if (!td.active) return;
+      const t = (e && e.changedTouches && e.changedTouches[0]) || null;
+      const el = t ? document.elementFromPoint(t.clientX, t.clientY) : null;
+      const row = el && el.closest ? el.closest('.slide-row') : null;
+      const targetSid = row ? row.dataset.sid : null;
+      clearSlideDragMarks();
+      if (!E || E.readOnly === true || !targetSid) return;
+      const act = activeSlides();
+      const fromIdx = act.findIndex((s) => s.id === td.sid);
+      const toIdx = act.findIndex((s) => s.id === targetSid);
+      if (fromIdx >= 0 && toIdx >= 0) reorderActive(fromIdx, toIdx);
+    };
+    slideHost.addEventListener('touchend', endTouchDrag);
+    slideHost.addEventListener('touchcancel', () => { slideTouchDrag = null; clearSlideDragMarks(); });
+  }
+
   async function loadPresetIntoEditor(key) {
     if (!E || !E.isNew) return;
     if (E.allSlides.some((s) => !s._local && s.deleted !== true) || E.dirty && E.allSlides.some((s) => String(s.prompt || '').trim() && !E.isNew)) {}
@@ -868,7 +1487,7 @@
     return String(Math.min(999, max + 1));
   }
   function addSlide(kind) {
-    if (!E) return;
+    if (!E || E.readOnly === true) return;
     kind = ['prompt', 'info', 'rules', 'cover', 'end'].indexOf(kind) >= 0 ? kind : 'prompt';
     const act = activeSlides();
     const sid = nextSlideId();
@@ -877,6 +1496,7 @@
     if (kind === 'rules') { newSlide.prompt = '게임 규칙'; newSlide.body = '첫 번째 규칙\n두 번째 규칙\n세 번째 규칙'; }
     if (kind === 'end') { newSlide.prompt = '수고\n했어요'; }
     E.allSlides.push(newSlide);
+    normalizeOrders();
     E.dirty = true;
     const newActive = activeSlides();
     E.previewIdx = newActive.findIndex((s) => s.id === sid);
@@ -896,25 +1516,56 @@
     const idx = act.findIndex((s) => s.id === sid);
     const actType = btn.dataset.act;
     if (actType === 'select') { selectSlide(idx); return; }
+    if (E.readOnly === true) return;
     if (actType === 'up' && idx > 0) { swapOrder(idx, idx - 1); return; }
     if (actType === 'down' && idx < act.length - 1) { swapOrder(idx, idx + 1); return; }
     if (actType === 'edit') { editSlide(sid); return; }
     if (actType === 'delete') { softDeleteSlide(sid); return; }
   }
-  function swapOrder(i, j) {
-    const act = activeSlides();
-    const tmp = act[i].order; act[i].order = act[j].order; act[j].order = tmp;
+  /* 활성 슬라이드 순서를 0..k-1 로, 삭제된 슬라이드는 그 뒤(k..)로 정돈한다.
+     → 저장 시 order 가 항상 0, 1, 2… 로 깨끗하게 기록되고, 삭제된 슬라이드가 끼어도 깨지지 않는다. */
+  function normalizeOrders(actList) {
+    if (!E) return;
+    const act = actList || activeSlides();
     act.forEach((s, k) => { s.order = k; });
+    const del = E.allSlides.filter((s) => s.deleted === true).sort((a, b) => (a.order - b.order) || (Number(a.id) - Number(b.id)));
+    del.forEach((s, k) => { s.order = act.length + k; });
+  }
+  /* 드래그·버튼 공통: fromIdx 위치의 활성 슬라이드를 toIdx 로 이동. 선택된 슬라이드를 따라간다. */
+  function reorderActive(fromIdx, toIdx) {
+    if (!E || E.readOnly === true) return false;
+    const act = activeSlides();
+    if (fromIdx < 0 || fromIdx >= act.length || toIdx < 0 || toIdx >= act.length || fromIdx === toIdx) return false;
+    const selectedId = act[E.previewIdx] ? act[E.previewIdx].id : null;
+    const [moved] = act.splice(fromIdx, 1);
+    act.splice(toIdx, 0, moved);
+    normalizeOrders(act);
     E.dirty = true;
-    E.previewIdx = Math.max(0, Math.min(act.length - 1, E.previewIdx));
+    E.reveal = false;
+    const actAfter = activeSlides();
+    if (selectedId !== null) {
+      const ni = actAfter.findIndex((s) => s.id === selectedId);
+      if (ni >= 0) E.previewIdx = ni;
+    }
+    if (E.previewIdx < 0 || E.previewIdx >= actAfter.length) E.previewIdx = Math.max(0, Math.min(actAfter.length - 1, E.previewIdx));
     renderSlideList();
     renderPreview();
+    return true;
+  }
+  function swapOrder(i, j) {
+    reorderActive(i, j);
+  }
+  function clearSlideDragMarks() {
+    const host = $('#edSlideList');
+    if (!host) return;
+    $$('.slide-row.dragging, .slide-row.drop-target', host).forEach((r) => r.classList.remove('dragging', 'drop-target'));
   }
   function softDeleteSlide(sid) {
-    if (!E) return;
+    if (!E || E.readOnly === true) return;
     const s = E.allSlides.find((x) => x.id === sid);
     if (!s) return;
     if (!confirm('이 슬라이드를 휴지통으로 보낼까요?\n\nsoft delete 라서 DB에는 삭제 표시(deleted:true)로 남고, 저장 후에는 목록에서 숨겨져요.')) return;
+    const selectedId = activeSlides()[E.previewIdx] ? activeSlides()[E.previewIdx].id : null;
     if (s._local && !s._persisted) {
       // 아직 DB에 한 번도 저장되지 않은 새 슬라이드 → 로컬에서만 제거
       E.allSlides = E.allSlides.filter((x) => x.id !== sid);
@@ -923,7 +1574,11 @@
       s._pendingDelete = true;
     }
     const act = activeSlides();
-    act.forEach((x, k) => { x.order = k; });
+    normalizeOrders(act);
+    if (selectedId !== null && selectedId !== sid) {
+      const ni = act.findIndex((x) => x.id === selectedId);
+      if (ni >= 0) E.previewIdx = ni;
+    }
     E.previewIdx = Math.max(0, Math.min(act.length - 1, E.previewIdx));
     E.dirty = true;
     renderSlideList();
@@ -931,7 +1586,7 @@
   }
 
   function editSlide(sid) {
-    if (!E) return;
+    if (!E || E.readOnly === true) return;
     const s = E.allSlides.find((x) => x.id === sid);
     if (!s) return;
     const kindOpts = [['prompt', '제시어 (질문/정답)'], ['info', '안내 (제목+문구)'], ['rules', '규칙 (3줄)'], ['cover', '표지'], ['end', '엔딩']];
@@ -993,6 +1648,7 @@
 
   /* ── 저장 ─────────────────────────────────────────────────────────────── */
   function buildContentForWrite(ts, uid) {
+    normalizeOrders();
     const slidesObj = {};
     E.allSlides.forEach((s) => {
       if (s._local && !s._persisted && s.deleted === true) return; // 저장 전 로컬 취소분
@@ -1023,6 +1679,7 @@
   async function saveQuiz(opts) {
     opts = opts || {};
     if (!E) return false;
+    if (E.readOnly === true) { Q.toast('읽기 전용(공유 보기 권한)이라 저장할 수 없어요', 'err'); return false; }
     const uid = S.user.uid;
     const title = String($('#edTitle').value || '').trim();
     if (!title) { Q.toast('퀴즈 제목을 입력해 주세요', 'err'); $('#edTitle').focus(); return false; }
@@ -2119,6 +2776,19 @@
       else if (act === 'restore') restoreQuiz(q);
       else if (act === 'share') copyShareLink(q);
       else if (act === 'qr') showQrModal(q);
+      else if (act === 'shareusers') openShareModal(q.id, q);
+    });
+    const sharedListEl = $('#sharedQuizList');
+    if (sharedListEl) sharedListEl.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-act]');
+      const card = e.target.closest('[data-quiz-id]');
+      if (!btn || !card) return;
+      const q = (S.sharedList || []).find((x) => x.id === card.dataset.quizId);
+      if (!q) return;
+      const act = btn.dataset.act;
+      if (act === 'edit') { if (!canViewShared(q)) { Q.toast('공유 권한이 없어요', 'err'); return; } await editExisting(q); }
+      else if (act === 'delete') softDeleteQuiz(q);
+      else if (act === 'restore') restoreQuiz(q);
     });
     bindEditorInputs();
   }

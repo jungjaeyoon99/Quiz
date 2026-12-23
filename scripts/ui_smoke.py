@@ -231,6 +231,58 @@ def build_seed():
     return {"db": db, "accounts": accounts}, pw_key
 
 
+def build_share_seed():
+    """공유 UI/권한 테스트 전용 시드 — build_seed() + 공유 대상 사용자 + 미공유 비관리자 퀴즈 1개."""
+    seed, pw_key = build_seed()
+    db = seed["db"]
+    for uid in ["uid-view", "uid-edit", "uid-editdel", "uid-del", "uid-revoked"]:
+        db["roles"][uid] = "user"
+        db["users"][uid] = {"email": f"{uid}@quiz.test", "name": "공유 " + uid.replace("uid-", ""),
+                            "status": "approved", "createdAt": T0 - 6e6, "updatedAt": T0 - 6e6, "deleted": False}
+        seed["accounts"][uid] = {"email": f"{uid}@quiz.test", "password": "pass1234"}
+    # 이메일 부분일치 검색 + subadmin 대상 공유 테스트용
+    db["roles"]["uid-teacher"] = "subadmin"
+    db["users"]["uid-teacher"] = {"email": "teacher@quiz.test", "name": "선생님", "status": "approved",
+                                  "createdAt": T0 - 5e6, "updatedAt": T0 - 5e6, "deleted": False}
+    seed["accounts"]["uid-teacher"] = {"email": "teacher@quiz.test", "password": "pass1234"}
+    # 아직 공유되지 않은 비관리자(uid-user) 소유 퀴즈 — 관리자 전권 수정/삭제/복구 테스트용
+    u2_slides = [slide("cover", 0), slide("prompt", 1, category="테스트", prompt="관리자 전용 문제", answer="정답")]
+    db["quizzes"]["quiz-user2"] = quiz_meta("quiz-user2", "사용자 두번째 퀴즈", "relay-quiz", "uid-user", u2_slides,
+                                            published=False, updated=T0 - 20000)
+    u2_content_slides = slides_obj(u2_slides)
+    u2_content_slides["2"] = slide("prompt", 2, category="삭제", prompt="휴지통 슬라이드", answer="삭제됨", deleted=True,
+                                    deletedAt=T0 - 3000, deletedBy="uid-admin")
+    db["quizContent"]["quiz-user2"] = {"public": {"slides": u2_content_slides, "updatedAt": T0 - 5000, "updatedBy": "uid-user"}}
+    db["userQuizzes"]["uid-user"]["quiz-user2"] = True
+    return seed, pw_key
+
+
+def with_shares(seed, shares, indexes):
+    """seed 복사본에 quizShares / userSharedQuizzes 를 추가한다."""
+    s = json.loads(json.dumps(seed, ensure_ascii=False))
+    s["db"].setdefault("quizShares", {})
+    s["db"].setdefault("userSharedQuizzes", {})
+    for (qid, uid), rec in shares.items():
+        s["db"]["quizShares"].setdefault(qid, {})[uid] = rec
+    for (uid, qid), idx in indexes.items():
+        s["db"]["userSharedQuizzes"].setdefault(uid, {})[qid] = idx
+    return s
+
+
+def share_rec(target, view=True, edit=False, delete=False, deleted=False, **kw):
+    r = {"targetUid": target, "view": view, "edit": edit, "delete": delete, "deleted": deleted,
+         "createdAt": T0 - 50000, "updatedAt": T0 - 50000, "createdBy": "uid-admin", "updatedBy": "uid-admin"}
+    if deleted:
+        r["deletedAt"] = T0 - 40000
+        r["deletedBy"] = "uid-admin"
+    r.update(kw)
+    return r
+
+
+def usq_rec(quiz_id, deleted=False):
+    return {"quizId": quiz_id, "granted": True, "deleted": deleted, "updatedAt": T0 - 50000, "updatedBy": "uid-admin"}
+
+
 class Checks:
     def __init__(self):
         self.passed = 0
@@ -2001,6 +2053,627 @@ def main():
         ctx.close()
 
         # ══════════════════════════════════════════════════════════════════
+        # E2. 관리자 전용 퀴즈 공유 (보기/편집/삭제) + 공유받은 사용자 UI + 슬라이드 순서 조절
+        # ══════════════════════════════════════════════════════════════════
+        share_seed, share_pw_key = build_share_seed()
+        share_seed_json = json.dumps(share_seed, ensure_ascii=False)
+
+        # ── 관리자: 공유 부여(이메일/UID 검색) · 권한 변경 · 해제(soft delete) · 재활성화 · 소유자/비소유자 퀴즈
+        C.set_group("admin-share")
+        ctx, _st = make_context(browser, share_seed_json, base, uid="uid-admin", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#quizList .quiz-card")
+        C.check("admin share: every non-deleted quiz card (own + non-admin owned) has 👥 공유 button",
+                page.locator("#quizList .quiz-card:not(.deleted)").count() >= 8 and
+                page.locator("#quizList .quiz-card:not(.deleted) [data-act='shareusers']").count() == page.locator("#quizList .quiz-card:not(.deleted)").count())
+        # 비관리자 소유 quiz-relay 공유 모달 열기
+        page.locator("#quizList [data-quiz-id='quiz-relay'] [data-act='shareusers']").click()
+        page.wait_for_selector("#modalBackdrop #shareSearch")
+        C.check("share modal: opens with 관리자 전용 badge + email/UID search + current list",
+                "관리자 전용" in page.inner_text("#modalBackdrop .modal-head") and page.is_visible("#shareSearch") and page.is_visible("#shareCurrentList"))
+        # 이메일로 검색 → uid-view 에 보기 권한 부여
+        page.fill("#shareSearch", "uid-view@quiz.test")
+        page.wait_for_selector("#shareSearchResults [data-share-uid='uid-view']")
+        C.check("share search (email): finds uid-view with email + UID + role + status",
+                "uid-view@quiz.test" in page.inner_text("#shareSearchResults") and "uid-view" in page.inner_text("#shareSearchResults") and "승인됨" in page.inner_text("#shareSearchResults"))
+        page.click("#shareSearchResults [data-share-uid='uid-view']")
+        page.wait_for_selector("#shareTargetPanel #shareApplyBtn")
+        C.check("share target: exactly 3 permissions (보기/편집/삭제), default 보기 only checked",
+                page.locator("#shareTargetPanel input[data-share-perm]").count() == 3 and
+                page.is_checked("#shareTargetPanel input[data-share-perm='view']") and
+                not page.is_checked("#shareTargetPanel input[data-share-perm='edit']") and
+                not page.is_checked("#shareTargetPanel input[data-share-perm='delete']"))
+        n_before = len(ops(page))
+        page.click("#shareApplyBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizShares/quiz-relay/uid-view')")
+        page.wait_for_timeout(400)
+        grant1 = ops_since(page, n_before)
+        srec_view = next((o["value"] for o in grant1 if o["path"] == "quizShares/quiz-relay/uid-view"), None)
+        irec_view = next((o["value"] for o in grant1 if o["path"] == "userSharedQuizzes/uid-view/quiz-relay"), None)
+        C.check("share grant (view): quizShares record view:true/edit:false/delete:false/deleted:false + createdBy admin + createdAt==updatedAt",
+                bool(srec_view) and srec_view.get("view") is True and srec_view.get("edit") is False and srec_view.get("delete") is False and
+                srec_view.get("deleted") is False and srec_view.get("targetUid") == "uid-view" and srec_view.get("createdBy") == "uid-admin" and
+                srec_view.get("updatedBy") == "uid-admin" and srec_view.get("createdAt", 0) > 0 and srec_view.get("createdAt") == srec_view.get("updatedAt"), str(srec_view))
+        C.check("share grant (view): atomic index userSharedQuizzes/uid-view/quiz-relay (quizId/granted:true/deleted:false)",
+                bool(irec_view) and irec_view.get("quizId") == "quiz-relay" and irec_view.get("granted") is True and irec_view.get("deleted") is False and irec_view.get("updatedBy") == "uid-admin")
+        C.check("share grant (view): audit quiz.share logged (targetUid/targetEmail)",
+                any(o["path"].startswith("auditLogs/") and o["value"].get("event") == "quiz.share" and o["value"].get("targetUid") == "uid-view" and o["value"].get("targetEmail") == "uid-view@quiz.test" for o in grant1))
+        C.check("share grant (view): current list shows uid-view row with 공유 해제 button",
+                page.locator("#shareCurrentList [data-share-row='uid-view']").count() == 1 and page.locator("#shareCurrentList [data-share-row='uid-view'] [data-share-revoke]").count() == 1)
+        # UID 로 검색 → uid-edit 에 편집 권한(보기 자동 체크+잠금)
+        page.fill("#shareSearch", "uid-edit")
+        page.wait_for_selector("#shareSearchResults [data-share-uid='uid-edit']")
+        C.check("share search (UID): finds uid-edit", page.locator("#shareSearchResults [data-share-uid='uid-edit']").count() == 1)
+        page.click("#shareSearchResults [data-share-uid='uid-edit']")
+        page.wait_for_selector("#shareTargetPanel input[data-share-perm='edit']")
+        page.check("#shareTargetPanel input[data-share-perm='edit']")
+        page.wait_for_timeout(150)
+        C.check("share UI: toggling 편집 auto-checks + locks 보기",
+                page.is_checked("#shareTargetPanel input[data-share-perm='view']") and page.is_disabled("#shareTargetPanel input[data-share-perm='view']"))
+        n_before = len(ops(page))
+        page.click("#shareApplyBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizShares/quiz-relay/uid-edit')")
+        page.wait_for_timeout(400)
+        e1 = ops_since(page, n_before)
+        srec_edit = next(o["value"] for o in e1 if o["path"] == "quizShares/quiz-relay/uid-edit")
+        C.check("share grant (edit): view:true/edit:true/delete:false + index + audit quiz.share",
+                srec_edit.get("view") is True and srec_edit.get("edit") is True and srec_edit.get("delete") is False and
+                any(o["path"] == "userSharedQuizzes/uid-edit/quiz-relay" for o in e1) and
+                any(o["value"].get("event") == "quiz.share" and o["value"].get("targetUid") == "uid-edit" for o in e1 if o["path"].startswith("auditLogs/")))
+        # UID 로 검색 → uid-del 에 삭제 권한만 (보기 자동 체크+잠금)
+        page.fill("#shareSearch", "uid-del")
+        page.wait_for_selector("#shareSearchResults [data-share-uid='uid-del']")
+        page.click("#shareSearchResults [data-share-uid='uid-del']")
+        page.wait_for_selector("#shareTargetPanel input[data-share-perm='delete']")
+        page.check("#shareTargetPanel input[data-share-perm='delete']")
+        page.wait_for_timeout(150)
+        C.check("share UI: toggling 삭제 auto-checks + locks 보기",
+                page.is_checked("#shareTargetPanel input[data-share-perm='view']") and page.is_disabled("#shareTargetPanel input[data-share-perm='view']"))
+        n_before = len(ops(page))
+        page.click("#shareApplyBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizShares/quiz-relay/uid-del')")
+        page.wait_for_timeout(400)
+        d1 = ops_since(page, n_before)
+        srec_del = next(o["value"] for o in d1 if o["path"] == "quizShares/quiz-relay/uid-del")
+        C.check("share grant (delete-only): view:true/edit:false/delete:true + index + audit quiz.share",
+                srec_del.get("view") is True and srec_del.get("edit") is False and srec_del.get("delete") is True and
+                any(o["path"] == "userSharedQuizzes/uid-del/quiz-relay" for o in d1) and
+                any(o["value"].get("event") == "quiz.share" and o["value"].get("targetUid") == "uid-del" for o in d1 if o["path"].startswith("auditLogs/")))
+        # uid-editdel 에 편집+삭제
+        page.fill("#shareSearch", "uid-editdel")
+        page.wait_for_selector("#shareSearchResults [data-share-uid='uid-editdel']")
+        page.click("#shareSearchResults [data-share-uid='uid-editdel']")
+        page.wait_for_selector("#shareTargetPanel input[data-share-perm='edit']")
+        page.check("#shareTargetPanel input[data-share-perm='edit']")
+        page.check("#shareTargetPanel input[data-share-perm='delete']")
+        page.wait_for_timeout(150)
+        n_before = len(ops(page))
+        page.click("#shareApplyBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizShares/quiz-relay/uid-editdel')")
+        page.wait_for_timeout(400)
+        srec_ed = next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizShares/quiz-relay/uid-editdel")
+        C.check("share grant (edit+delete): view:true/edit:true/delete:true",
+                srec_ed.get("view") is True and srec_ed.get("edit") is True and srec_ed.get("delete") is True)
+        # 이메일 부분 일치 검색 → uid-teacher (subadmin)
+        page.fill("#shareSearch", "teacher@quiz")
+        page.wait_for_selector("#shareSearchResults [data-share-uid='uid-teacher']")
+        C.check("share search (partial email): matches teacher@quiz.test (subadmin)",
+                "uid-teacher" in page.inner_text("#shareSearchResults"))
+        # 현재 공유 행에서 인라인 권한 변경: uid-view 에 편집 추가
+        page.wait_for_selector("#shareCurrentList [data-share-row='uid-view'] input[data-current-perm='edit']")
+        n_before = len(ops(page))
+        page.check("#shareCurrentList [data-share-row='uid-view'] input[data-current-perm='edit']")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizShares/quiz-relay/uid-view' && o.value && o.value.edit === true)")
+        page.wait_for_timeout(400)
+        up1 = ops_since(page, n_before)
+        up_rec = next(o["value"] for o in up1 if o["path"] == "quizShares/quiz-relay/uid-view")
+        C.check("share update inline: edit:true + view:true, original createdAt kept, audit quiz.share_update",
+                up_rec.get("edit") is True and up_rec.get("view") is True and up_rec.get("createdAt") == srec_view.get("createdAt") and
+                any(o["value"].get("event") == "quiz.share_update" for o in up1 if o["path"].startswith("auditLogs/")))
+        # 공유 해제(soft delete) → uid-del
+        n_before = len(ops(page))
+        page.click("#shareCurrentList [data-share-revoke='uid-del']")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizShares/quiz-relay/uid-del' && o.value && o.value.deleted === true)")
+        page.wait_for_timeout(400)
+        rv1 = ops_since(page, n_before)
+        rv_rec = next(o["value"] for o in rv1 if o["path"] == "quizShares/quiz-relay/uid-del")
+        rv_idx = next((o["value"] for o in rv1 if o["path"] == "userSharedQuizzes/uid-del/quiz-relay"), None)
+        C.check("share revoke: soft delete (deleted:true + deletedAt + deletedBy + createdAt kept) + index deleted:true",
+                rv_rec.get("deleted") is True and rv_rec.get("deletedAt", 0) > 0 and rv_rec.get("deletedBy") == "uid-admin" and
+                rv_rec.get("createdAt") == srec_del.get("createdAt") and bool(rv_idx) and rv_idx.get("deleted") is True, str((rv_rec, rv_idx)))
+        C.check("share revoke: audit quiz.share_revoke + revoked row with 다시 공유 button",
+                any(o["value"].get("event") == "quiz.share_revoke" and o["value"].get("targetUid") == "uid-del" for o in rv1 if o["path"].startswith("auditLogs/")) and
+                page.locator("#shareCurrentList .share-row.revoked [data-share-react='uid-del']").count() == 1)
+        # 다시 공유 → 같은 레코드 재활성화 (createdAt 불변)
+        n_before = len(ops(page))
+        page.click("#shareCurrentList .share-row.revoked [data-share-react='uid-del']")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizShares/quiz-relay/uid-del' && o.value && o.value.deleted === false)")
+        page.wait_for_timeout(400)
+        ra1 = ops_since(page, n_before)
+        ra_rec = next(o["value"] for o in ra1 if o["path"] == "quizShares/quiz-relay/uid-del")
+        C.check("share re-activate: same record deleted:false, original createdAt/createdBy kept, perms kept, audit quiz.share_update",
+                ra_rec.get("deleted") is False and ra_rec.get("createdAt") == srec_del.get("createdAt") and ra_rec.get("createdBy") == "uid-admin" and
+                ra_rec.get("view") is True and ra_rec.get("delete") is True and
+                any(o["value"].get("event") == "quiz.share_update" and o["value"].get("targetUid") == "uid-del" for o in ra1 if o["path"].startswith("auditLogs/")))
+        # 스크린샷: 공유 모달 (검색 결과 + 대상 패널 + 현재 공유 목록)
+        page.fill("#shareSearch", "uid-edit")
+        page.wait_for_selector("#shareSearchResults [data-share-uid='uid-edit']")
+        page.click("#shareSearchResults [data-share-uid='uid-edit']")
+        page.wait_for_selector("#shareTargetPanel #shareApplyBtn")
+        clear_toasts(page)
+        page.wait_for_timeout(250)
+        page.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-share-modal.png"))
+        page.click("#shareCloseBtn")
+        page.wait_for_selector("#modalBackdrop", state="detached")
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-relay']")
+        C.check("admin list: quiz card shows 공유 N명 badge after grants", "공유 4명" in page.inner_text("#quizList [data-quiz-id='quiz-relay']"))
+        # 편집기 헤더의 공유 버튼(관리자) → 관리자 소유 quiz-charades 를 uid-teacher 에게 공유(UID 검색)
+        page.locator("#quizList [data-quiz-id='quiz-charades'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("admin editor: 👥 공유 button visible in editor header", page.is_visible("#editorShareAdminBtn"))
+        page.click("#editorShareAdminBtn")
+        page.wait_for_selector("#modalBackdrop #shareSearch")
+        C.check("admin editor share: modal opens for admin-owned quiz (몸으로 말해요)", "몸으로 말해요" in page.inner_text("#modalBackdrop"))
+        page.fill("#shareSearch", "uid-teacher")
+        page.wait_for_selector("#shareSearchResults [data-share-uid='uid-teacher']")
+        page.click("#shareSearchResults [data-share-uid='uid-teacher']")
+        page.wait_for_selector("#shareTargetPanel #shareApplyBtn")
+        n_before = len(ops(page))
+        page.click("#shareApplyBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizShares/quiz-charades/uid-teacher')")
+        page.wait_for_timeout(400)
+        ch_ops_s = ops_since(page, n_before)
+        C.check("admin shares OWN quiz (quiz-charades): quizShares + index written + audit quiz.share",
+                any(o["path"] == "quizShares/quiz-charades/uid-teacher" and o["value"].get("view") is True for o in ch_ops_s) and
+                any(o["path"] == "userSharedQuizzes/uid-teacher/quiz-charades" for o in ch_ops_s) and
+                any(o["value"].get("event") == "quiz.share" and o["value"].get("targetUid") == "uid-teacher" for o in ch_ops_s if o["path"].startswith("auditLogs/")))
+        page.click("#shareCloseBtn")
+        page.wait_for_selector("#modalBackdrop", state="detached")
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        # 관리자: 아직 공유되지 않은 비관리자 퀴즈(quiz-user2) 편집·저장x2·순서변경·soft delete·restore
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-user2'] [data-act='edit']")
+        page.locator("#quizList [data-quiz-id='quiz-user2'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        page.fill("#edTitle", "관리자 수정 (공유 전)")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-user2' && o.value && o.value.title === '관리자 수정 (공유 전)')")
+        page.wait_for_timeout(400)
+        adm_s1 = ops_since(page, n_before)
+        adm_m1 = next(o["value"] for o in adm_s1 if o["path"] == "quizzes/quiz-user2")
+        C.check("admin unshared non-admin quiz: edit + save preserves ownerUid/createdAt + audit quiz.edit",
+                adm_m1.get("ownerUid") == "uid-user" and adm_m1.get("createdAt") == T0 - 100000 and
+                any(o["value"].get("event") == "quiz.edit" for o in adm_s1 if o["path"].startswith("auditLogs/")))
+        # 순서 변경: 문제 슬라이드를 선택한 뒤 ↑로 표지 위로 이동
+        page.locator("#edSlideList .slide-row").nth(1).locator("[data-act='select']").click()
+        page.wait_for_timeout(100)
+        page.locator("#edSlideList .slide-row").nth(1).locator("[data-act='up']").click()
+        page.wait_for_timeout(150)
+        C.check("admin reorder: ↑ moves prompt above cover and keeps moved slide selected",
+                "관리자 전용 문제" in page.inner_text("#edSlideList .slide-row >> nth=0") and
+                page.locator("#edSlideList .slide-row.selected").get_attribute("data-sid") == "1")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizContent/quiz-user2/public')")
+        page.wait_for_timeout(400)
+        r_content = next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizContent/quiz-user2/public")
+        C.check("admin reorder save: active slides order 0,1 sequential + soft-deleted slide '2' kept hidden with order 2 and original deletedAt/deletedBy",
+                r_content["slides"]["1"]["order"] == 0 and r_content["slides"]["0"]["order"] == 1 and
+                r_content["slides"]["2"].get("deleted") is True and r_content["slides"]["2"].get("order") == 2 and
+                r_content["slides"]["2"].get("deletedAt") == T0 - 3000 and r_content["slides"]["2"].get("deletedBy") == "uid-admin", str(r_content["slides"]["2"]))
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-user2')")
+        page.wait_for_timeout(350)
+        C.check("admin reorder: second consecutive save succeeds (0 new PERMISSION_DENIED)", len(denied(page)) == 0, str(denied(page)[:3]))
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-user2'] [data-act='delete']")
+        n_before = len(ops(page))
+        page.locator("#quizList [data-quiz-id='quiz-user2'] [data-act='delete']").click()
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-user2' && o.value && o.value.deleted === true)")
+        page.wait_for_timeout(400)
+        C.check("admin unshared non-admin quiz: soft delete sets deleted:true/deletedBy admin",
+                next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizzes/quiz-user2").get("deletedBy") == "uid-admin")
+        n_before = len(ops(page))
+        page.locator("#quizList [data-quiz-id='quiz-user2'] [data-act='restore']").click()
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-user2' && o.value && o.value.deleted === false)")
+        page.wait_for_timeout(400)
+        rs_ops_a = ops_since(page, n_before)
+        C.check("admin unshared non-admin quiz: restore sets deleted:false + audit quiz.restore",
+                next(o["value"] for o in rs_ops_a if o["path"] == "quizzes/quiz-user2").get("deleted") is False and
+                any(o["value"].get("event") == "quiz.restore" for o in rs_ops_a if o["path"].startswith("auditLogs/")))
+        C.check("admin share session: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_hard_delete(page, "(admin share session)")
+        no_denied(page, "(admin share session: grant/update/revoke/reactivate + own quiz share + unshared quiz edit/save x2/reorder/delete/restore)")
+        ctx.close()
+
+        # ── 공유받은 사용자: 보기 전용 (읽기 전용 편집기 · 순서 변경 불가)
+        C.set_group("share-recipient-view")
+        vs = with_shares(share_seed,
+                         {("quiz-relay", "uid-view"): share_rec("uid-view", view=True)},
+                         {("uid-view", "quiz-relay"): usq_rec("quiz-relay")})
+        ctx, _st = make_context(browser, json.dumps(vs, ensure_ascii=False), base, uid="uid-view", config="mock", viewport={"width": 1440, "height": 1000})
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#sharedQuizSection", state="visible")
+        page.wait_for_selector("#sharedQuizList [data-quiz-id='quiz-relay']")
+        C.check("view recipient: 공유받은 퀴즈 section + shared card visible",
+                "공유받은 퀴즈" in page.inner_text("#sharedQuizSection") and page.locator("#sharedQuizList [data-quiz-id='quiz-relay']").count() == 1)
+        card_txt = page.inner_text("#sharedQuizList [data-quiz-id='quiz-relay']")
+        C.check("view recipient: card shows 공유받음/보기/읽기 전용 badges + '보기' button only (no delete/duplicate/share)",
+                "공유받음" in card_txt and "보기" in card_txt and "읽기 전용" in card_txt and
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']").inner_text().strip() == "보기" and
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='delete']").count() == 0 and
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='duplicate']").count() == 0 and
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='shareusers']").count() == 0)
+        page.evaluate("document.querySelector('#sharedQuizSection').scrollIntoView({block:'start'}); 0")
+        clear_toasts(page)
+        page.wait_for_timeout(250)
+        page.screenshot(path=os.path.join(DOWNLOADS, "quiz-preview-shared-list.png"))
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("view recipient editor: read-only badge + notice visible; save/publish/share hidden",
+                page.is_visible("#edReadOnlyBadge") and page.is_visible("#edSaveNotice") and "읽기 전용" in page.inner_text("#edSaveNotice") and
+                not page.is_visible("#editorSaveBtn") and not page.is_visible("#editorPublishBtn") and not page.is_visible("#editorShareAdminBtn"))
+        C.check("view recipient editor: all inputs disabled",
+                all(page.is_disabled(s) for s in ["#edTitle", "#edSubtitle", "#edBrand", "#edTemplate", "#edFont", "#edTimer", "#edRevealMode", "#edShowProgress", "#edRandomize", "#edIpMode", "#edPwEnabled"]))
+        C.check("view recipient editor: add-slide disabled; drag disabled (draggable=false); up/down/edit/delete disabled",
+                page.is_disabled("#edAddSlideBtn") and page.locator("#edSlideList .slide-row[draggable='true']").count() == 0 and
+                page.locator("#edSlideList .slide-row[draggable='false']").count() == 6 and
+                page.evaluate("Array.from(document.querySelectorAll('#edSlideList .slide-row .ops button')).every(b => b.disabled)") is True)
+        before_order = page.evaluate("Array.from(document.querySelectorAll('#edSlideList .slide-row')).map(r => r.dataset.sid)")
+        page.evaluate("""() => {
+          const host = document.querySelector('#edSlideList');
+          const rows = host.querySelectorAll('.slide-row');
+          const from = rows[4], to = rows[1];
+          from.dispatchEvent(new Event('dragstart', { bubbles: true, cancelable: true }));
+          to.dispatchEvent(new Event('dragover', { bubbles: true, cancelable: true }));
+          to.dispatchEvent(new Event('drop', { bubbles: true, cancelable: true }));
+          from.dispatchEvent(new Event('dragend', { bubbles: true, cancelable: true }));
+          return true;
+        }""")
+        page.wait_for_timeout(150)
+        after_order = page.evaluate("Array.from(document.querySelectorAll('#edSlideList .slide-row')).map(r => r.dataset.sid)")
+        C.check("view recipient: drag-drop reorder blocked (DOM order unchanged)", before_order == after_order, f"{before_order} -> {after_order}")
+        write_res = page.evaluate("""async () => { try { const snap = await firebase.database().ref('quizContent/quiz-relay/public').once('value'); const v = snap.val(); v.updatedAt = Date.now(); v.updatedBy = 'uid-view'; await firebase.database().ref('quizContent/quiz-relay/public').set(v); return 'ALLOW'; } catch (e) { return (e && e.code) || e.message; } }""")
+        meta_res = page.evaluate("""async () => { try { const snap = await firebase.database().ref('quizzes/quiz-relay').once('value'); const v = snap.val(); v.title = '탈취'; v.updatedAt = Date.now(); await firebase.database().ref('quizzes/quiz-relay').set(v); return 'ALLOW'; } catch (e) { return (e && e.code) || e.message; } }""")
+        C.check("view recipient: rules DENY content/reorder write + quiz meta edit", write_res == "PERMISSION_DENIED" and meta_res == "PERMISSION_DENIED", f"{write_res}/{meta_res}")
+        clear_denied(page)
+        C.check("view recipient: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_hard_delete(page, "(view recipient)")
+        no_denied(page, "(view recipient read-only session after clearing 2 intentional escalation denies)")
+        ctx.close()
+
+        # ── 공유받은 사용자: 편집 (저장x2 · 드래그 순서 변경 · 게시 · 비밀번호 퀴즈 해시 경로 유지)
+        C.set_group("share-recipient-edit")
+        es = with_shares(share_seed,
+                         {("quiz-relay", "uid-edit"): share_rec("uid-edit", view=True, edit=True),
+                          ("quiz-pw", "uid-edit"): share_rec("uid-edit", view=True, edit=True)},
+                         {("uid-edit", "quiz-relay"): usq_rec("quiz-relay"), ("uid-edit", "quiz-pw"): usq_rec("quiz-pw")})
+        es["db"]["quizContent"]["quiz-relay"]["public"]["slides"]["6"] = slide(
+            "prompt", 6, category="삭제", prompt="숨겨진 문제", answer="숨김", deleted=True, deletedAt=T0 - 3000, deletedBy="uid-admin")
+        ctx, _st = make_context(browser, json.dumps(es, ensure_ascii=False), base, uid="uid-edit", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_selector("#sharedQuizList [data-quiz-id='quiz-relay']")
+        card_txt = page.inner_text("#sharedQuizList [data-quiz-id='quiz-relay']")
+        C.check("edit recipient: card shows 편집 button + 보기/편집 badges, no delete/duplicate/share",
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']").inner_text().strip() == "편집" and
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='delete']").count() == 0 and
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='shareusers']").count() == 0)
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("edit recipient editor: editable (not read-only), save+publish visible, share button hidden",
+                not page.is_visible("#edReadOnlyBadge") and not page.is_disabled("#edTitle") and
+                page.is_visible("#editorSaveBtn") and page.is_visible("#editorPublishBtn") and not page.is_visible("#editorShareAdminBtn"))
+        page.fill("#edTitle", "공유 편집자가 수정")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-relay' && o.value && o.value.title === '공유 편집자가 수정')")
+        page.wait_for_timeout(400)
+        se1 = ops_since(page, n_before)
+        sm1 = next(o["value"] for o in se1 if o["path"] == "quizzes/quiz-relay")
+        C.check("edit recipient save: ownerUid/createdAt preserved, audit quiz.edit role user",
+                sm1.get("ownerUid") == "uid-user" and sm1.get("createdAt") == T0 - 100000 and
+                any(o["value"].get("event") == "quiz.edit" and o["value"].get("actorRole") == "user" for o in se1 if o["path"].startswith("auditLogs/")))
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-relay')")
+        page.wait_for_timeout(350)
+        C.check("edit recipient: second consecutive save succeeds (0 PERMISSION_DENIED)", len(denied(page)) == 0, str(denied(page)[:3]))
+        rows_before = page.evaluate("Array.from(document.querySelectorAll('#edSlideList .slide-row')).map(r => r.dataset.sid)")
+        page.locator("#edSlideList .slide-row").nth(1).locator("[data-act='select']").click()
+        page.wait_for_timeout(120)
+        page.locator("#edSlideList .slide-row").nth(5).drag_to(page.locator("#edSlideList .slide-row").nth(1))
+        page.wait_for_timeout(300)
+        rows_after = page.evaluate("Array.from(document.querySelectorAll('#edSlideList .slide-row')).map(r => r.dataset.sid)")
+        C.check("edit recipient: HTML5 drag-drop reorders slides (last row moved into index 1)",
+                rows_after[1] == rows_before[5] and rows_after[0] == rows_before[0], f"{rows_before} -> {rows_after}")
+        C.check("edit recipient: selection follows the selected slide after drag",
+                page.locator("#edSlideList .slide-row.selected").get_attribute("data-sid") == rows_before[1])
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizContent/quiz-relay/public')")
+        page.wait_for_timeout(400)
+        sc1_val = next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizContent/quiz-relay/public")
+        orders = {k: v["order"] for k, v in sc1_val["slides"].items()}
+        C.check("edit recipient reorder save: active orders sequential 0..5, moved slide order 1, soft-deleted slide '6' kept at order 6 with original deletedAt, updatedBy uid-edit",
+                sorted(orders[k] for k in orders if k != "6") == [0, 1, 2, 3, 4, 5] and sc1_val.get("updatedBy") == "uid-edit" and sc1_val["slides"][rows_before[5]]["order"] == 1 and
+                orders.get("6") == 6 and sc1_val["slides"]["6"].get("deleted") is True and sc1_val["slides"]["6"].get("deletedAt") == T0 - 3000, str(orders))
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-relay')")
+        page.wait_for_timeout(350)
+        C.check("edit recipient reorder: second consecutive save after reorder succeeds (0 denies, deleted slide intact)",
+                len(denied(page)) == 0 and page.evaluate("window.__mockGet('quizContent/quiz-relay/public').slides['6'].deleted") is True, str(denied(page)[:3]))
+        n_before = len(ops(page))
+        page.click("#editorPublishBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-relay' && o.value && o.value.published === false)")
+        page.wait_for_timeout(350)
+        C.check("edit recipient: publish toggle allowed (edit semantics) + audit quiz.unpublish",
+                next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizzes/quiz-relay").get("published") is False and
+                any(o["value"].get("event") == "quiz.unpublish" for o in ops_since(page, n_before) if o["path"].startswith("auditLogs/")))
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        # 비밀번호 퀴즈 공유 편집: 비밀번호 입력 → 같은 해시 경로에 저장(무손상)
+        page.wait_for_selector("#sharedQuizList [data-quiz-id='quiz-pw'] [data-act='edit']")
+        page.locator("#sharedQuizList [data-quiz-id='quiz-pw'] [data-act='edit']").click()
+        page.wait_for_selector("#askPwInput")
+        page.fill("#askPwInput", "1234")
+        page.click("#askPwOk")
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("edit recipient (password quiz): loaded via password, pw toggle checked+disabled (no setQuizPassword)",
+                page.is_checked("#edPwEnabled") and page.is_disabled("#edPwEnabled"))
+        page.fill("#edTitle", "공유 편집 비번 퀴즈")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-pw' && o.value && o.value.title === '공유 편집 비번 퀴즈')")
+        page.wait_for_timeout(400)
+        pw_ops_s = ops_since(page, n_before)
+        pw_meta = next(o["value"] for o in pw_ops_s if o["path"] == "quizzes/quiz-pw")
+        pw_content_keys = [o["path"].split("/")[2] for o in pw_ops_s if o["path"].startswith("quizContent/quiz-pw/")]
+        C.check("edit recipient (password quiz): hash key/salt/passwordUpdatedAt preserved, saves to SAME 64-hex path (no public path)",
+                pw_meta.get("hasPassword") is True and pw_meta.get("passwordSalt") == "a1b2c3d4e5f6a7b8" and pw_meta.get("passwordUpdatedAt") == T0 - 10000 and
+                pw_content_keys == [share_pw_key] and "public" not in pw_content_keys, str(pw_content_keys))
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizContent/quiz-pw/{share_pw_key}')")
+        page.wait_for_timeout(350)
+        C.check("edit recipient (password quiz): second save succeeds with 0 denies", len(denied(page)) == 0, str(denied(page)[:3]))
+        C.check("edit recipient session: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_hard_delete(page, "(edit recipient)")
+        no_denied(page, "(edit recipient: edit/save x2, drag reorder/save x2, publish, password quiz save x2)")
+        ctx.close()
+
+        # ── 공유받은 사용자: 편집+삭제
+        C.set_group("share-recipient-edit-delete")
+        eds = with_shares(share_seed,
+                          {("quiz-relay", "uid-editdel"): share_rec("uid-editdel", view=True, edit=True, delete=True)},
+                          {("uid-editdel", "quiz-relay"): usq_rec("quiz-relay")})
+        ctx, _st = make_context(browser, json.dumps(eds, ensure_ascii=False), base, uid="uid-editdel", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#sharedQuizList [data-quiz-id='quiz-relay']")
+        c_txt = page.inner_text("#sharedQuizList [data-quiz-id='quiz-relay']")
+        C.check("edit+delete recipient: card shows 편집 + 휴지통으로 + 보기/편집/삭제 badges, no share",
+                "편집" in c_txt and "삭제" in c_txt and
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='delete']").count() == 1 and
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='shareusers']").count() == 0)
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        page.fill("#edTitle", "편집+삭제 공유 수정")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-relay' && o.value && o.value.title === '편집+삭제 공유 수정')")
+        page.wait_for_timeout(350)
+        C.check("edit+delete recipient: edit+save allowed", any(o["path"] == "quizzes/quiz-relay" for o in ops_since(page, n_before)))
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        page.wait_for_selector("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='delete']")
+        n_before = len(ops(page))
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='delete']").click()
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-relay' && o.value && o.value.deleted === true)")
+        page.wait_for_timeout(400)
+        dd_ops = ops_since(page, n_before)
+        dd_rec = next(o["value"] for o in dd_ops if o["path"] == "quizzes/quiz-relay")
+        C.check("edit+delete recipient: soft delete sets deleted:true/deletedBy uid-editdel (ownerUid kept) + audit quiz.delete",
+                dd_rec.get("deletedBy") == "uid-editdel" and dd_rec.get("ownerUid") == "uid-user" and
+                any(o["value"].get("event") == "quiz.delete" for o in dd_ops if o["path"].startswith("auditLogs/")))
+        C.check("edit+delete recipient: deleted card dimmed with 복구 button",
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'].deleted [data-act='restore']").count() == 1)
+        n_before = len(ops(page))
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='restore']").click()
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-relay' && o.value && o.value.deleted === false)")
+        page.wait_for_timeout(350)
+        C.check("edit+delete recipient: restore allowed (deleted:false)",
+                next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizzes/quiz-relay").get("deleted") is False)
+        C.check("edit+delete recipient session: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_hard_delete(page, "(edit+delete recipient)")
+        no_denied(page, "(edit+delete recipient: edit/save + soft delete + restore)")
+        ctx.close()
+
+        # ── 공유받은 사용자: 삭제만 (편집 불가 · soft delete/restore 가능)
+        C.set_group("share-recipient-delete-only")
+        ds = with_shares(share_seed,
+                         {("quiz-relay", "uid-del"): share_rec("uid-del", view=True, delete=True)},
+                         {("uid-del", "quiz-relay"): usq_rec("quiz-relay")})
+        ctx, _st = make_context(browser, json.dumps(ds, ensure_ascii=False), base, uid="uid-del", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#sharedQuizList [data-quiz-id='quiz-relay']")
+        c_txt = page.inner_text("#sharedQuizList [data-quiz-id='quiz-relay']")
+        C.check("delete-only recipient: card shows '보기' (not 편집) + 휴지통으로 + 읽기 전용",
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']").inner_text().strip() == "보기" and
+                page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='delete']").count() == 1 and "읽기 전용" in c_txt)
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("delete-only recipient editor: read-only (title disabled, save hidden, reorder disabled)",
+                page.is_disabled("#edTitle") and not page.is_visible("#editorSaveBtn") and page.is_disabled("#edAddSlideBtn") and
+                page.locator("#edSlideList .slide-row[draggable='false']").count() == 6)
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        page.wait_for_selector("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='delete']")
+        n_before = len(ops(page))
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='delete']").click()
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-relay' && o.value && o.value.deleted === true)")
+        page.wait_for_timeout(400)
+        do_rec = next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizzes/quiz-relay")
+        C.check("delete-only recipient: soft delete allowed (deletedBy uid-del, title unchanged)",
+                do_rec.get("deletedBy") == "uid-del" and do_rec.get("title") == "릴레이 맞히기")
+        n_before = len(ops(page))
+        page.locator("#sharedQuizList [data-quiz-id='quiz-relay'] [data-act='restore']").click()
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-relay' && o.value && o.value.deleted === false)")
+        page.wait_for_timeout(350)
+        C.check("delete-only recipient: restore allowed", next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizzes/quiz-relay").get("deleted") is False)
+        C.check("delete-only recipient session: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_hard_delete(page, "(delete-only recipient)")
+        no_denied(page, "(delete-only recipient: read-only view + soft delete + restore)")
+        ctx.close()
+
+        # ── 해제된 공유(soft delete)를 받은 사용자: 접근 완전 차단
+        C.set_group("share-recipient-revoked")
+        rvs = with_shares(share_seed,
+                          {("quiz-own", "uid-revoked"): share_rec("uid-revoked", view=True, edit=True, deleted=True)},
+                          {("uid-revoked", "quiz-own"): usq_rec("quiz-own", deleted=True)})
+        ctx, _st = make_context(browser, json.dumps(rvs, ensure_ascii=False), base, uid="uid-revoked", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        page.wait_for_timeout(300)
+        C.check("revoked recipient: shared section hidden / no active shared cards",
+                not page.is_visible("#sharedQuizSection") and page.locator("#sharedQuizList [data-quiz-id]").count() == 0)
+        C.check("revoked recipient: revoked unpublished quiz not shown in list", page.locator("#quizList [data-quiz-id='quiz-own']").count() == 0)
+        r1 = sdk_read(page, "quizzes/quiz-own")
+        r2 = sdk_read(page, "quizContent/quiz-own/public")
+        w1 = sdk_write(page, "quizzes/quiz-own", {"x": 1})
+        C.check("revoked recipient: rules DENY reading quiz meta + content and writing", r1 == "PERMISSION_DENIED" and r2 == "PERMISSION_DENIED" and w1 == "PERMISSION_DENIED", f"{r1}/{r2}/{w1}")
+        clear_denied(page)
+        no_denied(page, "(revoked recipient after clearing 3 expected denies)")
+        ctx.close()
+
+        # ── 비관리자(일반 사용자/부관리자)는 공유 UI·규칙 모두 차단
+        C.set_group("share-nonadmin-blocked")
+        ctx, _st = make_context(browser, share_seed_json, base, uid="uid-user", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#quizList .quiz-card")
+        C.check("non-admin (user): NO 공유 button on any card + shared section hidden",
+                page.locator("#quizList [data-act='shareusers']").count() == 0 and not page.is_visible("#sharedQuizSection"))
+        page.locator("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("non-admin (user): editor share button hidden", not page.is_visible("#editorShareAdminBtn"))
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        sr1 = sdk_read(page, "quizShares")
+        sr2 = sdk_read(page, "userSharedQuizzes/uid-sub")
+        sw1 = sdk_write(page, "quizShares/quiz-relay/uid-user", share_rec("uid-user", view=True, createdBy="uid-user", updatedBy="uid-user"))
+        sw2 = sdk_write(page, "userSharedQuizzes/uid-user/quiz-relay", {"quizId": "quiz-relay", "granted": True, "deleted": False, "updatedAt": 1, "updatedBy": "uid-user"})
+        C.check("non-admin (user): rules DENY quizShares list/other index read + share/index write",
+                sr1 == "PERMISSION_DENIED" and sr2 == "PERMISSION_DENIED" and sw1 == "PERMISSION_DENIED" and sw2 == "PERMISSION_DENIED", f"{sr1}/{sr2}/{sw1}/{sw2}")
+        clear_denied(page)
+        no_denied(page, "(user non-admin share block after clearing 4 expected denies)")
+        ctx.close()
+        ctx, _st = make_context(browser, share_seed_json, base, uid="uid-sub", config="mock")
+        page = open_page(ctx, [])
+        page.goto(base + "admin/")
+        page.wait_for_selector("#console", state="visible")
+        sr1 = sdk_read(page, "quizShares")
+        sr2 = sdk_read(page, "quizShares/quiz-relay/uid-user")
+        sw1 = sdk_write(page, "quizShares/quiz-relay/uid-sub", share_rec("uid-sub", view=True, createdBy="uid-sub", updatedBy="uid-sub"))
+        sw2 = sdk_write(page, "userSharedQuizzes/uid-sub/quiz-relay", {"quizId": "quiz-relay", "granted": True, "deleted": False, "updatedAt": 1, "updatedBy": "uid-sub"})
+        C.check("non-admin (subadmin): rules DENY quizShares read (root + record) + share/index write",
+                sr1 == "PERMISSION_DENIED" and sr2 == "PERMISSION_DENIED" and sw1 == "PERMISSION_DENIED" and sw2 == "PERMISSION_DENIED", f"{sr1}/{sr2}/{sw1}/{sw2}")
+        clear_denied(page)
+        no_denied(page, "(subadmin non-admin share block after clearing 4 expected denies)")
+        ctx.close()
+
+        # ── 슬라이드 순서 조절: 소유자 — ↑ 버튼 + 터치(⋮⋮ 핸들) 드래그 + 삭제된 슬라이드와 함께 저장x2 + 재오픈 유지
+        C.set_group("slide-reorder-owner")
+        ro_seed = json.loads(share_seed_json)
+        ro_seed["db"]["quizContent"]["quiz-relay"]["public"]["slides"]["6"] = slide(
+            "prompt", 6, category="삭제", prompt="숨겨진 문제", answer="숨김", deleted=True, deletedAt=T0 - 3000, deletedBy="uid-admin")
+        ctx, _st = make_context(browser, json.dumps(ro_seed, ensure_ascii=False), base, uid="uid-user", config="mock")
+        errs = []
+        page = open_page(ctx, errs)
+        page.goto(base + "admin/")
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']")
+        page.locator("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("owner reorder: soft-deleted slide hidden (6 active rows, 휴지통 1장 noted)",
+                page.locator("#edSlideList .slide-row").count() == 6 and "휴지통 1장" in page.inner_text("#edSlideCount"))
+        page.locator("#edSlideList .slide-row").nth(2).locator("[data-act='select']").click()
+        page.wait_for_timeout(100)
+        page.locator("#edSlideList .slide-row").nth(2).locator("[data-act='up']").click()
+        page.wait_for_timeout(150)
+        dom1 = page.evaluate("Array.from(document.querySelectorAll('#edSlideList .slide-row')).map(r => r.dataset.sid)")
+        C.check("owner reorder: ↑ swaps slide 2 <-> 1 and keeps moved slide selected",
+                dom1[:4] == ["0", "2", "1", "3"] and page.locator("#edSlideList .slide-row.selected").get_attribute("data-sid") == "2", str(dom1))
+        page.evaluate("""() => {
+          const host = document.querySelector('#edSlideList');
+          const rows = host.querySelectorAll('.slide-row');
+          const fromHandle = rows[5].querySelector('.drag-handle');
+          const toRow = rows[1];
+          const fr = fromHandle.getBoundingClientRect();
+          const tr = toRow.getBoundingClientRect();
+          const fire = (el, type, x, y) => {
+            const ev = new Event(type, { bubbles: true, cancelable: true });
+            ev.touches = [{ clientX: x, clientY: y }];
+            ev.changedTouches = [{ clientX: x, clientY: y }];
+            el.dispatchEvent(ev);
+          };
+          fire(fromHandle, 'touchstart', fr.left + 4, fr.top + 4);
+          fire(fromHandle, 'touchmove', tr.left + 20, (fr.top + tr.top) / 2);
+          fire(fromHandle, 'touchmove', tr.left + 20, tr.top + tr.height / 2);
+          fire(fromHandle, 'touchend', tr.left + 20, tr.top + tr.height / 2);
+          return true;
+        }""")
+        page.wait_for_timeout(200)
+        dom2 = page.evaluate("Array.from(document.querySelectorAll('#edSlideList .slide-row')).map(r => r.dataset.sid)")
+        C.check("owner reorder: touch drag (⋮⋮ handle) moves last row into index 1",
+                dom2[1] == dom1[5] and dom2 != dom1, f"{dom1} -> {dom2}")
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizContent/quiz-relay/public')")
+        page.wait_for_timeout(400)
+        c1 = next(o["value"] for o in ops_since(page, n_before) if o["path"] == "quizContent/quiz-relay/public")
+        orders_ro = {k: v["order"] for k, v in c1["slides"].items()}
+        C.check("owner reorder save: active orders 0..5 sequential + deleted slide order 6 with ORIGINAL deletedAt/deletedBy kept",
+                sorted(orders_ro[k] for k in orders_ro if k != "6") == [0, 1, 2, 3, 4, 5] and orders_ro.get("6") == 6 and
+                c1["slides"]["6"].get("deleted") is True and c1["slides"]["6"].get("deletedAt") == T0 - 3000 and c1["slides"]["6"].get("deletedBy") == "uid-admin", str(orders_ro))
+        n_before = len(ops(page))
+        page.click("#editorSaveBtn")
+        wait_ops(page, f"window.__mockOps.slice({n_before}).some(o => o.path === 'quizzes/quiz-relay')")
+        page.wait_for_timeout(350)
+        C.check("owner reorder: second consecutive save succeeds (0 denies, deleted slide intact)",
+                len(denied(page)) == 0 and page.evaluate("window.__mockGet('quizContent/quiz-relay/public').slides['6'].deleted") is True)
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        page.wait_for_selector("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']")
+        page.locator("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
+        page.wait_for_selector("#quizEditorView", state="visible")
+        dom3 = page.evaluate("Array.from(document.querySelectorAll('#edSlideList .slide-row')).map(r => r.dataset.sid)")
+        C.check("owner reorder: reopened editor shows persisted order", dom3 == dom2, f"{dom2} vs {dom3}")
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizListView", state="visible")
+        C.check("owner reorder session: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))
+        no_hard_delete(page, "(owner reorder)")
+        no_denied(page, "(owner reorder: ↑/touch drag/save x2/reopen)")
+        ctx.close()
+
+        # ══════════════════════════════════════════════════════════════════
         # F. 규칙 엔진이 브라우저 mock 에서 실제로 거부하는지 (negative matrix, 역할별)
         # ══════════════════════════════════════════════════════════════════
         C.set_group("rules-engine-negative")
@@ -2061,7 +2734,9 @@ def main():
         C.check("engine subadmin: flip already-approved user to pending/rejected DENIED", sdk_write(page, "users/uid-user", dict(user_u, status="rejected", updatedAt=1)) == "PERMISSION_DENIED")
         C.check("engine subadmin: self-approve own pending profile DENIED", sdk_write(page, "users/uid-sub", dict(page.evaluate("window.__mockGet('users/uid-sub')"), status="pending", updatedAt=1)) == "PERMISSION_DENIED")
         C.check("engine subadmin: export audit quiz.export DENIED", sdk_write(page, "auditLogs/x1", {"event": "quiz.export", "actorUid": "uid-sub", "actorEmail": "sub@quiz.test", "actorRole": "subadmin", "targetUid": "", "targetEmail": "", "quizId": "", "outcome": "ok", "detail": "", "ts": int(time.time() * 1000), "deleted": False}) == "PERMISSION_DENIED")
-        C.check("engine subadmin: 11 denied ops recorded", len(denied(page)) == 11, str(denied(page)))
+        C.check("engine subadmin: reading quizShares / another user's userSharedQuizzes DENIED", sdk_read(page, "quizShares") == "PERMISSION_DENIED" and sdk_read(page, "userSharedQuizzes/uid-user") == "PERMISSION_DENIED")
+        C.check("engine subadmin: writing quizShares / userSharedQuizzes DENIED (sharing is admin-only)", sdk_write(page, "quizShares/quiz-relay/uid-sub", {"targetUid": "uid-sub", "view": True, "edit": False, "delete": False, "deleted": False, "createdAt": 1, "updatedAt": 1, "createdBy": "uid-sub", "updatedBy": "uid-sub"}) == "PERMISSION_DENIED" and sdk_write(page, "userSharedQuizzes/uid-sub/quiz-relay", {"quizId": "quiz-relay", "granted": True, "deleted": False, "updatedAt": 1, "updatedBy": "uid-sub"}) == "PERMISSION_DENIED")
+        C.check("engine subadmin: 15 denied ops recorded", len(denied(page)) == 15, str(denied(page)))
         clear_denied(page)
         no_denied(page, "(subadmin negative matrix cleared)")
         ctx.close()
@@ -2078,7 +2753,9 @@ def main():
         C.check("engine user: write admin quiz content DENIED", sdk_write(page, "quizContent/quiz-charades/public", dict(admin_content, updatedAt=1, updatedBy="uid-user")) == "PERMISSION_DENIED")
         C.check("engine user: IP mode / settings DENIED", sdk_write(page, "ipRules/global/mode", "allow") == "PERMISSION_DENIED" and sdk_write(page, "settings/security", {"maxFailedPasswordAttempts": 1, "failedWindowMinutes": 1, "updatedAt": 1}) == "PERMISSION_DENIED")
         C.check("engine user: hard delete own quiz DENIED", sdk_write(page, "quizzes/quiz-own", None) == "PERMISSION_DENIED")
-        C.check("engine user: 7 denied ops recorded", len(denied(page)) == 7, str(denied(page)))
+        C.check("engine user: reading quizShares / another user's userSharedQuizzes DENIED", sdk_read(page, "quizShares") == "PERMISSION_DENIED" and sdk_read(page, "userSharedQuizzes/uid-sub") == "PERMISSION_DENIED")
+        C.check("engine user: writing quizShares / userSharedQuizzes DENIED", sdk_write(page, "quizShares/quiz-relay/uid-user", {"targetUid": "uid-user", "view": True, "edit": True, "delete": True, "deleted": False, "createdAt": 1, "updatedAt": 1, "createdBy": "uid-user", "updatedBy": "uid-user"}) == "PERMISSION_DENIED" and sdk_write(page, "userSharedQuizzes/uid-user/quiz-relay", {"quizId": "quiz-relay", "granted": True, "deleted": False, "updatedAt": 1, "updatedBy": "uid-user"}) == "PERMISSION_DENIED")
+        C.check("engine user: 11 denied ops recorded", len(denied(page)) == 11, str(denied(page)))
         clear_denied(page)
         no_denied(page, "(approved user negative matrix cleared)")
         ctx.close()

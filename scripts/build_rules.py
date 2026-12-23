@@ -315,6 +315,94 @@ signupQueue = {
     },
 }
 
+# ── quizShares / userSharedQuizzes (관리자 전용 퀴즈 공유) ─────────────────
+# 공유는 admin 만 만들고/고치고/해제(soft delete)할 수 있다.
+# 받은 사람(targetUid)은 자기 공유 레코드와 자기 인덱스만 읽을 수 있고,
+# 인덱스(userSharedQuizzes/{targetUid})로 자기에게 공유된 퀴즈 id 목록만 받는다.
+# 모든 공유 해제는 soft delete(deleted:true + deletedAt + deletedBy)이며 하드 삭제 불가.
+SHARE_FIELDS = [
+    "targetUid", "view", "edit", "delete", "deleted",
+    "createdAt", "updatedAt", "createdBy", "updatedBy",
+]
+SHARE_REF = "root.child('quizShares').child($quizId).child(auth.uid)"
+SHARE_ACTIVE = f"({SHARE_REF}.child('deleted').val() === false)"
+SHARE_VIEW = (
+    f"({SHARE_ACTIVE} && ({SHARE_REF}.child('view').val() === true "
+    f"|| {SHARE_REF}.child('edit').val() === true || {SHARE_REF}.child('delete').val() === true))"
+)
+SHARE_EDIT = f"({SHARE_ACTIVE} && {SHARE_REF}.child('edit').val() === true)"
+SHARE_DELETE = f"({SHARE_ACTIVE} && {SHARE_REF}.child('delete').val() === true)"
+
+share_validate = (
+    "$quizId.matches(/^[A-Za-z0-9_-]{1,64}$/) && $targetUid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+    f"&& newData.hasChildren({js_arr(SHARE_FIELDS)}) "
+    "&& (newData.child('targetUid').isString() && newData.child('targetUid').val() === $targetUid) "
+    "&& newData.child('view').isBoolean() && newData.child('edit').isBoolean() && newData.child('delete').isBoolean() "
+    "&& newData.child('deleted').isBoolean() "
+    "&& newData.child('createdAt').isNumber() && newData.child('createdAt').val() > 0 "
+    "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now "
+    "&& (newData.child('createdBy').isString() && newData.child('createdBy').val().length >= 1 && newData.child('createdBy').val().length <= 128) "
+    "&& (newData.child('updatedBy').isString() && newData.child('updatedBy').val() === auth.uid) "
+    "&& (!newData.child('deletedAt').exists() || (newData.child('deletedAt').isNumber() && newData.child('deletedAt').val() > 0)) "
+    "&& (!newData.child('deletedBy').exists() || (newData.child('deletedBy').isString() && newData.child('deletedBy').val().length <= 128)) "
+    # 활성 공유 불변식: 보기(view)가 기본, 편집·삭제는 보기를 포함한다.
+    "&& (newData.child('deleted').val() === true || newData.child('view').val() === true) "
+    "&& (newData.child('edit').val() !== true || newData.child('view').val() === true) "
+    "&& (newData.child('delete').val() !== true || newData.child('view').val() === true) "
+    # soft delete 메타: 새로 해제할 때만 now/auth.uid, 이미 해제된 항목은 값 유지 또는 재활성화
+    "&& (newData.child('deleted').val() === false || (newData.child('deleted').val() === true && newData.child('deletedAt').isNumber() && newData.child('deletedBy').isString() && ((data.exists() === true && data.child('deleted').val() === true) || (newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid)))) "
+    # 생성 vs 수정(createdAt · createdBy · targetUid 불변)
+    "&& (data.exists() === false ? ("
+    "newData.child('createdAt').val() === now && newData.child('createdBy').val() === auth.uid && newData.child('deleted').val() === false "
+    "&& !newData.child('deletedAt').exists() && !newData.child('deletedBy').exists() "
+    ") : ("
+    "newData.child('createdAt').val() === data.child('createdAt').val() "
+    "&& newData.child('createdBy').val() === data.child('createdBy').val() "
+    "&& newData.child('targetUid').val() === data.child('targetUid').val() "
+    "))"
+)
+
+quizShares = {
+    ".read": ADMIN,
+    ".write": False,
+    "$quizId": {
+        ".write": False,
+        "$targetUid": {
+            ".read": "auth != null && (auth.uid === $targetUid || " + ADMIN + ")",
+            ".write": "newData.exists() && " + ADMIN,
+            ".validate": share_validate,
+            **lit(SHARE_FIELDS + ["deletedAt", "deletedBy"]),
+            "$other": {".validate": False},
+        },
+    },
+}
+
+USQ_FIELDS = ["quizId", "granted", "deleted", "updatedAt", "updatedBy"]
+usq_validate = (
+    "$targetUid.matches(/^[A-Za-z0-9_-]{1,64}$/) && $quizId.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.exists() "
+    f"&& newData.hasChildren({js_arr(USQ_FIELDS)}) "
+    "&& (newData.child('quizId').isString() && newData.child('quizId').val() === $quizId) "
+    "&& newData.child('granted').isBoolean() && newData.child('granted').val() === true "
+    "&& newData.child('deleted').isBoolean() "
+    "&& newData.child('updatedAt').isNumber() && newData.child('updatedAt').val() === now "
+    "&& newData.child('updatedBy').isString() && newData.child('updatedBy').val() === auth.uid"
+)
+
+userSharedQuizzes = {
+    ".read": ADMIN,
+    ".write": False,
+    "$targetUid": {
+        ".read": "auth != null && (auth.uid === $targetUid || " + ADMIN + ")",
+        ".write": False,
+        "$quizId": {
+            ".write": "newData.exists() && " + ADMIN,
+            ".validate": usq_validate,
+            **lit(USQ_FIELDS),
+            "$other": {".validate": False},
+        },
+    },
+}
+
 # ── quizzes ────────────────────────────────────────────────────────────────
 QUIZ_FIELDS = [
     "title", "subtitle", "brand", "templateId", "fontFamily", "ownerUid",
@@ -338,9 +426,29 @@ def _quiz_read():
     return (
         "(data.child('published').val() === true && data.child('deleted').val() !== true) "
         "|| (auth != null && root.child('roles').child(auth.uid).val() === 'admin') "
-        f"|| (auth != null && {APPROVED} && root.child('roles').child(data.child('ownerUid').val()).val() !== 'admin' && ((data.child('ownerUid').val() === auth.uid && {own}) || {anyq}))"
+        f"|| (auth != null && {APPROVED} && root.child('roles').child(data.child('ownerUid').val()).val() !== 'admin' && ((data.child('ownerUid').val() === auth.uid && {own}) || {anyq})) "
+        # 공유받은 사람(활성 공유: deleted:false && view|edit|delete)은 admin 소유 퀴즈라도 읽을 수 있다
+        f"|| (auth != null && {APPROVED} && {SHARE_VIEW})"
     )
 
+
+# 공유 '삭제' 권한만 있는 사람은 deleted/deletedAt/deletedBy 메타만 바꿀 수 있고
+# 제목·내용·설정 등 나머지 필드는 data 와 완전히 같아야 한다(임의 편집 차단).
+QUIZ_SAME_ON_DELETE = " && ".join(
+    f"newData.child('{f}').val() === data.child('{f}').val()"
+    for f in ["title", "subtitle", "brand", "templateId", "fontFamily", "ownerUid",
+              "published", "hasPassword", "passwordSalt", "passwordUpdatedAt", "ipMode", "slideCount"]
+) + " && " + " && ".join(
+    f"newData.child('settings').child('{f}').val() === data.child('settings').child('{f}').val()"
+    for f in ["timerSeconds", "revealMode", "showProgress", "randomize"]
+)
+
+# 비밀번호/ IP모드 변경 가드 — 비관리자 권한 지점과 공유 지점 모두에 적용한다
+# (admin 지점은 위에서 이미 허용되므로 별도 가드 없음).
+quiz_pw_ip_guards = (
+    f"&& ((newData.child('hasPassword').val() === data.child('hasPassword').val() && newData.child('passwordSalt').val() === data.child('passwordSalt').val() && newData.child('passwordUpdatedAt').val() === data.child('passwordUpdatedAt').val()) || {perm('setQuizPassword')}) "
+    f"&& (newData.child('ipMode').val() === data.child('ipMode').val() || {perm('manageIpRules')})"
+)
 
 quiz_write = (
     "auth != null && newData.exists() && ("
@@ -354,11 +462,14 @@ quiz_write = (
     f"(data.child('deleted').val() !== true && ({perm('editAnyQuiz')} || (data.child('ownerUid').val() === auth.uid && {perm('editOwnQuiz')})) && newData.child('deleted').val() === false) "
     f"|| (data.child('deleted').val() !== true && newData.child('deleted').val() === true && ({perm('deleteAnyQuiz')} || (data.child('ownerUid').val() === auth.uid && {perm('deleteOwnQuiz')})) && newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid) "
     f"|| (data.child('deleted').val() === true && newData.child('deleted').val() === false && ({perm('deleteAnyQuiz')} || (data.child('ownerUid').val() === auth.uid && {perm('deleteOwnQuiz')}))) "
-    ") "
-    # 비밀번호/ IP모드 변경 가드 (admin 은 위 지점에서 이미 허용)
-    f"&& ((newData.child('hasPassword').val() === data.child('hasPassword').val() && newData.child('passwordSalt').val() === data.child('passwordSalt').val() && newData.child('passwordUpdatedAt').val() === data.child('passwordUpdatedAt').val()) || {perm('setQuizPassword')}) "
-    f"&& (newData.child('ipMode').val() === data.child('ipMode').val() || {perm('manageIpRules')}) "
-    "))"
+    f") {quiz_pw_ip_guards}) "
+    # 공유받은 사람 — admin 소유 퀴즈라도 admin 이 명시적으로 부여한 권한만큼만 쓴다 (admin 격리 예외 아님: 공유 자체가 admin 승인)
+    f"|| (data.exists() === true && auth != null && {APPROVED} && ("
+    f"(data.child('deleted').val() !== true && newData.child('deleted').val() === false && {SHARE_EDIT}) "
+    f"|| (data.child('deleted').val() !== true && newData.child('deleted').val() === true && {SHARE_DELETE} && newData.child('deletedAt').val() === now && newData.child('deletedBy').val() === auth.uid && {QUIZ_SAME_ON_DELETE}) "
+    f"|| (data.child('deleted').val() === true && newData.child('deleted').val() === false && {SHARE_DELETE} && {QUIZ_SAME_ON_DELETE}) "
+    f") {quiz_pw_ip_guards}) "
+    ")"
 )
 
 quiz_validate = (
@@ -440,11 +551,13 @@ qc_key_shape_read = (
 qc_read_key = (
     f"({qc_pub_ok} && {qc_key_shape_read}) "
     "|| (auth != null && root.child('roles').child(auth.uid).val() === 'admin') "
-    f"|| (auth != null && {qc_editor})"
+    f"|| (auth != null && {qc_editor}) "
+    # 공유받은 사람(활성 공유: 보기/편집/삭제)은 키 모양을 지킨 경로만 읽는다 (해시 목록 열거 불가)
+    f"|| (auth != null && {APPROVED} && {SHARE_VIEW} && {qc_key_shape_read})"
 )
 qc_write_key = (
     "newData.exists() && auth != null && "
-    f"(root.child('roles').child(auth.uid).val() === 'admin' || {qc_editor}) "
+    f"(root.child('roles').child(auth.uid).val() === 'admin' || {qc_editor} || ({APPROVED} && {SHARE_EDIT})) "
     f"&& {qc_key_shape}"
 )
 slide_validate = (
@@ -537,7 +650,8 @@ ACCESS_EVENTS = [
 ]
 AUDIT_EVENTS = [
     "quiz.create", "quiz.edit", "quiz.delete", "quiz.restore", "quiz.export",
-    "quiz.password", "quiz.publish", "quiz.unpublish", "user.approve",
+    "quiz.password", "quiz.publish", "quiz.unpublish",
+    "quiz.share", "quiz.share_update", "quiz.share_revoke", "user.approve",
     "user.reject", "user.pending", "user.softdelete", "user.restore",
     "permission.update", "perm.reauth_fail", "ip.update", "settings.update", "auth.login", "auth.signup",
 ]
@@ -655,7 +769,7 @@ OTHER_ADMIN_TARGET = (
 )
 audit_non_admin = (
     f"({APPROVED} && ("
-    f"(newData.child('event').val() !== 'quiz.export' && newData.child('event').val() !== 'permission.update' && newData.child('event').val() !== 'perm.reauth_fail' && newData.child('event').val() !== 'user.softdelete' && newData.child('event').val() !== 'user.restore') "
+    f"(newData.child('event').val() !== 'quiz.export' && newData.child('event').val() !== 'permission.update' && newData.child('event').val() !== 'perm.reauth_fail' && newData.child('event').val() !== 'user.softdelete' && newData.child('event').val() !== 'user.restore' && newData.child('event').val() !== 'quiz.share' && newData.child('event').val() !== 'quiz.share_update' && newData.child('event').val() !== 'quiz.share_revoke') "
     f"&& (newData.child('event').val().beginsWith('user.') !== true || ({perm('approveUsers')} && {OTHER_ADMIN_TARGET})) "
     f"&& (newData.child('event').val() !== 'ip.update' || {perm('manageIpRules')}) "
     f"&& (newData.child('event').val() !== 'settings.update' || {perm('manageIpRules')})"
@@ -783,6 +897,8 @@ rules = {
     "quizzes": quizzes,
     "quizContent": quizContent,
     "userQuizzes": userQuizzes,
+    "quizShares": quizShares,
+    "userSharedQuizzes": userSharedQuizzes,
     "accessLogs": accessLogs,
     "auditLogs": auditLogs,
     "ipRules": ipRules,

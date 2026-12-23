@@ -22,6 +22,12 @@
   ];
   Q.PERM_KEYS = Q.PERMS.map((p) => p.key);
   Q.ADMIN_ONLY = [{ key: 'export', label: '내보내기 (.pptx · PDF · JSON)', desc: '관리자만 사용할 수 있으며 어떤 역할에도 위임할 수 없어요.' }];
+  /* 관리자 전용 퀴즈 공유 — 공유 권한은 정확히 보기 · 편집 · 삭제 3개뿐이다. */
+  Q.SHARE_PERMS = [
+    { key: 'view', label: '보기', desc: '퀴즈 메타와 내용을 읽기 전용으로 볼 수 있어요.' },
+    { key: 'edit', label: '편집', desc: '퀴즈 내용·설정을 편집·저장할 수 있어요 (보기 포함).' },
+    { key: 'delete', label: '삭제', desc: '퀴즈를 휴지통(soft delete)으로 보내거나 복구할 수 있어요 (보기 포함).' },
+  ];
 
   Q.FONT_PRESETS = [
     { id: 'pretendard', name: 'Pretendard (기본 · 중계 온과 동일)', css: '"Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif', weight: 700, note: '한글 100% · 사이트 기본 폰트 (중계 온과 동일)' },
@@ -55,6 +61,9 @@
     'quiz.password': '퀴즈 비밀번호 설정',
     'quiz.publish': '퀴즈 게시',
     'quiz.unpublish': '퀴즈 게시 해제',
+    'quiz.share': '퀴즈 공유 부여 (관리자 전용)',
+    'quiz.share_update': '퀴즈 공유 권한 변경',
+    'quiz.share_revoke': '퀴즈 공유 해제 (soft delete)',
     'user.approve': '회원가입 승인',
     'user.reject': '회원가입 거부',
     'user.pending': '승인 대기로 되돌림',

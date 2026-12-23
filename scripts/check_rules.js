@@ -80,6 +80,8 @@ const DELETABLE_WRITE_PATHS = [
   ['signupPending', '$uid', '.write'],
   ['quizzes', '$quizId', '.write'],
   ['quizContent', '$quizId', '$contentKey', '.write'],
+  ['quizShares', '$quizId', '$targetUid', '.write'],
+  ['userSharedQuizzes', '$targetUid', '$quizId', '.write'],
   ['accessLogs', '$logId', '.write'],
   ['auditLogs', '$logId', '.write'],
   ['ipRules', 'global', 'block', '$ipKey', '.write'],
@@ -143,6 +145,28 @@ check('ipRules allow/block lists are NOT listable publicly (parent read requires
 check('ipRules allow/block specific entry is publicly readable (exact path only)', R.ipRules.global.block.$ipKey['.read'] === true && R.ipRules.global.allow.$ipKey['.read'] === true);
 check('settings/security is publicly readable (rate-limit config)', R.settings.security['.read'] === true);
 check('userQuizzes index is write-once (data.exists() === false) + newData.exists()', R.userQuizzes.$uid.$quizId['.write'].includes('data.exists() === false') && R.userQuizzes.$uid.$quizId['.write'].includes('newData.exists()'));
+/* ── quizShares / userSharedQuizzes 구조 ── */
+check('quizShares parent .read is ADMIN only (non-admin never lists all shares)', typeof R.quizShares['.read'] === 'string' && R.quizShares['.read'].includes("val() === 'admin'") && !R.quizShares['.read'].includes('subadmin'));
+check('quizShares parent .write false + $quizId .write false (writes only at leaf)', R.quizShares['.write'] === false && R.quizShares.$quizId['.write'] === false);
+check('quizShares/$quizId/$targetUid .read: ADMIN OR auth.uid === $targetUid', typeof R.quizShares.$quizId.$targetUid['.read'] === 'string' && R.quizShares.$quizId.$targetUid['.read'].includes("val() === 'admin'") && R.quizShares.$quizId.$targetUid['.read'].includes('auth.uid === $targetUid'));
+check('quizShares/$quizId/$targetUid .write: ADMIN only + newData.exists() (no hard delete)', R.quizShares.$quizId.$targetUid['.write'].includes('newData.exists()') && R.quizShares.$quizId.$targetUid['.write'].includes("val() === 'admin'") && !R.quizShares.$quizId.$targetUid['.write'].includes('subadmin'));
+check('quizShares/$quizId/$targetUid .validate enforces targetUid match + view ⇒ edit/delete + createdAt/createdBy immutability + $other:false', (function () {
+  const v = R.quizShares.$quizId.$targetUid['.validate'];
+  return v.includes("newData.child('targetUid').val() === $targetUid") && v.includes("newData.child('edit').val() !== true || newData.child('view').val() === true") && v.includes("newData.child('delete').val() !== true || newData.child('view').val() === true") && v.includes("newData.child('createdAt').val() === data.child('createdAt').val()") && v.includes("newData.child('createdBy').val() === data.child('createdBy').val()") && R.quizShares.$quizId.$targetUid.$other && R.quizShares.$quizId.$targetUid.$other['.validate'] === false;
+})());
+check('userSharedQuizzes parent .read is ADMIN only + .write false', typeof R.userSharedQuizzes['.read'] === 'string' && R.userSharedQuizzes['.read'].includes("val() === 'admin'") && R.userSharedQuizzes['.write'] === false);
+check('userSharedQuizzes/$targetUid .read: ADMIN OR self; .write false', typeof R.userSharedQuizzes.$targetUid['.read'] === 'string' && R.userSharedQuizzes.$targetUid['.read'].includes('auth.uid === $targetUid') && R.userSharedQuizzes.$targetUid['.read'].includes("val() === 'admin'") && R.userSharedQuizzes.$targetUid['.write'] === false);
+check('userSharedQuizzes/$targetUid/$quizId .write: ADMIN only + newData.exists(); $other:false; quizId==$quizId + granted literal true', (function () {
+  const w = R.userSharedQuizzes.$targetUid.$quizId['.write'];
+  const v = R.userSharedQuizzes.$targetUid.$quizId['.validate'];
+  return w.includes('newData.exists()') && w.includes("val() === 'admin'") && v.includes("newData.child('quizId').val() === $quizId") && v.includes("newData.child('granted').val() === true") && R.userSharedQuizzes.$targetUid.$quizId.$other && R.userSharedQuizzes.$targetUid.$quizId.$other['.validate'] === false;
+})());
+check('quizzes/$quizId .read includes active-share branch (quizShares deleted===false && view|edit|delete)', R.quizzes.$quizId['.read'].includes("child('quizShares').child($quizId).child(auth.uid).child('deleted').val() === false") && R.quizzes.$quizId['.read'].includes("child('edit').val() === true") && R.quizzes.$quizId['.read'].includes("child('delete').val() === true"));
+check('quizzes/$quizId .write includes share edit + share delete/restore branches and QUIZ_SAME_ON_DELETE field comparisons', R.quizzes.$quizId['.write'].includes("child('quizShares').child($quizId).child(auth.uid).child('edit').val() === true") && R.quizzes.$quizId['.write'].includes("child('quizShares').child($quizId).child(auth.uid).child('delete').val() === true") && R.quizzes.$quizId['.write'].includes("newData.child('title').val() === data.child('title').val()") && R.quizzes.$quizId['.write'].includes("newData.child('settings').child('randomize').val() === data.child('settings').child('randomize').val()"));
+check('quizContent/$contentKey .read/.write include active-share branches (view read + edit write)', R.quizContent.$quizId.$contentKey['.read'].includes("child('quizShares').child($quizId).child(auth.uid).child('deleted').val() === false") && R.quizContent.$quizId.$contentKey['.write'].includes("child('quizShares').child($quizId).child(auth.uid).child('edit').val() === true"));
+check('auditLogs event enum includes quiz.share / quiz.share_update / quiz.share_revoke', R.auditLogs.$logId['.validate'].includes("val() === 'quiz.share'") && R.auditLogs.$logId['.validate'].includes("val() === 'quiz.share_update'") && R.auditLogs.$logId['.validate'].includes("val() === 'quiz.share_revoke'"));
+check('auditLogs non-admin branch excludes quiz.share* events (admin-only sharing)', R.auditLogs.$logId['.write'].includes("!== 'quiz.share'") && R.auditLogs.$logId['.write'].includes("!== 'quiz.share_update'") && R.auditLogs.$logId['.write'].includes("!== 'quiz.share_revoke'"));
+check('root defines quizShares + userSharedQuizzes', !!R.quizShares && !!R.userSharedQuizzes);
 check('signupPending parent .read is ADMIN only (subadmin can never list queue incl. admin rows)', typeof R.signupPending['.read'] === 'string' && R.signupPending['.read'].includes("val() === 'admin'") && !R.signupPending['.read'].includes('approveUsers'));
 check('signupPending/$uid .read: self or ADMIN or permitted subadmin (non-admin/non-subadmin target only)', typeof R.signupPending.$uid['.read'] === 'string' && R.signupPending.$uid['.read'].includes("child('approveUsers').val() === true") && R.signupPending.$uid['.read'].includes("root.child('roles').child($uid).val() !== 'admin'"));
 check('signupQueue: uid index readable by ADMIN + permitted subadmin; write-once true; admin-role uid blocked', R.signupQueue && typeof R.signupQueue['.read'] === 'string' && R.signupQueue['.read'].includes("child('approveUsers').val() === true") && R.signupQueue.$uid['.write'].includes('data.exists() === false') && R.signupQueue.$uid['.write'].includes("root.child('roles').child($uid).val() !== 'admin'") && R.signupQueue.$uid['.validate'] === "$uid.matches(/^[A-Za-z0-9_-]{1,64}$/) && newData.isBoolean() && newData.val() === true");
@@ -1379,7 +1403,8 @@ function adminEverywhereChecks(root, label) {
     'roles', 'roles/uid-user', 'permissions', 'users', 'users/uid-user', 'signupPending', 'signupPending/uid-pending',
     'signupQueue', 'quizzes', 'quizzes/quiz-admin', 'quizzes/quiz-user', 'quizzes/quiz-deleted',
     'quizContent', 'quizContent/quiz-pw', 'quizContent/quiz-pw/' + PW_HASH, 'quizContent/quiz-user/public',
-    'userQuizzes', 'userQuizzes/uid-user', 'accessLogs', 'auditLogs', 'ipRules', 'ipRules/global/block', 'settings', 'settings/security',
+    'userQuizzes', 'userQuizzes/uid-user', 'quizShares', 'userSharedQuizzes',
+    'accessLogs', 'auditLogs', 'ipRules', 'ipRules/global/block', 'settings', 'settings/security',
   ];
   const deniedReads = adminReadPaths.filter((p) => canReadPath(root, 'uid-admin', p) !== true);
   check(`${label}: ADMIN reads every defined internal node (${adminReadPaths.length} paths incl. quizContent parent + password hash + signupQueue + settings root)`, deniedReads.length === 0, deniedReads.join(', '));
@@ -1408,6 +1433,8 @@ function adminEverywhereChecks(root, label) {
     'quizContent write password hash': tryWrite(r, 'uid-admin', 'quizContent/quiz-pw/' + PW_HASH, Object.assign(clone(CONTENT_PW), { updatedAt: NOW, updatedBy: 'uid-admin' })),
     'userQuizzes add own index': tryWrite(r, 'uid-admin', 'userQuizzes/uid-admin/quiz-admin-2', true),
     'userQuizzes add index for other owner': tryWrite(r, 'uid-admin', 'userQuizzes/uid-user/quiz-user-2', true),
+    'quizShares create share': tryWrite(r, 'uid-admin', 'quizShares/quiz-user/uid-user2', { targetUid: 'uid-user2', view: true, edit: false, delete: false, deleted: false, createdAt: NOW, updatedAt: NOW, createdBy: 'uid-admin', updatedBy: 'uid-admin' }),
+    'userSharedQuizzes create index': tryWrite(r, 'uid-admin', 'userSharedQuizzes/uid-user2/quiz-user', { quizId: 'quiz-user', granted: true, deleted: false, updatedAt: NOW, updatedBy: 'uid-admin' }),
     'permissions write matrix': tryWrite(r, 'uid-admin', 'permissions', MATRIX(P_ALL, Object.assign({}, P_OFF, { viewQuizzes: true }))),
     'accessLogs create': tryWrite(r, 'uid-admin', 'accessLogs/log-admin-new', mkLog({ event: 'auth.login', outcome: 'ok', role: 'admin', uid: 'uid-admin', email: 'admin@quiz.test' })),
     'accessLogs soft-delete': tryWrite(r, 'uid-admin', 'accessLogs/log-existing', Object.assign(clone(ACCESS_LOG), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin' })),
@@ -1426,7 +1453,7 @@ function adminEverywhereChecks(root, label) {
 
   const hardDeletes = [
     ['users/uid-user', 'users'], ['signupPending/uid-pending', 'signupPending'], ['quizzes/quiz-user', 'quizzes'],
-    ['quizContent/quiz-user/public', 'quizContent'], ['accessLogs/log-existing', 'accessLogs'], ['auditLogs/audit-existing', 'auditLogs'],
+    ['quizContent/quiz-user/public', 'quizContent'], ['quizShares/quiz-user/uid-user2', 'quizShares'], ['userSharedQuizzes/uid-user2/quiz-user', 'userSharedQuizzes'], ['accessLogs/log-existing', 'accessLogs'], ['auditLogs/audit-existing', 'auditLogs'],
     ['ipRules/global/block/' + IP_KEY, 'ipRules'], ['settings/security', 'settings'], ['permissions', 'permissions'],
   ];
   const hardDenied = hardDeletes.filter(([p]) => tryWrite(root, 'uid-admin', p, null) !== false);
@@ -1459,6 +1486,254 @@ runRoleMatrix('role-admin-approved', R_U_OFF, 'uid-admin', {
   writeAuditUserApprove: true, writeUnknownRoot: false,
 });
 adminEverywhereChecks(R_U_OFF, 'role-admin-approved');
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   5.12 quizShares / userSharedQuizzes — 관리자 전용 공유 + 공유 권한 매트릭스
+   ═══════════════════════════════════════════════════════════════════════════ */
+function shareRec(targetUid, over) {
+  return Object.assign({
+    targetUid, view: true, edit: false, delete: false, deleted: false,
+    createdAt: T0, updatedAt: T0, createdBy: 'uid-admin', updatedBy: 'uid-admin',
+  }, over || {});
+}
+function usqRec(quizId, over) {
+  return Object.assign({ quizId, granted: true, deleted: false, updatedAt: T0, updatedBy: 'uid-admin' }, over || {});
+}
+function makeShareRoot(perms, opts) {
+  opts = opts || {};
+  const r = makeRoot({ perms: perms || MATRIX(P_OFF, P_OFF) });
+  ['uid-user2', 'uid-edit', 'uid-editdel', 'uid-del', 'uid-revoked', 'uid-other'].forEach((uid) => {
+    r.roles[uid] = 'user';
+    r.users[uid] = Object.assign(clone(USER_U), { email: uid + '@quiz.test', name: uid });
+  });
+  r.quizShares = {
+    'quiz-user': {
+      'uid-user2': shareRec('uid-user2', { view: true }),
+      'uid-edit': shareRec('uid-edit', { view: true, edit: true }),
+      'uid-editdel': shareRec('uid-editdel', { view: true, edit: true, delete: true }),
+      'uid-del': shareRec('uid-del', { view: true, delete: true }),
+      'uid-other': shareRec('uid-other', { view: true }),
+      'uid-subadmin2': shareRec('uid-subadmin2', { view: true, delete: true }),
+      'uid-revoked': shareRec('uid-revoked', { view: true, edit: true, deleted: true, deletedAt: T0 + 1000, deletedBy: 'uid-admin' }),
+    },
+    'quiz-admin': {
+      'uid-user': shareRec('uid-user', { view: true, edit: true }),
+      'uid-subadmin': shareRec('uid-subadmin', { view: true, edit: true }),
+    },
+    'quiz-pw': {
+      'uid-edit': shareRec('uid-edit', { view: true, edit: true }),
+      'uid-user2': shareRec('uid-user2', { view: true }),
+    },
+  };
+  r.userSharedQuizzes = {
+    'uid-user2': { 'quiz-user': usqRec('quiz-user'), 'quiz-pw': usqRec('quiz-pw') },
+    'uid-edit': { 'quiz-user': usqRec('quiz-user'), 'quiz-pw': usqRec('quiz-pw') },
+    'uid-editdel': { 'quiz-user': usqRec('quiz-user') },
+    'uid-del': { 'quiz-user': usqRec('quiz-user') },
+    'uid-other': { 'quiz-user': usqRec('quiz-user') },
+    'uid-subadmin2': { 'quiz-user': usqRec('quiz-user') },
+    'uid-revoked': { 'quiz-user': usqRec('quiz-user', { deleted: true }) },
+    'uid-user': { 'quiz-admin': usqRec('quiz-admin') },
+    'uid-subadmin': { 'quiz-admin': usqRec('quiz-admin') },
+  };
+  if (opts.noAdminProfile) { delete r.users['uid-admin']; delete r.signupPending['uid-admin']; }
+  return r;
+}
+const RS_OFF = makeShareRoot(MATRIX(P_OFF, P_OFF));
+const RS_ALLON = makeShareRoot(MATRIX(P_ALL, P_ALL));
+const RS_ADMIN_NOPROFILE = makeShareRoot(MATRIX(P_OFF, P_OFF), { noAdminProfile: true });
+
+function shareProbe(root, uid) {
+  const acting = uid || 'nobody';
+  const targetUid = uid || 'none';
+  const createShare = { targetUid: 'uid-newshare', view: true, edit: false, delete: false, deleted: false, createdAt: NOW, updatedAt: NOW, createdBy: acting, updatedBy: acting };
+  const base = (root.quizShares && root.quizShares['quiz-user'] && root.quizShares['quiz-user']['uid-user2']) || shareRec('uid-user2', {});
+  const updateShare = Object.assign(clone(base), { edit: true, view: true, updatedAt: NOW, updatedBy: acting });
+  const revokeShare = Object.assign(clone(base), { deleted: true, updatedAt: NOW, updatedBy: acting, deletedAt: NOW, deletedBy: acting });
+  const usqCreate = { quizId: 'quiz-user', granted: true, deleted: false, updatedAt: NOW, updatedBy: acting };
+  const roleVal = (uid && root.roles && root.roles[uid]) || 'user';
+  return {
+    readOwnShare: canReadPath(root, uid, 'quizShares/quiz-user/' + targetUid),
+    readOtherShare: canReadPath(root, uid, 'quizShares/quiz-user/uid-other'),
+    readShareList: canReadPath(root, uid, 'quizShares/quiz-user'),
+    readShareRoot: canReadPath(root, uid, 'quizShares'),
+    writeShareCreate: tryWrite(root, uid, 'quizShares/quiz-user/uid-newshare', createShare),
+    writeShareUpdate: tryWrite(root, uid, 'quizShares/quiz-user/uid-user2', updateShare),
+    writeShareRevoke: tryWrite(root, uid, 'quizShares/quiz-user/uid-user2', revokeShare),
+    hardDeleteShare: tryWrite(root, uid, 'quizShares/quiz-user/uid-user2', null),
+    readUsqOwn: canReadPath(root, uid, 'userSharedQuizzes/' + targetUid),
+    readUsqOther: canReadPath(root, uid, 'userSharedQuizzes/uid-other'),
+    readUsqRoot: canReadPath(root, uid, 'userSharedQuizzes'),
+    writeUsqOwn: tryWrite(root, uid, 'userSharedQuizzes/' + targetUid + '/quiz-user', usqCreate),
+    hardDeleteUsq: tryWrite(root, uid, 'userSharedQuizzes/uid-user2/quiz-user', null),
+    readSharedQuiz: canReadPath(root, uid, 'quizzes/quiz-user'),
+    readSharedContent: canReadPath(root, uid, 'quizContent/quiz-user/public'),
+    editSharedQuiz: tryWrite(root, uid, 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { title: '공유 편집', updatedAt: NOW })),
+    deleteSharedQuiz: tryWrite(root, uid, 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { deleted: true, deletedAt: NOW, deletedBy: acting, updatedAt: NOW })),
+    writeSharedContent: tryWrite(root, uid, 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: acting })),
+    editAdminSharedQuiz: tryWrite(root, uid, 'quizzes/quiz-admin', Object.assign(clone(QUIZ_ADMIN), { title: '공유 편집', updatedAt: NOW })),
+    writeAuditShare: tryWrite(root, uid, 'auditLogs/aud-share-probe', mkAudit({ event: 'quiz.share', actorUid: acting, actorEmail: acting + '@quiz.test', actorRole: roleVal === 'admin' ? 'admin' : roleVal === 'subadmin' ? 'subadmin' : 'user', targetUid: 'uid-user2', targetEmail: 'uid-user2@quiz.test' })),
+  };
+}
+function runShareMatrix(label, root, uid, expected) {
+  const actual = shareProbe(root, uid);
+  for (const k of Object.keys(expected)) {
+    check(`${label}: ${k} → ${expected[k] ? 'ALLOW' : 'DENY'}`, actual[k] === expected[k], 'got ' + actual[k]);
+  }
+}
+
+const SHARE_NO_ADMIN = {
+  readShareList: false, readShareRoot: false, readOtherShare: false,
+  writeShareCreate: false, writeShareUpdate: false, writeShareRevoke: false, hardDeleteShare: false,
+  readUsqOther: false, readUsqRoot: false, writeUsqOwn: false, hardDeleteUsq: false,
+  writeAuditShare: false, readOwnShare: true, readUsqOwn: true,
+};
+const SHARE_ADMIN_OK = {
+  readOwnShare: true, readOtherShare: true, readShareList: true, readShareRoot: true,
+  writeShareCreate: true, writeShareUpdate: true, writeShareRevoke: true, hardDeleteShare: false,
+  readUsqOwn: true, readUsqOther: true, readUsqRoot: true, writeUsqOwn: true, hardDeleteUsq: false,
+  readSharedQuiz: true, readSharedContent: true, editSharedQuiz: true, deleteSharedQuiz: true, writeSharedContent: true,
+  editAdminSharedQuiz: true, writeAuditShare: true,
+};
+const NO_QUIZ_ACCESS = { readSharedQuiz: false, readSharedContent: false, editSharedQuiz: false, deleteSharedQuiz: false, writeSharedContent: false, editAdminSharedQuiz: false };
+
+group('share-unauth');
+runShareMatrix('share-unauth', RS_OFF, null, Object.assign({}, NO_QUIZ_ACCESS, {
+  readOwnShare: false, readOtherShare: false, readShareList: false, readShareRoot: false,
+  writeShareCreate: false, writeShareUpdate: false, writeShareRevoke: false, hardDeleteShare: false,
+  readUsqOwn: false, readUsqOther: false, readUsqRoot: false, writeUsqOwn: false, hardDeleteUsq: false, writeAuditShare: false,
+}));
+
+group('share-user-pending');
+runShareMatrix('share-user-pending', RS_OFF, 'uid-pending', Object.assign({}, NO_QUIZ_ACCESS, SHARE_NO_ADMIN));
+
+group('share-user-approved');
+runShareMatrix('share-user-approved', RS_OFF, 'uid-user', Object.assign({}, SHARE_NO_ADMIN, NO_QUIZ_ACCESS, { editAdminSharedQuiz: true }));
+
+group('share-user-view');
+runShareMatrix('share-user-view', RS_OFF, 'uid-user2', Object.assign({}, SHARE_NO_ADMIN, NO_QUIZ_ACCESS, { readSharedQuiz: true, readSharedContent: true }));
+
+group('share-user-edit');
+runShareMatrix('share-user-edit', RS_OFF, 'uid-edit', Object.assign({}, SHARE_NO_ADMIN, NO_QUIZ_ACCESS, { readSharedQuiz: true, readSharedContent: true, editSharedQuiz: true, writeSharedContent: true }));
+
+group('share-user-edit-delete');
+runShareMatrix('share-user-edit-delete', RS_OFF, 'uid-editdel', Object.assign({}, SHARE_NO_ADMIN, NO_QUIZ_ACCESS, { readSharedQuiz: true, readSharedContent: true, editSharedQuiz: true, deleteSharedQuiz: true, writeSharedContent: true }));
+
+group('share-user-delete-only');
+runShareMatrix('share-user-delete-only', RS_OFF, 'uid-del', Object.assign({}, SHARE_NO_ADMIN, NO_QUIZ_ACCESS, { readSharedQuiz: true, readSharedContent: true, deleteSharedQuiz: true }));
+
+group('share-user-revoked');
+runShareMatrix('share-user-revoked', RS_OFF, 'uid-revoked', Object.assign({}, SHARE_NO_ADMIN, NO_QUIZ_ACCESS));
+
+group('share-subadmin-perm-OFF');
+runShareMatrix('share-subadmin-perm-OFF', RS_OFF, 'uid-subadmin', Object.assign({}, SHARE_NO_ADMIN, NO_QUIZ_ACCESS, { editAdminSharedQuiz: true }));
+
+group('share-subadmin-delete-only');
+runShareMatrix('share-subadmin-delete-only', RS_OFF, 'uid-subadmin2', Object.assign({}, SHARE_NO_ADMIN, NO_QUIZ_ACCESS, { readSharedQuiz: true, readSharedContent: true, deleteSharedQuiz: true }));
+
+group('share-subadmin-perm-ON');
+runShareMatrix('share-subadmin-perm-ON', RS_ALLON, 'uid-subadmin', Object.assign({}, SHARE_NO_ADMIN, { readSharedQuiz: true, readSharedContent: true, editSharedQuiz: true, deleteSharedQuiz: true, writeSharedContent: true, editAdminSharedQuiz: true }));
+
+group('share-user-allon');
+runShareMatrix('share-user-allon', RS_ALLON, 'uid-user', Object.assign({}, SHARE_NO_ADMIN, { readSharedQuiz: true, readSharedContent: true, editSharedQuiz: true, deleteSharedQuiz: true, writeSharedContent: true, editAdminSharedQuiz: true }));
+
+group('share-admin-approved');
+runShareMatrix('share-admin-approved', RS_ALLON, 'uid-admin', SHARE_ADMIN_OK);
+
+group('share-admin-no-profile');
+runShareMatrix('share-admin-no-profile', RS_ADMIN_NOPROFILE, 'uid-admin', SHARE_ADMIN_OK);
+
+/* ── 5.12b 공유 상세 엣지 케이스 ── */
+group('shares');
+const SH_VIEW_REC = { targetUid: 'uid-newview', view: true, edit: false, delete: false, deleted: false, createdAt: NOW, updatedAt: NOW, createdBy: 'uid-admin', updatedBy: 'uid-admin' };
+check('shares: admin creates view share on non-admin quiz (createdAt/createdBy=admin, deleted:false)', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-newview', SH_VIEW_REC) === true);
+check('shares: admin creates edit share on own admin quiz', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-admin/uid-newview', Object.assign({}, SH_VIEW_REC, { targetUid: 'uid-newview', edit: true })) === true);
+check('shares: create rejects createdAt !== now', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-newview', Object.assign({}, SH_VIEW_REC, { createdAt: T0 })) === false);
+check('shares: create rejects createdBy !== auth.uid', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-newview', Object.assign({}, SH_VIEW_REC, { createdBy: 'uid-user' })) === false);
+check('shares: create rejects deleted true / deletedAt present', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-newview', Object.assign({}, SH_VIEW_REC, { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin' })) === false && tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-newview', Object.assign({}, SH_VIEW_REC, { deletedAt: NOW })) === false);
+check('shares: create rejects targetUid field !== key', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-newview', Object.assign({}, SH_VIEW_REC, { targetUid: 'uid-other' })) === false);
+const SH_BASE = RS_OFF.quizShares['quiz-user']['uid-user2'];
+check('shares: admin updates permissions (same createdAt/createdBy, updatedAt=now, updatedBy=admin) allowed', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { edit: true, updatedAt: NOW, updatedBy: 'uid-admin' })) === true);
+check('shares: update changing createdAt DENIED', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { createdAt: T0 + 1, updatedAt: NOW, updatedBy: 'uid-admin' })) === false);
+check('shares: update changing createdBy DENIED', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { createdBy: 'uid-user', updatedAt: NOW, updatedBy: 'uid-admin' })) === false);
+check('shares: update changing targetUid DENIED', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { targetUid: 'uid-edit', updatedAt: NOW, updatedBy: 'uid-admin' })) === false);
+check('shares: update updatedAt !== now DENIED / updatedBy !== auth.uid DENIED', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { updatedAt: T0, updatedBy: 'uid-admin' })) === false && tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { updatedAt: NOW, updatedBy: 'uid-user' })) === false);
+check('shares: active share without view (edit/delete true, view false) DENIED', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { view: false, edit: true, updatedAt: NOW, updatedBy: 'uid-admin' })) === false && tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { view: false, edit: false, delete: false, updatedAt: NOW, updatedBy: 'uid-admin' })) === false);
+const SH_REVOKED = Object.assign(clone(SH_BASE), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW, updatedBy: 'uid-admin' });
+check('shares: admin revokes share (deleted:true + deletedAt:now + deletedBy:admin) allowed', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', SH_REVOKED) === true);
+check('shares: revoke requires deletedAt===now & deletedBy===auth.uid', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_REVOKED), { deletedAt: T0 })) === false && tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_REVOKED), { deletedBy: 'uid-user' })) === false);
+const RS_REVOKED_ROOT = makeShareRoot(MATRIX(P_OFF, P_OFF));
+RS_REVOKED_ROOT.quizShares['quiz-user']['uid-user2'] = clone(SH_REVOKED);
+check('shares: re-share reactivates same record (deleted:false, original createdAt/createdBy kept) allowed', tryWrite(RS_REVOKED_ROOT, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { view: true, edit: true, deleted: false, deletedAt: T0 + 1000, updatedAt: NOW, updatedBy: 'uid-admin' })) === true);
+check('shares: reactivation with changed createdAt DENIED', tryWrite(RS_REVOKED_ROOT, 'uid-admin', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { createdAt: NOW, deleted: false, updatedAt: NOW, updatedBy: 'uid-admin' })) === false);
+check('shares: admin HARD delete share (null) DENIED', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-user2', null) === false);
+check('shares: admin HARD delete userSharedQuizzes index (null) DENIED', tryWrite(RS_OFF, 'uid-admin', 'userSharedQuizzes/uid-user2/quiz-user', null) === false);
+check('shares: share record unknown field rejected ($other)', tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/uid-newview', Object.assign({}, SH_VIEW_REC, { evil: true })) === false);
+check('shares: invalid quizId / targetUid key shape rejected', tryWrite(RS_OFF, 'uid-admin', 'quizShares/bad!id/uid-newview', SH_VIEW_REC) === false && tryWrite(RS_OFF, 'uid-admin', 'quizShares/quiz-user/bad!uid', Object.assign({}, SH_VIEW_REC, { targetUid: 'bad!uid' })) === false);
+check('shares: subadmin/user (ALL ON) cannot create/update/revoke shares or read others share/list', tryWrite(RS_ALLON, 'uid-subadmin', 'quizShares/quiz-user/uid-newshare', Object.assign({}, SH_VIEW_REC, { targetUid: 'uid-newshare', createdBy: 'uid-subadmin', updatedBy: 'uid-subadmin' })) === false && tryWrite(RS_ALLON, 'uid-user', 'quizShares/quiz-user/uid-newshare', Object.assign({}, SH_VIEW_REC, { targetUid: 'uid-newshare', createdBy: 'uid-user', updatedBy: 'uid-user' })) === false && canReadPath(RS_ALLON, 'uid-subadmin', 'quizShares/quiz-user/uid-other') === false && canReadPath(RS_ALLON, 'uid-user', 'quizShares/quiz-user') === false);
+check('shares: recipient reads own share record + own index; cannot read other share or list', canReadPath(RS_OFF, 'uid-edit', 'quizShares/quiz-user/uid-edit') === true && canReadPath(RS_OFF, 'uid-edit', 'userSharedQuizzes/uid-edit') === true && canReadPath(RS_OFF, 'uid-edit', 'quizShares/quiz-user/uid-editdel') === false && canReadPath(RS_OFF, 'uid-edit', 'userSharedQuizzes/uid-editdel') === false && canReadPath(RS_OFF, 'uid-edit', 'quizShares/quiz-user') === false);
+check('shares: recipient cannot self-write own share or own index (self-escalation DENIED)', tryWrite(RS_OFF, 'uid-user2', 'quizShares/quiz-user/uid-user2', Object.assign(clone(SH_BASE), { edit: true, updatedAt: NOW, updatedBy: 'uid-user2' })) === false && tryWrite(RS_OFF, 'uid-user2', 'userSharedQuizzes/uid-user2/quiz-new', { quizId: 'quiz-new', granted: true, deleted: false, updatedAt: NOW, updatedBy: 'uid-user2' }) === false);
+check('shares: userSharedQuizzes validate rejects granted false / quizId mismatch / updatedAt !== now / updatedBy !== auth.uid / unknown field', tryWrite(RS_OFF, 'uid-admin', 'userSharedQuizzes/uid-new/quiz-user', { quizId: 'quiz-user', granted: false, deleted: false, updatedAt: NOW, updatedBy: 'uid-admin' }) === false && tryWrite(RS_OFF, 'uid-admin', 'userSharedQuizzes/uid-new/quiz-user', { quizId: 'quiz-other', granted: true, deleted: false, updatedAt: NOW, updatedBy: 'uid-admin' }) === false && tryWrite(RS_OFF, 'uid-admin', 'userSharedQuizzes/uid-new/quiz-user', { quizId: 'quiz-user', granted: true, deleted: false, updatedAt: T0, updatedBy: 'uid-admin' }) === false && tryWrite(RS_OFF, 'uid-admin', 'userSharedQuizzes/uid-new/quiz-user', { quizId: 'quiz-user', granted: true, deleted: false, updatedAt: NOW, updatedBy: 'uid-user' }) === false && tryWrite(RS_OFF, 'uid-admin', 'userSharedQuizzes/uid-new/quiz-user', { quizId: 'quiz-user', granted: true, deleted: false, updatedAt: NOW, updatedBy: 'uid-admin', evil: 1 }) === false);
+check('shares: userSharedQuizzes index create/update by admin allowed (deleted true revoke + re-activate)', tryWrite(RS_OFF, 'uid-admin', 'userSharedQuizzes/uid-new/quiz-user', { quizId: 'quiz-user', granted: true, deleted: false, updatedAt: NOW, updatedBy: 'uid-admin' }) === true && tryWrite(RS_OFF, 'uid-admin', 'userSharedQuizzes/uid-user2/quiz-user', { quizId: 'quiz-user', granted: true, deleted: true, updatedAt: NOW, updatedBy: 'uid-admin' }) === true);
+check('shares: audit quiz.share / quiz.share_update / quiz.share_revoke writable by admin only (non-admin ALL ON DENIED)', tryWrite(RS_ALLON, 'uid-admin', 'auditLogs/aud-sh1', mkAudit({ event: 'quiz.share' })) === true && tryWrite(RS_ALLON, 'uid-admin', 'auditLogs/aud-sh2', mkAudit({ event: 'quiz.share_update' })) === true && tryWrite(RS_ALLON, 'uid-admin', 'auditLogs/aud-sh3', mkAudit({ event: 'quiz.share_revoke' })) === true && tryWrite(RS_ALLON, 'uid-user', 'auditLogs/aud-sh4', mkAudit({ event: 'quiz.share', actorUid: 'uid-user', actorEmail: 'user@quiz.test', actorRole: 'user' })) === false && tryWrite(RS_ALLON, 'uid-subadmin', 'auditLogs/aud-sh5', mkAudit({ event: 'quiz.share_revoke', actorUid: 'uid-subadmin', actorEmail: 'sub@quiz.test', actorRole: 'subadmin' })) === false);
+
+/* 공유 편집 권한 상세: 저장 2회 연속 · 승계 시도 차단 · 비밀번호 퀴즈 해시 경로 */
+const SH_EDIT_META = Object.assign(clone(QUIZ_USER), { title: '공유 편집', updatedAt: NOW });
+check('shared edit: can edit and save twice in a row with 0 denies', (function () {
+  if (tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-user', SH_EDIT_META) !== true) return false;
+  const r1 = code_setAtPath(RS_OFF, 'quizzes/quiz-user', SH_EDIT_META);
+  return tryWrite(r1, 'uid-edit', 'quizzes/quiz-user', Object.assign(clone(SH_EDIT_META), { subtitle: '두 번째 저장', updatedAt: NOW })) === true;
+})());
+check('shared edit: cannot change ownerUid DENIED', tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-user', Object.assign(clone(SH_EDIT_META), { ownerUid: 'uid-edit' })) === false);
+check('shared edit: cannot change createdAt DENIED', tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-user', Object.assign(clone(SH_EDIT_META), { createdAt: T0 - 1 })) === false);
+check('shared edit: cannot soft-delete without delete permission (newData.deleted true) DENIED', tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-user', Object.assign(clone(SH_EDIT_META), { deleted: true, deletedAt: NOW, deletedBy: 'uid-edit' })) === false);
+check('shared edit: cannot change password fields without setQuizPassword DENIED', tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-user', Object.assign(clone(SH_EDIT_META), { hasPassword: true, passwordSalt: 'saltsaltsalt', passwordUpdatedAt: NOW })) === false);
+check('shared edit: cannot change ipMode without manageIpRules DENIED', tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-user', Object.assign(clone(SH_EDIT_META), { ipMode: 'allow' })) === false);
+check('shared edit: cannot write quizShares / userSharedQuizzes DENIED', tryWrite(RS_OFF, 'uid-edit', 'quizShares/quiz-user/uid-edit', Object.assign(clone(RS_OFF.quizShares['quiz-user']['uid-edit']), { delete: true, updatedAt: NOW, updatedBy: 'uid-edit' })) === false && tryWrite(RS_OFF, 'uid-edit', 'userSharedQuizzes/uid-edit/quiz-user', { quizId: 'quiz-user', granted: true, deleted: false, updatedAt: NOW, updatedBy: 'uid-edit' }) === false);
+check('shared edit: can change published (edit semantics) ALLOWED', tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-user', Object.assign(clone(SH_EDIT_META), { published: true })) === true);
+check('shared edit: can write content + reorder slides (order 0,1,2) ALLOWED', (function () {
+  const reordered = { slides: { '0': Object.assign(clone(SLIDE_COVER), { order: 1 }), '1': Object.assign(clone(SLIDE_PROMPT), { order: 0 }), '2': Object.assign(clone(SLIDE_DELETED), { order: 2 }) }, updatedAt: NOW, updatedBy: 'uid-edit' };
+  if (tryWrite(RS_OFF, 'uid-edit', 'quizContent/quiz-user/public', reordered) !== true) return false;
+  const r1 = code_setAtPath(RS_OFF, 'quizContent/quiz-user/public', reordered);
+  const reordered2 = { slides: { '0': Object.assign(clone(SLIDE_COVER), { order: 2 }), '1': Object.assign(clone(SLIDE_PROMPT), { order: 1 }), '2': Object.assign(clone(SLIDE_DELETED), { order: 0 }) }, updatedAt: NOW, updatedBy: 'uid-edit' };
+  return tryWrite(r1, 'uid-edit', 'quizContent/quiz-user/public', reordered2) === true;
+})());
+check('shared edit: cannot write content to 64-hex path on non-password quiz DENIED', tryWrite(RS_OFF, 'uid-edit', 'quizContent/quiz-user/' + PW_HASH, Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-edit' })) === false);
+check('shared edit+delete: can soft-delete (fields unchanged) and restore; HARD delete DENIED', (function () {
+  const del = Object.assign(clone(QUIZ_USER), { deleted: true, deletedAt: NOW, deletedBy: 'uid-editdel', updatedAt: NOW });
+  if (tryWrite(RS_OFF, 'uid-editdel', 'quizzes/quiz-user', del) !== true) return false;
+  const r1 = code_setAtPath(RS_OFF, 'quizzes/quiz-user', del);
+  if (tryWrite(r1, 'uid-editdel', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { deleted: false, updatedAt: NOW })) !== true) return false;
+  return tryWrite(RS_OFF, 'uid-editdel', 'quizzes/quiz-user', null) === false;
+})());
+check('shared delete-only: soft-delete allowed only when all other fields unchanged; title changed DENIED', tryWrite(RS_OFF, 'uid-del', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { deleted: true, deletedAt: NOW, deletedBy: 'uid-del', updatedAt: NOW })) === true && tryWrite(RS_OFF, 'uid-del', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { title: '임의 수정', deleted: true, deletedAt: NOW, deletedBy: 'uid-del', updatedAt: NOW })) === false && tryWrite(RS_OFF, 'uid-del', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { published: true, deleted: true, deletedAt: NOW, deletedBy: 'uid-del', updatedAt: NOW })) === false);
+check('shared delete-only: cannot edit quiz meta / content DENIED', tryWrite(RS_OFF, 'uid-del', 'quizzes/quiz-user', SH_EDIT_META) === false && tryWrite(RS_OFF, 'uid-del', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-del' })) === false);
+check('shared delete-only: restore allowed, HARD delete DENIED', (function () {
+  const r = clone(RS_OFF);
+  r.quizzes['quiz-user'] = Object.assign(clone(QUIZ_USER), { deleted: true, deletedAt: T0 + 500, deletedBy: 'uid-del' });
+  return tryWrite(r, 'uid-del', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { deleted: false, updatedAt: NOW })) === true && tryWrite(r, 'uid-del', 'quizzes/quiz-user', null) === false;
+})());
+check('shared view-only: cannot reorder/write content or edit meta (DENIED); can read content', tryWrite(RS_OFF, 'uid-user2', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-user2' })) === false && tryWrite(RS_OFF, 'uid-user2', 'quizzes/quiz-user', SH_EDIT_META) === false && canReadPath(RS_OFF, 'uid-user2', 'quizContent/quiz-user/public') === true);
+check('revoked share: read/edit/delete/content all DENIED', canReadPath(RS_OFF, 'uid-revoked', 'quizzes/quiz-user') === false && canReadPath(RS_OFF, 'uid-revoked', 'quizContent/quiz-user/public') === false && tryWrite(RS_OFF, 'uid-revoked', 'quizzes/quiz-user', SH_EDIT_META) === false && tryWrite(RS_OFF, 'uid-revoked', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { deleted: true, deletedAt: NOW, deletedBy: 'uid-revoked', updatedAt: NOW })) === false);
+check('admin can restore a quiz soft-deleted by a shared delete user (deletedBy uid-del stays valid)', (function () {
+  const r = clone(RS_OFF);
+  r.quizzes['quiz-user'] = Object.assign(clone(QUIZ_USER), { deleted: true, deletedAt: T0 + 500, deletedBy: 'uid-del' });
+  return tryWrite(r, 'uid-admin', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { deleted: false, updatedAt: NOW })) === true;
+})());
+check('admin can edit/save/reorder/soft-delete/restore an unshared non-admin quiz', (function () {
+  const r = clone(RS_OFF);
+  delete r.quizShares['quiz-user'];
+  const m1 = tryWrite(r, 'uid-admin', 'quizzes/quiz-user', SH_EDIT_META) === true;
+  const r1 = code_setAtPath(r, 'quizzes/quiz-user', SH_EDIT_META);
+  const m2 = tryWrite(r1, 'uid-admin', 'quizzes/quiz-user', Object.assign(clone(SH_EDIT_META), { subtitle: '2차 저장', updatedAt: NOW })) === true;
+  const c = tryWrite(r, 'uid-admin', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-admin' })) === true;
+  const d = tryWrite(r, 'uid-admin', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { deleted: true, deletedAt: NOW, deletedBy: 'uid-admin', updatedAt: NOW })) === true;
+  return m1 && m2 && c && d;
+})());
+check('shared edit (password quiz): reads/writes exact hash path, cannot list quizContent/{id}, wrong hash denied', canReadPath(RS_OFF, 'uid-edit', 'quizContent/quiz-pw/' + PW_HASH) === true && canReadPath(RS_OFF, 'uid-edit', 'quizContent/quiz-pw') === false && canReadPath(RS_OFF, 'uid-edit', 'quizContent/quiz-pw/' + PW_WRONG) === false && tryWrite(RS_OFF, 'uid-edit', 'quizContent/quiz-pw/' + PW_HASH, Object.assign(clone(CONTENT_PW), { updatedAt: NOW, updatedBy: 'uid-edit' })) === true && tryWrite(RS_OFF, 'uid-edit', 'quizContent/quiz-pw/public', Object.assign(clone(CONTENT_PW), { updatedAt: NOW, updatedBy: 'uid-edit' })) === false);
+check('shared edit (password quiz): can edit meta keeping password fields unchanged; changing salt DENIED', tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-pw', Object.assign(clone(QUIZ_PW), { title: '비번 퀴즈 공유 수정', updatedAt: NOW })) === true && tryWrite(RS_OFF, 'uid-edit', 'quizzes/quiz-pw', Object.assign(clone(QUIZ_PW), { passwordSalt: 'zzzzzzzzzzzz1111', updatedAt: NOW })) === false);
+check('shared view (password quiz): reads exact hash path only; cannot write content', canReadPath(RS_OFF, 'uid-user2', 'quizContent/quiz-pw/' + PW_HASH) === true && canReadPath(RS_OFF, 'uid-user2', 'quizContent/quiz-pw') === false && tryWrite(RS_OFF, 'uid-user2', 'quizContent/quiz-pw/' + PW_HASH, Object.assign(clone(CONTENT_PW), { updatedAt: NOW, updatedBy: 'uid-user2' })) === false);
+check('shared recipient cannot read /quizzes list or /users', canReadPath(RS_OFF, 'uid-edit', 'quizzes') === false && canReadPath(RS_OFF, 'uid-edit', 'users') === false && canReadPath(RS_OFF, 'uid-edit', 'userQuizzes/uid-user') === false);
 
 /* ═══════════════════════════════════════════════════════════════════════════
    6. 요약
