@@ -1038,6 +1038,48 @@ def main():
         page.click("#editorBackBtn")
         page.wait_for_selector("#quizList .quiz-card")
 
+        # ── 관리자: 몸으로 말해요 (쉬운 버전 · 중1 난이도 DOWN) 프리셋
+        C.set_group("admin-builder-charades-easy")
+        easy_preset = page.evaluate("""(() => {
+          const p = window.QuizPresets['charades-easy']();
+          const prompts = p.slides.filter(s => s.kind === 'prompt');
+          return { title: p.title, subtitle: p.subtitle, brand: p.brand, templateId: p.templateId, fontFamily: p.fontFamily,
+            n: p.slides.length, kinds: p.slides.map(s => s.kind), words: prompts.map(s => s.prompt),
+            cats: prompts.map(s => s.category), sources: Array.from(new Set(prompts.map(s => s.source))), reveal: p.settings.revealMode };
+        })()""")
+        easy_expected_words = ["라면", "피자", "아이스크림", "바나나", "붕어빵", "고양이", "강아지", "펭귄", "토끼", "개구리", "축구", "농구", "수영", "줄넘기", "태권도", "의사", "요리사", "가수", "소방관", "경찰관", "급식 먹기", "양치하기", "지각하기", "수업 시간에 졸기", "사진 찍기", "재채기", "배탈 나기", "추워서 떨기", "비 올 때 우산 쓰기", "선물 뜯기"]
+        easy_cat_counts = {}
+        for c in easy_preset["cats"]:
+            easy_cat_counts[c] = easy_cat_counts.get(c, 0) + 1
+        C.check("charades-easy preset: 34 slides (표지+소개+규칙+30제시어+엔딩), template charades, reveal none", easy_preset["n"] == 34 and easy_preset["kinds"] == ["cover", "info", "rules"] + ["prompt"] * 30 + ["end"] and easy_preset["templateId"] == "charades" and easy_preset["fontFamily"] == "pretendard" and easy_preset["reveal"] == "none", str(easy_preset["kinds"][:6]) + "/" + str(easy_preset["n"]))
+        C.check("charades-easy preset: 30 easy prompts in order, 5 per 6 categories, source '중1 쉬운 버전'", easy_preset["words"] == easy_expected_words and easy_cat_counts == {"음식": 5, "동물": 5, "운동": 5, "직업": 5, "학교 · 일상": 5, "동작 · 상황": 5} and easy_preset["sources"] == ["중1 쉬운 버전"], str(easy_cat_counts))
+        C.check("charades-easy preset: title/subtitle/brand set", easy_preset["title"] == "몸으로 말해요 (쉬운 버전)" and easy_preset["subtitle"] == "중1 맞춤 · 쉬운 제시어!" and easy_preset["brand"] == "중계중 1-2", easy_preset["title"])
+        page.click("#newQuizBtn")
+        page.wait_for_selector("#quizEditorView", state="visible")
+        C.check("charades-easy button: #edPresetCharadesEasy sits beside #edPresetCharades in 샘플 불러오기", page.is_visible("#edPresetCharades") and page.is_visible("#edPresetCharadesEasy") and "쉬운" in page.inner_text("#edPresetCharadesEasy"))
+        page.click("#edPresetCharadesEasy")
+        page.wait_for_function("document.querySelectorAll('#edSlideList .slide-row').length === 34", timeout=8000)
+        C.check("charades-easy builder: clicking preset loads 34 slides", page.locator("#edSlideList .slide-row").count() == 34, str(page.locator("#edSlideList .slide-row").count()))
+        C.check("charades-easy builder: fields show title/subtitle/brand/templateId charades/font pretendard", page.input_value("#edTitle") == "몸으로 말해요 (쉬운 버전)" and page.input_value("#edSubtitle") == "중1 맞춤 · 쉬운 제시어!" and page.input_value("#edBrand") == "중계중 1-2" and page.input_value("#edTemplate") == "charades" and page.input_value("#edFont") == "pretendard", page.input_value("#edTitle") + "/" + page.input_value("#edTemplate"))
+        page.locator("#edSlideList .slide-row").nth(3).locator("[data-act='select']").click()
+        easy_bg = page.evaluate("document.querySelector('#previewStage .stage-bg').style.backgroundImage")
+        easy_txt = page.inner_text("#previewStage")
+        C.check("charades-easy builder: prompt #1 renders charades prompt-a.png with 라면 + 음식 + 중1 쉬운 버전", "charades/prompt-a.png" in easy_bg and "라면" in easy_txt and "음식" in easy_txt and "중1 쉬운 버전" in easy_txt, easy_bg + " | " + easy_txt[:80])
+        page.click("#edNextBtn")
+        easy_txt2 = page.inner_text("#previewStage")
+        C.check("charades-easy builder: prompt #2 renders 피자", "피자" in easy_txt2, easy_txt2[:60])
+        ops_before_easy_save = len(ops(page))
+        page.click("#editorSaveBtn")
+        page.wait_for_timeout(800)
+        easy_ops = ops_since(page, ops_before_easy_save)
+        easy_created = [o for o in easy_ops if o["path"].startswith("quizzes/") and o["value"].get("title") == "몸으로 말해요 (쉬운 버전)"]
+        easy_content = [o for o in easy_ops if o["path"].startswith("quizContent/") and o["path"].endswith("/public")]
+        C.check("charades-easy save: quizzes/{id} + quizContent public written with 34 slides, templateId charades", len(easy_created) == 1 and easy_created[0]["value"].get("templateId") == "charades" and easy_created[0]["value"].get("slideCount") == 34 and len(easy_content) == 1 and len(easy_content[0]["value"].get("slides", [])) == 34 and easy_content[0]["value"]["slides"]["3"].get("prompt") == "라면" and easy_content[0]["value"]["slides"]["3"].get("source") == "중1 쉬운 버전", str(len(easy_created)) + "/" + str(len(easy_content)))
+        C.check("charades-easy save: audit quiz.create logged", any(o["path"].startswith("auditLogs/") and o["value"].get("event") == "quiz.create" for o in easy_ops))
+        no_denied(page, "(charades-easy preset save)")
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizList .quiz-card")
+
         # ── 관리자: 권한 관리 (계층 cascade)
         C.set_group("admin-permissions")
         page.click("#adminTabs .tab[data-tab='permissions']")
@@ -1238,6 +1280,7 @@ def main():
         page.wait_for_selector(".tpl-card")
         C.check("templates: 2 built-in templates listed with thumbnails", page.locator(".tpl-card").count() == 2 and page.locator(".tpl-card img").count() == 2)
         C.check("templates: GitHub add-template instructions rendered", "templates/manifest.json" in page.inner_text("#tab-templates") and "promptVariants" in page.inner_text("#tab-templates"))
+        C.check("templates: charades card offers 쉬운 버전 quick-create button (other templates do not)", page.locator(".tpl-card[data-tpl-id='charades'] [data-tplact='new-easy']").count() == 1 and page.locator(".tpl-card[data-tpl-id='relay-quiz'] [data-tplact='new-easy']").count() == 0)
         page.locator(".tpl-card[data-tpl-id='charades'] [data-tplact='preview']").click()
         page.wait_for_selector("#tplPrevStage .ov-field")
         C.check("templates: preview modal renders template stage with overlay", page.is_visible("#tplPrevStage"))
@@ -1261,6 +1304,15 @@ def main():
         qr_ops = ops_since(page, ops_before_qr)
         qr_rec = next((o["value"] for o in qr_ops if o["path"] == "quizzes/quiz-own"), None)
         C.check("quiz restore: deleted=false (history kept) + audit quiz.restore", bool(qr_rec) and qr_rec.get("deleted") is False and any(o["value"]["event"] == "quiz.restore" for o in qr_ops if o["path"].startswith("auditLogs/")))
+        # 템플릿 카드의 '쉬운 버전으로 새 퀴즈' 버튼 → charades-easy 프리셋이 채워진 새 편집기
+        C.set_group("admin-templates-charades-easy")
+        page.click("#adminTabs .tab[data-tab='templates']")
+        page.wait_for_selector(".tpl-card[data-tpl-id='charades'] [data-tplact='new-easy']")
+        page.locator(".tpl-card[data-tpl-id='charades'] [data-tplact='new-easy']").click()
+        page.wait_for_function("!document.querySelector('#quizEditorView').hidden && document.querySelectorAll('#edSlideList .slide-row').length === 34", timeout=8000)
+        C.check("templates: '쉬운 버전으로 새 퀴즈' opens editor with charades-easy (34 slides, title, template charades)", page.input_value("#edTitle") == "몸으로 말해요 (쉬운 버전)" and page.input_value("#edTemplate") == "charades" and page.input_value("#edRevealMode") == "none" and page.locator("#edSlideList .slide-row").count() == 34, page.input_value("#edTitle"))
+        page.click("#editorBackBtn")
+        page.wait_for_selector("#quizList .quiz-card")
         no_hard_delete(page, "(admin session)")
         no_denied(page, "(admin full session: save/publish quiz, permissions+reauth, users approve/reject/softdelete/restore, IP mode/add/softdelete/settings, logs softdelete, quiz softdelete/restore, export audits)")
         C.check("admin session: 0 console errors", len(errs) == 0, " | ".join(errs[:3]))

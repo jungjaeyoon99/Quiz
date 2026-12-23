@@ -36,6 +36,16 @@
     ['예능 레전드', '홍길동', '신서유기6'], ['예능 레전드', '스크린 타임', '지구오락실3 6회'],
   ];
 
+  // 중1 난이도 DOWN — 누구나 바로 알 수 있는 쉬운 낱말 30개 (6개 분야 × 5개)
+  const CHARADES_EASY_ITEMS = [
+    ['음식', '라면'], ['음식', '피자'], ['음식', '아이스크림'], ['음식', '바나나'], ['음식', '붕어빵'],
+    ['동물', '고양이'], ['동물', '강아지'], ['동물', '펭귄'], ['동물', '토끼'], ['동물', '개구리'],
+    ['운동', '축구'], ['운동', '농구'], ['운동', '수영'], ['운동', '줄넘기'], ['운동', '태권도'],
+    ['직업', '의사'], ['직업', '요리사'], ['직업', '가수'], ['직업', '소방관'], ['직업', '경찰관'],
+    ['학교 · 일상', '급식 먹기'], ['학교 · 일상', '양치하기'], ['학교 · 일상', '지각하기'], ['학교 · 일상', '수업 시간에 졸기'], ['학교 · 일상', '사진 찍기'],
+    ['동작 · 상황', '재채기'], ['동작 · 상황', '배탈 나기'], ['동작 · 상황', '추워서 떨기'], ['동작 · 상황', '비 올 때 우산 쓰기'], ['동작 · 상황', '선물 뜯기'],
+  ];
+
   function slide(kind, over) {
     return Object.assign({ kind: kind, category: '', prompt: '', answer: '', hint: '', source: '', body: '' }, over || {});
   }
@@ -82,8 +92,30 @@
     };
   }
 
+  function buildCharadesEasy() {
+    const slides = [];
+    slides.push(slide('cover'));
+    slides.push(slide('info', {
+      prompt: '게임 소개',
+      body: '중학교 1학년도 바로 할 수 있는 쉬운 몸으로 말해요!\n말 없이 오직 표정과 몸짓으로 제시어를 설명해 주세요.\n누구나 아는 쉬운 낱말 30개가 준비되어 있어요!',
+    }));
+    slides.push(slide('rules', {
+      prompt: '게임 규칙',
+      body: '말·입모양 금지! 오직 몸짓과 표정만 써요.\n제한 시간 없음! 다 맞힐 때까지 도전해요.\n한 번에 5문제! 더 빨리 맞힌 팀이 승리!',
+    }));
+    CHARADES_EASY_ITEMS.forEach(([cat, word]) => slides.push(slide('prompt', { category: cat, prompt: word, source: '중1 쉬운 버전' })));
+    slides.push(slide('end', { prompt: '수고\n했어요' }));
+    return {
+      templateId: 'charades', fontFamily: 'pretendard',
+      title: '몸으로 말해요 (쉬운 버전)', subtitle: '중1 맞춤 · 쉬운 제시어!', brand: '중계중 1-2',
+      settings: { timerSeconds: 0, revealMode: 'none', showProgress: true, randomize: false, ipMode: 'global' },
+      slides: slides,
+    };
+  }
+
   window.QuizPresets = {
     'relay-quiz': buildRelay,
     'charades': buildCharades,
+    'charades-easy': buildCharadesEasy,
   };
 })();

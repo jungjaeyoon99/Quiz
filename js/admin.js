@@ -1378,6 +1378,7 @@
     });
     $('#edPresetRelay').addEventListener('click', () => loadPresetIntoEditor('relay-quiz'));
     $('#edPresetCharades').addEventListener('click', () => loadPresetIntoEditor('charades'));
+    $('#edPresetCharadesEasy').addEventListener('click', () => loadPresetIntoEditor('charades-easy'));
     $('#edExportJson').addEventListener('click', exportJson);
     $('#edExportPdf').addEventListener('click', exportPrint);
     $('#edExportPptx').addEventListener('click', exportPptx);
@@ -2651,7 +2652,8 @@
       '<p>' + Q.esc(t.description || '') + '</p>' +
       '<div class="row-wrap"><span class="badge accent">기본 폰트 · ' + Q.esc(Q.fontPreset(t.defaultFont).name.split(' (')[0]) + '</span><span class="badge">16:9</span></div>' +
       '<div class="row-wrap"><button class="btn btn-sm" data-tplact="preview" type="button">👁 미리보기</button>' +
-      '<button class="btn btn-sm btn-primary" data-tplact="new" type="button"' + (canAuthorQuiz() ? '' : ' disabled') + '>이 템플릿으로 새 퀴즈</button></div>' +
+      '<button class="btn btn-sm btn-primary" data-tplact="new" type="button"' + (canAuthorQuiz() ? '' : ' disabled') + '>이 템플릿으로 새 퀴즈</button>' +
+      (t.id === 'charades' ? '<button class="btn btn-sm" data-tplact="new-easy" type="button"' + (canAuthorQuiz() ? '' : ' disabled') + '>🎭 쉬운 버전으로 새 퀴즈</button>' : '') + '</div>' +
       (canAuthorQuiz() ? '' : '<p class="small muted">새 퀴즈를 만들려면 [createQuiz] 와 [editOwnQuiz] 권한이 필요해요.</p>') +
       '</article>').join('');
     host.innerHTML = '<div class="panel-head"><div><h1>🧩 템플릿 목록</h1><p class="muted small">템플릿은 <code>templates/</code> 폴더에서 <code>templates/manifest.json</code> 으로 불러와요. 배경 위에 글씨만 얹는 오버레이 방식이라, 문제를 고쳐도 배경은 그대로 예요.</p></div></div>' +
@@ -2665,19 +2667,22 @@
       btn.addEventListener('click', async () => {
         const card = btn.closest('[data-tpl-id]');
         const id = card.dataset.tplId;
-        if (btn.dataset.tplact === 'new') {
+        if (btn.dataset.tplact === 'new' || btn.dataset.tplact === 'new-easy') {
           if (!canAuthorQuiz()) { Q.toast('새 퀴즈에는 [퀴즈 만들기]와 [내 퀴즈 편집] 권한이 모두 필요해요', 'err'); return; }
           try {
             const tpl = await loadTemplate(id);
-            E = newEditor(id, null);
+            const presetKey = btn.dataset.tplact === 'new-easy' ? 'charades-easy' : null;
+            E = newEditor(id, presetKey);
             E.template = tpl;
-            E.meta.title = ''; E.meta.subtitle = ''; E.meta.brand = '';
-            E.meta.fontFamily = templateDefaultFont(id);
-            E.allSlides = [
-              Object.assign(blankSlideObj({ kind: 'cover', order: 0 }), { id: '0', _local: true, _persisted: false }),
-              Object.assign(blankSlideObj({ kind: 'prompt', order: 1, prompt: '첫 번째 제시어', answer: '' }), { id: '1', _local: true, _persisted: false }),
-              Object.assign(blankSlideObj({ kind: 'end', order: 2, prompt: id === 'charades' ? '수고\n했어요' : '' }), { id: '2', _local: true, _persisted: false }),
-            ];
+            if (!presetKey) {
+              E.meta.title = ''; E.meta.subtitle = ''; E.meta.brand = '';
+              E.meta.fontFamily = templateDefaultFont(id);
+              E.allSlides = [
+                Object.assign(blankSlideObj({ kind: 'cover', order: 0 }), { id: '0', _local: true, _persisted: false }),
+                Object.assign(blankSlideObj({ kind: 'prompt', order: 1, prompt: '첫 번째 제시어', answer: '' }), { id: '1', _local: true, _persisted: false }),
+                Object.assign(blankSlideObj({ kind: 'end', order: 2, prompt: id === 'charades' ? '수고\n했어요' : '' }), { id: '2', _local: true, _persisted: false }),
+              ];
+            }
             S.tab = 'quizzes';
             $$('#adminTabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'quizzes'));
             $$('.tab-panel').forEach((p) => { p.hidden = p.id !== 'tab-quizzes'; });
