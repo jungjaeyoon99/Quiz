@@ -77,10 +77,24 @@ def can_admin(p):
 # ── 제재(userModeration) 활성 상태 ─────────────────────────────────────────
 # 차단: banned === true && (banUntil === 0(영구) || banUntil > now)
 # 타임아웃: timeoutUntil > now
+#
+# ⚠ 실제 Firebase RTDB 규칙에서 존재하지 않는 노드/타입이 다른 값과의 순서 비교(<, <=, >, >=)는
+#   타입 오류(→ false → PERMISSION_DENIED)다. userModeration/{uid} 레코드가 없는 평범한 사용자는
+#   timeoutUntil.val() 이 null 이므로, 가드 없이 `.val() <= now` 를 쓰면 모든 비관리자가 거부된다
+#   (2026-12-24 공유 퀴즈 저장 실패의 원인). 반드시 exists()/isNumber() 로 먼저 가드하고
+#   truthiness `!x.val()` 가드는 쓰지 않는다.
 MOD_SELF = "root.child('userModeration').child(auth.uid)"
+MOD_BAN_EXPIRED = (
+    f"({MOD_SELF}.child('banUntil').isNumber() && {MOD_SELF}.child('banUntil').val() > 0 "
+    f"&& {MOD_SELF}.child('banUntil').val() <= now)"
+)
+MOD_TIMEOUT_CLEAR = (
+    f"(!{MOD_SELF}.child('timeoutUntil').exists() "
+    f"|| ({MOD_SELF}.child('timeoutUntil').isNumber() && {MOD_SELF}.child('timeoutUntil').val() <= now))"
+)
 MOD_BLOCK_CHECK = (
-    f"(({MOD_SELF}.child('banned').val() !== true || ({MOD_SELF}.child('banUntil').val() > 0 && {MOD_SELF}.child('banUntil').val() <= now)) "
-    f"&& {MOD_SELF}.child('timeoutUntil').val() <= now)"
+    f"(({MOD_SELF}.child('banned').val() !== true || {MOD_BAN_EXPIRED}) "
+    f"&& {MOD_TIMEOUT_CLEAR})"
 )
 ACTOR_NOT_BLOCKED = f"({ADMIN} || {MOD_BLOCK_CHECK})"
 
@@ -1026,7 +1040,7 @@ mod_validate = (
     "&& (newData.child('timeoutUntil').val() > 0 ? (newData.child('timeoutReason').val().length >= 1 && newData.child('timeoutBy').val().length >= 1 && newData.child('timeoutAt').val() > 0) : (newData.child('timeoutReason').val() === '' && newData.child('timeoutBy').val() === '' && newData.child('timeoutAt').val() === 0)) "
     # 새로 발급하는 경우 발급자는 항상 auth.uid
     "&& (newData.child('banned').val() !== true || (data.exists() === true && data.child('banned').val() === true) || newData.child('banBy').val() === auth.uid) "
-    "&& (newData.child('timeoutUntil').val() <= 0 || (data.exists() === true && data.child('timeoutUntil').val() > 0) || newData.child('timeoutBy').val() === auth.uid) "
+    "&& (newData.child('timeoutUntil').val() <= 0 || (data.exists() === true && data.child('timeoutUntil').isNumber() && data.child('timeoutUntil').val() > 0) || newData.child('timeoutBy').val() === auth.uid) "
     # admin 역할 계정은 차단·타임아웃 불가 (이중 가드)
     "&& root.child('roles').child($uid).val() !== 'admin' "
     # 권한 분리: 타임아웃 변경은 timeoutUser, 차단 변경은 banUser (ADMIN 은 전부 가능)

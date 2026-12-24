@@ -17,6 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const RuleEngine = require('./rule_engine.js');
 
 const RULES_PATH = process.argv.find((a) => a.endsWith('.json') && !a.startsWith('--'))
   ? path.resolve(process.argv.find((a) => a.endsWith('.json') && !a.startsWith('--')))
@@ -660,14 +661,13 @@ function snap(value) {
     contains(s) { return typeof v === 'string' && v.includes(s); },
   };
 }
+/* 규칙 표현식은 rule_engine.js 와 같은 컴파일러(AST → __rel 로 순서 비교를 감싼 JS)를 쓴다.
+   실제 Firebase RTDB 규칙처럼 null/누락·타입 불일치 순서 비교는 타입 오류를 던져 거부된다.
+   (JS 강제 변환으로 `null <= now` → `0 <= now` → true 가 되는 것을 막는다.) */
+const evalFnCache = new Map();
 function evalRule(expr, ctx) {
-  const js = String(expr)
-    .replace(/\.val\(\)\.matches\(/g, '.matches(')
-    .replace(/\.val\(\)\.beginsWith\(/g, '.beginsWith(')
-    .replace(/\.val\(\)\.endsWith\(/g, '.endsWith(')
-    .replace(/\.val\(\)\.contains\(/g, '.contains(')
-    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)\.matches\(/g, (m, v) => '__strMatches($' + v + ', ');
-  const fn = new Function('auth', 'root', 'data', 'newData', 'now', ...WC_LIST, '__strMatches', 'return (' + js + ');');
+  let fn = evalFnCache.get(expr);
+  if (!fn) { fn = RuleEngine.compileExpression(expr, WC_LIST); evalFnCache.set(expr, fn); }
   const args = [ctx.auth === undefined ? null : ctx.auth, snap(ctx.root || {}), snap(ctx.data === undefined ? null : ctx.data), snap(ctx.newData === undefined ? null : ctx.newData), ctx.now === undefined ? Date.now() : ctx.now];
   for (const w of WC_LIST) args.push(ctx[w]);
   args.push((s, re) => typeof s === 'string' && re.test(s));
@@ -792,6 +792,43 @@ function canWrite(rulePath, ctx) {
   return validateNode(leaf.node, ctx.data === undefined ? null : ctx.data, ctx.newData === undefined ? null : ctx.newData, lc);
 }
 const code_setAtPath = setAtPath;
+
+/* ── 규칙 엔진 순서 비교 의미론 self-test (실제 Firebase RTDB 규칙과 동일해야 함) ──
+   실제 규칙 엔진은 강타입이라 null/누락 또는 타입이 다른 값과의 <, <=, >, >= 는 타입 오류
+   → 규칙 거부다. JS 강제 변환(null <= now → 0 <= now → true)이 2026-12-24 MOD_BLOCK_CHECK
+   버그를 가렸었다. 이 self-test 들이 그 회귀를 막는다. */
+const SIM_NOW = 1766412345000;
+const SIM_CTX = { auth: null, root: {}, data: null, newData: { x: 5, s: 'abc' }, now: SIM_NOW };
+function simRaw(expr) { try { return evalRule(expr, SIM_CTX); } catch (_) { return 'THREW'; } }
+check('engine semantics: unguarded null <= now THROWS (Firebase type error → deny) — never JS 0 <= now truthy',
+  simRaw("newData.child('missing').val() <= now") === 'THREW');
+check('engine semantics: every ordering op (<, <=, >, >=) with a null/missing operand throws (either side)',
+  simRaw("newData.child('missing').val() < now") === 'THREW' &&
+  simRaw("newData.child('missing').val() > 0") === 'THREW' &&
+  simRaw("newData.child('missing').val() >= 0") === 'THREW' &&
+  simRaw("now >= newData.child('missing').val()") === 'THREW' &&
+  simRaw("newData.child('x').val() <= newData.child('gone').val()") === 'THREW');
+check('engine semantics: cross-type ordering throws (string vs number, boolean vs number); same-type ordering works',
+  simRaw("newData.child('s').val() <= now") === 'THREW' &&
+  simRaw("newData.child('s').val() <= 5") === 'THREW' &&
+  simRaw("newData.child('x').val() <= now") === true &&
+  simRaw("newData.child('x').val() > 9") === false &&
+  simRaw("newData.child('s').val() < 'abd'") === true);
+check('engine semantics: guarded patterns (!exists() || isNumber() && val() <= now) short-circuit and never throw',
+  simRaw("!newData.child('missing').exists() || newData.child('missing').val() <= now") === true &&
+  simRaw("newData.child('missing').exists() && newData.child('missing').val() <= now") === false &&
+  simRaw("newData.child('missing').isNumber() && newData.child('missing').val() > 0") === false);
+check('engine semantics: && / || short-circuit on decisive left; an error on the evaluated left propagates (no fallback to true right)',
+  simRaw("false && newData.child('missing').val() <= now") === false &&
+  simRaw("true || newData.child('missing').val() <= now") === true &&
+  simRaw("newData.child('missing').val() <= now || true") === 'THREW');
+check('engine semantics: ===/!== never throw across types (null === null true, null === now false, null !== true true); == and != act as strict === / !== (Firebase)',
+  simRaw("newData.child('missing').val() === newData.child('gone').val()") === true &&
+  simRaw("newData.child('missing').val() === now") === false &&
+  simRaw("newData.child('missing').val() !== true") === true &&
+  simRaw("newData.child('x').val() == '5'") === false &&
+  simRaw("newData.child('x').val() != 5") === false &&
+  simRaw("newData.child('s').val() != 5") === true);
 
 /* ═══════════════════════════════════════════════════════════════════════════
    4. 시뮬레이션 픽스처
@@ -1962,6 +1999,26 @@ check('moderationBlock: shared-edit recipient who is timed out is blocked from s
   const r = makeShareRoot(MATRIX(P_OFF, P_OFF));
   r.userModeration['uid-edit'] = clone(MOD_BAN);
   return tryWrite(r, 'uid-edit', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-edit' })) === false && tryWrite(r, 'uid-edit', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { title: '차단 중', updatedAt: NOW })) === false;
+})());
+/* 2026-12-24 회귀: userModeration/{uid} 레코드가 아예 없는 평범한 사용자가 모든 쓰기에서 거부됐다
+   (timeoutUntil.val() === null <= now 가 실제 Firebase 규칙에서 타입 오류). 가드 후에는 허용돼야 한다. */
+check('moderationBlock (2026-12-24 regression): approved user with NO userModeration record can save shared quiz meta + content (null-safe MOD_BLOCK_CHECK)', (function () {
+  const r = makeShareRoot(MATRIX(P_OFF, P_OFF));
+  if (r.userModeration && r.userModeration['uid-edit'] !== undefined) return false;
+  return tryWrite(r, 'uid-edit', 'quizzes/quiz-user', Object.assign(clone(QUIZ_USER), { title: '공유 편집 저장', updatedAt: NOW })) === true &&
+    tryWrite(r, 'uid-edit', 'quizContent/quiz-user/public', Object.assign(clone(CONTENT_PUBLIC), { updatedAt: NOW, updatedBy: 'uid-edit' })) === true &&
+    tryWrite(makeRoot({ perms: MATRIX(P_OFF, P_BASIC_USER_ON) }), 'uid-user', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === true;
+})());
+check('moderationBlock: partial/malformed userModeration records fail closed — banned:true without banUntil BLOCKED; non-number timeoutUntil BLOCKED; {banned:false} or timeoutUntil:0 ALLOWED', (function () {
+  const mk = (rec) => makeRoot({ perms: MATRIX(P_OFF, P_BASIC_USER_ON), mutate: (r) => { r.userModeration['uid-user'] = rec; } });
+  const bannedNoUntil = mk({ banned: true, banReason: 'x', banBy: 'uid-admin', banAt: NOW });
+  const badTimeout = mk({ banned: false, timeoutUntil: 'soon' });
+  const partialOk = mk({ banned: false });
+  const zeroTimeout = mk({ banned: false, timeoutUntil: 0 });
+  return tryWrite(bannedNoUntil, 'uid-user', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === false &&
+    tryWrite(badTimeout, 'uid-user', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === false &&
+    tryWrite(partialOk, 'uid-user', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === true &&
+    tryWrite(zeroTimeout, 'uid-user', 'quizzes/quiz-user', QUIZ_EDIT_ADMIN) === true;
 })());
 
 /* ═══════════════════════════════════════════════════════════════════════════

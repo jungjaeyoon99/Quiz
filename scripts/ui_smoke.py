@@ -3419,6 +3419,7 @@ def main():
         page.wait_for_selector("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']")
         page.locator("#quizList [data-quiz-id='quiz-relay'] [data-act='edit']").click()
         page.wait_for_selector("#quizEditorView", state="visible")
+        clear_toasts(page)
         clear_denied(page)
         n0 = len(ops(page))
         page.click("#editorSaveBtn")
@@ -3426,6 +3427,13 @@ def main():
         d_save = denied(page)
         C.check("timed-out user: clicking 저장 hits PERMISSION_DENIED from rules (quiz meta write blocked)", any(d.get("op") == "write" and d.get("path") == "quizzes/quiz-relay" for d in d_save), str(d_save[:3]))
         C.check("timed-out user: no quiz meta/content write succeeded", not any(o["path"].startswith("quizzes/quiz-relay") or o["path"].startswith("quizContent/quiz-relay") for o in ops_since(page, n0)))
+        # 실패한 저장은 재시도/재렌더 루프 없이 한 번의 오류 토스트로 끝나야 한다 ("도르마무 루프" 없음)
+        t_toasts = page.evaluate("Array.from(document.querySelectorAll('.toast')).map(t => t.innerText)")
+        n_ops_fail = len(ops(page)); n_den_fail = len(denied(page))
+        page.wait_for_timeout(1200)
+        C.check("timed-out user: failed save shows ONE error toast and stops (no retry/re-render loop; editor stays open)",
+                len(t_toasts) == 1 and "저장하지 못했어요" in t_toasts[0] and len(ops(page)) == n_ops_fail and len(denied(page)) == n_den_fail and page.is_visible("#quizEditorView"),
+                f"toasts={t_toasts} ops={n_ops_fail}->{len(ops(page))} denied={n_den_fail}->{len(denied(page))}")
         clear_denied(page)
         content_v = page.evaluate("window.__mockGet('quizContent/quiz-relay/public')")
         content_v["updatedAt"] = ms_now(); content_v["updatedBy"] = "uid-user"
